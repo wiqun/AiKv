@@ -1,657 +1,232 @@
-# AiKv - Redis 协议兼容的高性能分布式键值存储
-
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
-[![Tests](https://img.shields.io/badge/tests-177%20passed-brightgreen.svg)]()
-
-AiKv 是一个基于 [AiDb v0.6.3](https://github.com/wiqun/AiDb) 的高性能 Redis 协议兼容层实现，使用 Rust 编写。它提供了一个轻量级、高性能的键值存储服务，支持 Redis RESP 协议，使得现有的 Redis 客户端可以无缝连接。
-
-**🎯 目标**: 发布全球第一个 100% Redis Cluster 协议兼容 + 完全 Rust 原生 + 基于 Multi-Raft 的生产级分布式 KV 引擎 (**v1.0.0 - 2026.03.31**)
-
-> **📢 当前状态**: v0.1.0 已发布，集群方案已完成约 90%，包括完整的 CLUSTER 命令实现、槽路由、在线迁移和高可用支持。
-
-## ✨ 特性
-
-### 核心功能
-- 🚀 **高性能**: 基于 Tokio 异步运行时，支持高并发，单节点 > 200k ops/s
-- 🔌 **Redis 协议兼容**: 完全兼容 RESP2 和 RESP3 协议，支持所有主流 Redis 客户端
-- 💾 **双存储引擎**: 支持内存存储（高速缓存）和 AiDb LSM-Tree 持久化存储
-- 📊 **丰富的数据类型**: String, List, Hash, Set, Sorted Set, JSON
-- 📜 **Lua 脚本**: 完整的 EVAL/EVALSHA 支持，带事务性回滚
-
-### 集群特性 (90% 完成)
-- 🌐 **Redis Cluster 协议**: 兼容 Redis Cluster 协议，支持标准客户端连接
-- 🗺️ **16384 槽映射**: CRC16 槽计算，与 Redis 完全兼容
-- ↔️ **-MOVED/-ASK 重定向**: 完整的请求重定向逻辑
-- 🔄 **在线槽迁移**: 支持 CLUSTER SETSLOT MIGRATING/IMPORTING
-- 🔁 **高可用**: 副本管理、手动故障转移 (CLUSTER REPLICATE/FAILOVER)
-- 📖 **读写分离**: READONLY/READWRITE 命令支持
-
-### 其他特性
-- 📦 **轻量级**: 小内存占用（< 50MB 基础），快速启动
-- 🔧 **易于部署**: 单一可执行文件，Docker 支持
-- 🔒 **类型安全**: Rust 编写，保证内存安全和并发安全
-- 🗄️ **数据持久化**: WAL + SSTable，Bloom Filter 加速，Snappy 压缩
-
-## 🎯 支持的命令 (100+ 命令)
-
-### 协议命令 (3个)
-- `HELLO` - 协议版本协商 (RESP2/RESP3 切换)
-- `PING` - 测试连接
-- `ECHO` - 回显消息
-
-### String 命令 (8个)
-- `GET`, `SET` (支持 EX, PX, NX, XX 选项)
-- `DEL`, `EXISTS`
-- `MGET`, `MSET`
-- `STRLEN`, `APPEND`
-
-### JSON 命令 (7个)
-- `JSON.GET`, `JSON.SET`, `JSON.DEL`
-- `JSON.TYPE`, `JSON.STRLEN`
-- `JSON.ARRLEN`, `JSON.OBJLEN`
-
-### List 命令 (10个)
-- `LPUSH`, `RPUSH`, `LPOP`, `RPOP`
-- `LLEN`, `LRANGE`, `LINDEX`
-- `LSET`, `LREM`, `LTRIM`
-
-### Hash 命令 (12个)
-- `HSET`, `HSETNX`, `HGET`, `HMGET`
-- `HDEL`, `HEXISTS`, `HLEN`
-- `HKEYS`, `HVALS`, `HGETALL`
-- `HINCRBY`, `HINCRBYFLOAT`
-
-### Set 命令 (13个)
-- `SADD`, `SREM`, `SISMEMBER`, `SMEMBERS`
-- `SCARD`, `SPOP`, `SRANDMEMBER`
-- `SUNION`, `SINTER`, `SDIFF`
-- `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`
-
-### Sorted Set 命令 (12个)
-- `ZADD`, `ZREM`, `ZSCORE`
-- `ZRANK`, `ZREVRANK`
-- `ZRANGE`, `ZREVRANGE`
-- `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`
-- `ZCARD`, `ZCOUNT`, `ZINCRBY`
-
-### Database 命令 (6个)
-- `SELECT` - 切换数据库 (16 个数据库)
-- `DBSIZE`, `FLUSHDB`, `FLUSHALL`
-- `SWAPDB`, `MOVE`
-
-### Key 管理命令 (17个)
-- `KEYS`, `SCAN`, `RANDOMKEY`
-- `RENAME`, `RENAMENX`, `TYPE`, `COPY`
-- `EXPIRE`, `EXPIREAT`, `PEXPIRE`, `PEXPIREAT`
-- `TTL`, `PTTL`, `PERSIST`
-- `EXPIRETIME`, `PEXPIRETIME` (Redis 7.0+)
-
-### Server 命令 (10个)
-- `INFO`, `TIME`
-- `CONFIG GET/SET`
-- `CLIENT LIST/SETNAME/GETNAME`
-- `MONITOR` - 实时命令监控 (支持 Redis 桌面客户端 Profiler)
-
-### Lua 脚本命令 (6个)
-- `EVAL`, `EVALSHA`
-- `SCRIPT LOAD/EXISTS/FLUSH/KILL`
-- ✅ 支持事务性回滚
-
-### Cluster 命令 (17个) ⭐ 新增
-- **信息查询**: `CLUSTER INFO`, `CLUSTER NODES`, `CLUSTER SLOTS`, `CLUSTER MYID`, `CLUSTER KEYSLOT`
-- **节点管理**: `CLUSTER MEET`, `CLUSTER FORGET`
-- **槽管理**: `CLUSTER ADDSLOTS`, `CLUSTER DELSLOTS`, `CLUSTER SETSLOT`
-- **迁移支持**: `CLUSTER GETKEYSINSLOT`, `CLUSTER COUNTKEYSINSLOT`
-- **高可用**: `CLUSTER REPLICATE`, `CLUSTER FAILOVER`, `CLUSTER REPLICAS`
-- **读写分离**: `READONLY`, `READWRITE`
-
-## 🚀 快速开始
-
-### 前置要求
-
-- Rust 1.70.0 或更高版本
-- Cargo（随 Rust 安装）
-
-### 编译安装
-
-```bash
-# 克隆仓库
-git clone https://github.com/Genuineh/AiKv.git
-cd AiKv
-
-# 编译项目（生产版本）
-cargo build --release
-
-# 编译带集群支持的版本
-cargo build --release --features cluster
-
-# 运行服务
-./target/release/aikv
-```
-
-### 使用 Docker
-
-```bash
-# 构建镜像（单机版）
-docker build -t aikv:latest .
-
-# 构建镜像（集群版）
-docker build -t aikv:cluster --build-arg FEATURES=cluster .
-
-# 运行单节点容器
-docker run -d -p 6379:6379 --name aikv aikv:latest
-
-# 运行带数据持久化的容器
-docker run -d -p 6379:6379 \
-  -v $(pwd)/data:/app/data \
-  --name aikv aikv:latest
-```
-
-### 连接到 AiKv
-
-使用任何 Redis 客户端连接：
-
-```bash
-# 使用 redis-cli
-redis-cli -h 127.0.0.1 -p 6379
-
-# 测试连接
-127.0.0.1:6379> PING
-PONG
-
-# 切换到 RESP3 协议
-127.0.0.1:6379> HELLO 3
- 1) "server"
- 2) "aikv"
- 3) "version"
- 4) "0.1.0"
- 5) "proto"
- 6) (integer) 3
-
-# String 操作
-127.0.0.1:6379> SET mykey "Hello World"
-OK
-127.0.0.1:6379> GET mykey
-"Hello World"
-
-# JSON 操作
-127.0.0.1:6379> JSON.SET user $ '{"name":"John","age":30}'
-OK
-127.0.0.1:6379> JSON.GET user
-"{\"name\":\"John\",\"age\":30}"
-```
-
-## 📖 文档
-
-### 核心文档
-- [开发计划](docs/DEVELOPMENT_PLAN.md) - 项目概述和技术栈
-- [API 文档](docs/API.md) - 完整的命令参考和使用示例
-- [部署指南](docs/DEPLOYMENT.md) - 生产环境部署和配置说明
-
-### 专题文档
-- [架构重构](docs/ARCHITECTURE_REFACTORING.md) - 存储层架构设计
-- [AiDb 集成](docs/AIDB_INTEGRATION.md) - AiDb 存储引擎集成
-- [AiDb Cluster API](docs/AIDB_CLUSTER_API_REFERENCE.md) - 集群 API 参考
-- [Lua 脚本](docs/LUA_SCRIPTING.md) - Lua 脚本支持详解
-- [性能优化](docs/PERFORMANCE.md) - 性能基准和调优
-
-### 开发文档
-- [TODO 列表](TODO.md) - 完整的开发计划和进度
-- [变更日志](CHANGELOG.md) - 版本变更记录
-- [贡献指南](CONTRIBUTING.md) - 如何参与贡献
-
-## 🏗️ 架构
-
-### 单节点架构
-
-```
-┌─────────────────┐
-│  Redis Client   │  (任何支持 RESP 协议的客户端)
-└────────┬────────┘
-         │ RESP Protocol
-         ▼
-┌─────────────────┐
-│  AiKv Server    │
-│  ┌───────────┐  │
-│  │ Protocol  │  │  RESP2/RESP3 协议解析
-│  │  Parser   │  │
-│  └─────┬─────┘  │
-│        │        │
-│  ┌─────┴─────┐  │
-│  │  Command  │  │  命令处理器 (100+ 命令)
-│  │  Handlers │  │
-│  └─────┬─────┘  │
-│        │        │
-│  ┌─────┴─────┐  │
-│  │  Storage  │  │  双存储引擎
-│  │  Adapter  │  │  (Memory / AiDb)
-│  └───────────┘  │
-└─────────────────┘
-```
-
-### 集群架构 (Cluster Feature)
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                     AiKv RESP Listener (6379)                       │
-│                             ↓                                       │
-│                   Command Parser (RESP2/RESP3)                      │
-│                             ↓                                       │
-│    ┌────────────────────────────────────────────────────────┐       │
-│    │           Redis Cluster 协议层 (AiKv ~1000 行)          │       │
-│    │  • ClusterCommands: INFO/NODES/SLOTS/KEYSLOT/MEET      │       │
-│    │  • SlotRouter: CRC16 槽计算 (与 Redis 兼容)             │       │
-│    │  • SlotRedirector: -MOVED/-ASK 重定向                  │       │
-│    │  • MigrationManager: 在线槽迁移                        │       │
-│    │  • ClusterState: 副本管理和故障转移                    │       │
-│    └────────────────────────────────────────────────────────┘       │
-│                             ↓                                       │
-│    ┌────────────────────────────────────────────────────────┐       │
-│    │           AiDb MultiRaft API (v0.5.0)                   │       │
-│    │  • MultiRaftNode: 自动路由、数据读写                   │       │
-│    │  • MetaRaftNode: 元数据 Raft                           │       │
-│    │  • 16384 Slots → Raft Groups 映射                      │       │
-│    └────────────────────────────────────────────────────────┘       │
-│                             ↓                                       │
-│               Cluster Bus 端口 16379（gossip + 心跳）               │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-## 🔧 配置
-
-项目提供了完整的配置模板，位于 `config/` 目录：
-
-| 配置文件 | 说明 |
-|---------|-----|
-| [`config/aikv.toml`](config/aikv.toml) | 单机模式配置模板 |
-| [`config/aikv-cluster.toml`](config/aikv-cluster.toml) | 集群模式配置模板 |
-
-### 单节点配置
-
-```bash
-# 复制配置模板
-cp config/aikv.toml config.toml
-
-# 编辑配置
-vim config.toml
-
-# 启动服务
-./target/release/aikv --config config.toml
-```
-
-示例配置：
-
-```toml
-[server]
-host = "127.0.0.1"
-port = 6379
-max_connections = 1000
-
-[storage]
-# 存储引擎选择：memory（内存）或 aidb（持久化）
-engine = "memory"  # 或 "aidb"
-data_dir = "./data"
-max_memory = "1GB"
-
-[logging]
-level = "info"
-file = "./logs/aikv.log"
-```
-
-### 集群配置 (Feature: cluster)
-
-```bash
-# 复制集群配置模板
-cp config/aikv-cluster.toml config.toml
-
-# 编辑配置（修改 node_id, peers 等）
-vim config.toml
-
-# 使用集群特性编译并启动
-cargo build --release --features cluster
-./target/release/aikv --config config.toml
-```
-
-示例配置：
-
-```toml
-[server]
-host = "0.0.0.0"
-port = 6379
-cluster_port = 16379  # 集群总线端口
-
-[cluster]
-enabled = true
-node_id = "node1"
-data_dir = "./cluster-data"
-
-# 初始节点列表
-peers = [
-    "203.0.113.101:16379",
-    "203.0.113.102:16379",
-    "203.0.113.103:16379"
-]
-
-[storage]
-engine = "aidb"  # 集群模式推荐使用持久化存储
-data_dir = "./data"
-```
-
-> 完整的配置选项请参考 [config/README.md](config/README.md)
-
-### 存储引擎说明
-
-AiKv 支持两种存储引擎：
-
-| 特性 | 内存存储 (Memory) | AiDb 存储 (LSM-Tree) |
-|-----|------------------|---------------------|
-| 性能 | ⭐⭐⭐⭐⭐ 最高 | ⭐⭐⭐⭐ 优秀 |
-| 持久化 | ❌ 不支持 | ✅ WAL + SSTable |
-| 压缩 | ❌ | ✅ Snappy |
-| 适用场景 | 缓存、开发测试 | 生产环境、集群部署 |
-
-启动时指定配置文件：
-
-```bash
-./target/release/aikv --config config.toml
-```
-
-## 🌐 集群部署
-
-### 🚀 推荐方式：使用 aikv-tool 一键部署
-
-aikv-tool 是 AiKv 官方提供的一站式部署工具，可以一键完成集群部署：
-
-```bash
-# 1. 安装 aikv-tool
-cd aikv-toolchain && cargo install --path . && cd ..
-
-# 2. 一键部署集群 (6 节点: 3 主 3 从)
-aikv-tool cluster setup
-
-# 3. 查看集群状态
-aikv-tool cluster status
-
-# 4. 连接使用
-redis-cli -c -h 127.0.0.1 -p 6379
-```
-
-**就这么简单！** `cluster setup` 命令会自动完成：
-- ✅ 生成 Docker Compose 和节点配置文件
-- ✅ 构建带集群功能的 Docker 镜像
-- ✅ 启动 6 个节点容器
-- ✅ 初始化 MetaRaft 成员和槽分配
-- ✅ 配置主从复制
-
-### aikv-tool 集群管理命令
-
-```bash
-aikv-tool cluster setup      # 一键部署集群
-aikv-tool cluster start      # 启动集群
-aikv-tool cluster stop       # 停止集群
-aikv-tool cluster stop -v    # 停止并清理数据
-aikv-tool cluster restart    # 重启集群
-aikv-tool cluster status     # 查看集群状态
-aikv-tool cluster logs       # 查看日志
-aikv-tool cluster logs -f    # 实时查看日志
-
-# 快捷方式
-aikv-tool up                 # 等同于 cluster setup
-aikv-tool down               # 等同于 cluster stop
-```
-
-### 集群架构
-
-```
-┌───────────────────────────────────────────────────────┐
-│              AiKv Cluster (6 nodes)                   │
-├───────────────────────────────────────────────────────┤
-│                                                       │
-│   ┌──────────┐  ┌──────────┐  ┌──────────┐           │
-│   │  Node 1  │  │  Node 2  │  │  Node 3  │           │
-│   │  Master  │  │  Master  │  │  Master  │           │
-│   │  :6379   │  │  :6380   │  │  :6381   │           │
-│   │  Slots:  │  │  Slots:  │  │  Slots:  │           │
-│   │  0-5460  │  │5461-10922│  │10923-16383│          │
-│   └────┬─────┘  └────┬─────┘  └────┬─────┘           │
-│        │             │             │                  │
-│   ┌────┴─────┐  ┌────┴─────┐  ┌────┴─────┐           │
-│   │  Node 4  │  │  Node 5  │  │  Node 6  │           │
-│   │  Replica │  │  Replica │  │  Replica │           │
-│   │  :6382   │  │  :6383   │  │  :6384   │           │
-│   └──────────┘  └──────────┘  └──────────┘           │
-│                                                       │
-│   MetaRaft: Node 1, 2, 3 (3 voters)                  │
-│   Slots: 16384 total, evenly distributed             │
-│                                                       │
-└───────────────────────────────────────────────────────┘
-```
-
-### 集群操作示例
-
-```bash
-# 连接到集群
-redis-cli -c -p 6379
-
-# 查看集群信息
-127.0.0.1:6379> CLUSTER INFO
-cluster_state:ok
-cluster_slots_assigned:16384
-cluster_known_nodes:6
-cluster_size:3
-
-# 查看节点列表
-127.0.0.1:6379> CLUSTER NODES
-
-# 计算 key 的槽位
-127.0.0.1:6379> CLUSTER KEYSLOT mykey
-(integer) 14687
-
-# 使用哈希标签确保相关 key 在同一槽
-127.0.0.1:6379> SET {user:1000}:name "John"
-OK
-127.0.0.1:6379> SET {user:1000}:age "30"
-OK
-```
-
-### 在线扩容 (槽迁移)
-
-```bash
-# 查看槽内的 key
-redis-cli CLUSTER GETKEYSINSLOT 5000 10
-
-# 开始迁移槽 5000 到新节点
-redis-cli CLUSTER SETSLOT 5000 MIGRATING <target-node-id>
-redis-cli CLUSTER SETSLOT 5000 IMPORTING <source-node-id>
-
-# 迁移完成后确认
-redis-cli CLUSTER SETSLOT 5000 NODE <target-node-id>
-```
-
-### 故障转移
-
-```bash
-# 在副本节点上执行手动故障转移
-redis-cli -p 6382 CLUSTER FAILOVER
-
-# 强制故障转移 (即使主节点不可用)
-redis-cli -p 6382 CLUSTER FAILOVER FORCE
-```
-
-## 📊 性能
-
-### 单节点性能
-
-在标准硬件上的性能基准（使用 redis-benchmark）：
-
-```
-SET: ~80,000 ops/s
-GET: ~100,000 ops/s
-LPUSH: ~75,000 ops/s
-HSET: ~70,000 ops/s
-```
-
-### 集群性能目标 (v1.0.0)
-
-| 指标 | 目标值 | 测试方法 |
-|------|--------|----------|
-| 3 节点吞吐 (50%读50%写) | ≥ 420k ops/sec | redis-benchmark -t set,get -c 500 |
-| 单节点吞吐 | ≥ 220k ops/sec | 同上 |
-| 槽迁移速度 (1000 槽) | < 25 秒 | redis-cli --cluster reshard |
-| 自动故障转移时间 | < 10 秒 | 杀进程 + 监控切换 |
-| 副本延迟 (99.9%) | < 50 ms | 自研同步延迟监控 |
-
-### 延迟目标
-
-- **P50**: < 1ms
-- **P99**: < 5ms
-- **P99.9**: < 10ms
-
-## 🧪 测试
-
-```bash
-# 运行所有测试 (177 个测试)
-cargo test
-
-# 运行特定模块测试
-cargo test string_commands
-cargo test json_commands
-cargo test cluster
-
-# 运行带集群特性的测试
-cargo test --features cluster
-
-# 使用 redis-benchmark 性能测试
-redis-benchmark -h 127.0.0.1 -p 6379 -t set,get -n 100000 -q
-
-# 集群模式性能测试
-redis-benchmark -h 127.0.0.1 -p 6379 -c -t set,get -n 100000 -q
-```
-
-## 🛣️ 路线图
-
-### v0.1.0 ✅ (当前版本 - 已发布)
-- ✅ RESP2/RESP3 协议完整支持
-- ✅ String/List/Hash/Set/ZSet 命令 (50+ 命令)
-- ✅ JSON 命令 (7 个)
-- ✅ 多数据库支持（16 个数据库）
-- ✅ 键过期机制（TTL 支持）
-- ✅ 双存储引擎：内存和 AiDb LSM-Tree
-- ✅ Lua 脚本支持 (事务性)
-- ✅ 177 个测试用例通过
-
-### v0.2.0 ⏳ (Stage 0-1: 集群基础)
-- ✅ Cluster 命令框架 (17 个命令)
-- ✅ 16384 槽映射和 CRC16 路由
-- ✅ -MOVED/-ASK 重定向
-- ✅ 槽迁移状态管理
-- ✅ 副本管理和故障转移
-- ⬜ Multi-Raft 完整集成 (AiDb v0.5.0)
-- ⬜ Cluster Bus (gossip 心跳)
-
-### v0.5.0 (Stage 2-4: 集群完善)
-- ⬜ 槽在线迁移 (reshard)
-- ⬜ 副本自动同步
-- ⬜ 自动 failover
-- ⬜ 集群总线 (gossip)
-
-### v1.0.0 🎯 (目标: 2026.03.31)
-- ⬜ 100% Redis Cluster 协议兼容
-- ⬜ 官方测试套件通过
-- ⬜ Docker/Helm/Prometheus
-- ⬜ 完整文档和运维工具
-- ⬜ YCSB 性能报告
-
-### 集群实现进度
-
-```
-总体进度: ████████████████████░░░ 90%
-
-阶段 A: 基础集成     ████████████████████ 100% ✅
-阶段 B: 集群命令     ████████████████████ 100% ✅
-阶段 C: 槽迁移       ████████████████████ 100% ✅
-阶段 D: 高可用       ████████████████████ 100% ✅
-阶段 E: Cluster Bus  ░░░░░░░░░░░░░░░░░░░░   0% (未开始)
-       Multi-Raft    ░░░░░░░░░░░░░░░░░░░░   0% (待集成)
-```
-
-> **注**: 阶段 A-D 的协议层和命令层已完成，剩余 10% 主要是 Multi-Raft 底层集成和 Cluster Bus 节点间通信实现。
-
-详细的 18 周开发计划请参考 [TODO.md](TODO.md)。
-
-## 🤝 贡献
-
-欢迎贡献！请查看 [CONTRIBUTING.md](CONTRIBUTING.md) 了解详细的贡献指南。
-
-1. Fork 本项目
-2. 创建特性分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 开启 Pull Request
-
-### 开发环境
-
-```bash
-# 克隆仓库
-git clone https://github.com/Genuineh/AiKv.git
-cd AiKv
-
-# 开发构建
-cargo build
-
-# 运行开发版本
-cargo run
-
-# 运行测试
-cargo test
-
-# 代码格式化
-cargo fmt
-
-# 代码检查
-cargo clippy
-
-# 安全审计
-cargo audit
-```
-
-### 代码质量工具
-
-- **rustfmt**: 代码格式化
-- **clippy**: 代码 lint
-- **cargo-audit**: 安全漏洞检查
-- **cargo-deny**: 许可证和依赖检查
-
-## 📄 许可证
-
-本项目采用 MIT 许可证 - 详见 [LICENSE](LICENSE) 文件
-
-## 🙏 致谢
-
-- [AiDb](https://github.com/wiqun/AiDb) - 核心存储引擎和 Multi-Raft 支持
-- [Tokio](https://tokio.rs/) - 异步运行时
-- [Redis](https://redis.io/) - 协议规范和设计灵感
-- [openraft](https://github.com/datafuselabs/openraft) - Raft 共识算法
-
-## 📧 联系方式
-
-- GitHub Issues: [https://github.com/Genuineh/AiKv/issues](https://github.com/Genuineh/AiKv/issues)
-
-## 📈 项目统计
-
-| 指标 | 数值 |
-|------|------|
-| 支持的命令 | 100+ |
-| 单元测试 | 177 个 |
-| 代码行数 | 8000+ |
-| 文档字数 | 40,000+ |
-
-## ⭐ Star History
-
-如果这个项目对你有帮助，请给它一个 Star！
+# AiKv
+
+[![Rust 2021](https://img.shields.io/badge/Rust-2021-blue.svg)](https://www.rust-lang.org)
+[![Version](https://img.shields.io/badge/version-1.0.0-orange.svg)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI Status](https://img.shields.io/badge/CI-passing-brightgreen.svg)](.github/workflows/ci.yml)
+
+> **AiKv** 是一个用纯 Rust 实现的高性能, 轻量级 **RESP2/RESP3 兼容的分布式键值服务** (bin + lib).
+> 对外提供 RESP2/RESP3 array framing 与 [已实现命令子集](docs/compatibility.md); 底层存储与分布式共识委托给嵌入式引擎 [wiqun/AiDb](https://github.com/wiqun/AiDb).
 
 ---
 
-使用 ❤️ 和 Rust 构建 | **v0.1.0** | 集群支持 90% 完成
+## 为什么开发 AiKv (Why AiKv?)
+
+- **磁盘级 KV 存储, 大幅降低成本**: 原生 Redis 全量内存导致成本高昂且容量受限; AiKv 将冷热数据下沉至 SSD 优化的 LSM-Tree 引擎, 在保障高并发低延迟的同时显著降低硬件成本与运维开销.
+- **原生支持 JSON 与 Lua 脚本**: 无需额外编译或维护第三方 C 扩展 (如 RedisJSON), 原生支持 RedisJSON (JSONPath) 兼容命令与 Lua 5.4 安全沙箱, 开箱即用.
+- **彻底解决 Redis 集群模式痛点**: 摒弃 Redis Gossip 带来的脑裂与收敛慢问题, 引入强一致的 Raft 算法, 提供确定性拓扑管理与无损在线槽位迁移.
+- **存算分离, 架构解耦**: 网络协议与命令路由由 AiKv 实现, 持久化与分布式共识由纯 Rust LSM 引擎 [wiqun/AiDb](https://github.com/wiqun/AiDb) 承载, 各层独立演进.
+
+---
+
+## 核心亮点 (Key Highlights)
+
+- **RESP2/RESP3 兼容及已实现命令子集**: 支持标准 array framing 双栈协议与 registry 内命令语义; 完整清单见 [docs/compatibility.md](docs/compatibility.md), 非 registry 命令或未实现能力需客户端适配.
+- **纯 Rust 实现**: 内存安全, 零 C/C++ 依赖, 采用 mimalloc 降低内存碎片.
+- **丰富的数据结构与原生扩展**: 完整支持 String, Hash, List, Set, Sorted Set, 原生内置 JSON (JSONPath) 与 Lua 5.4 脚本 (EVAL / SCRIPT).
+- **细粒度并发与事务**: 4096 桶按 Key 字典序排序加锁, 彻底杜绝死锁; 支持 MULTI/EXEC/WATCH 原子事务.
+- **分布式集群模式**: 16384 槽位路由, Hash Tag, 在线槽位迁移, 客户端透明重定向 (redis-cli -c).
+- **云原生高并发架构**: Tokio 异步运行时 + 4096 桶细粒度 KeyLock, 保证原子性与无死锁的同时最大化多核吞吐.
+- **云原生可观测性**: 深度对齐 Redis 8.8 INFO 字段, 支持基于 OpenTelemetry 的指标导出 (`aikv_*`) 与全链路 tracing span 跟踪.
+
+---
+
+## 架构概览 (Architecture at a Glance)
+
+```mermaid
+flowchart TB
+    Client([Redis 客户端 / redis-cli -c]) -->|TCP / RESP2 / RESP3| Listener[Server Listener / Connection]
+
+    subgraph Protocol [协议与连接层]
+        Listener --> Parser[RespParser 流式解析]
+        Encoder[RespEncoder 序列化] --> Listener
+    end
+
+    subgraph Dispatch [命令调度与并发控制]
+        Parser --> Router[CommandRouter 命令分发中枢]
+        Router --> KeyLock[KeyLock 字典序加锁]
+        Router --> Registry[CommandRegistry 命令表]
+    end
+
+    subgraph CommandHandlers [命令处理器]
+        Router --> CoreCmds[核心命令: String / Hash / List / Set / ZSet]
+        Router --> ExtCmds[扩展命令: JSON / Lua / Blocking / Migrate]
+        Router --> ServerCmds[管理命令: INFO / CONFIG / CLIENT]
+    end
+
+    subgraph StorageAdapter [存储适配层]
+        CoreCmds --> Adapter[KvStorage Trait]
+        ExtCmds --> Adapter
+        Adapter --> Subkey[Subkey 扁平化编码]
+        Adapter --> Memory[MemoryEngine 内存引擎]
+        Adapter --> AiDbEngine[AiDbEngine 持久化引擎]
+        Adapter --> ClusterAdapter[ClusterDataAdapter Raft 批处理]
+    end
+
+    subgraph AiDbBackend [AiDb 内核 Sibling]
+        AiDbEngine --> LSM[AiDb LSM 存储引擎]
+        ClusterAdapter --> Raft[MetaRaft 控制面 + MultiRaft 数据面]
+    end
+
+    Router -.-> ClusterRoute[ClusterRouter 16384 槽位 MOVED/ASK 判定]
+```
+
+---
+
+## 快速开始
+
+### 编译构建
+
+```bash
+# 1. 编译带集群能力的发布版本
+cargo build --release --features cluster
+
+# 2. 生产全功能构建 (默认包含块压缩 + 集群 + OTel 监控)
+cargo build --release --features cluster,monitoring
+
+# 3. 无压缩兼容构建
+cargo build --release --no-default-features --features cluster,monitoring
+```
+
+### 单机运行
+
+可选: 将 [`deploy/aikv.toml.example`](deploy/aikv.toml.example) 复制为 `aikv.toml` 放置于工作目录, 或通过 `--config` 指定; 详见 [docs/modules/09-config.md](docs/modules/09-config.md).
+
+```bash
+# 启动持久化服务 (推荐生产配置)
+./target/release/aikv \
+  --bind 127.0.0.1:6379 \
+  --engine aidb \
+  --data-dir /tmp/aikv-data
+
+# 另开终端验证
+redis-cli -p 6379 PING
+redis-cli -p 6379 SET mykey "hello aikv"
+redis-cli -p 6379 GET mykey
+```
+
+### 容器化部署
+
+仓库 `deploy/` 目录提供一键脚本, 基于 [`deploy/aikv.toml.example`](deploy/aikv.toml.example) 生成运行时配置:
+
+```bash
+# 默认 GitHub main 构建 (aidb)
+./deploy/build-image.sh
+./deploy/up-single.sh
+./deploy/status.sh
+./deploy/down.sh
+
+# 本地同层级 ../aidb 构建并启动六节点集群
+./deploy/build-image.sh --local
+./deploy/up-cluster.sh
+./deploy/status.sh cluster
+./deploy/down.sh cluster --purge
+```
+
+默认 Docker 构建使用 GitHub `main` 分支上的 `aidb`; `--local` 使用 aikv 同层级的
+`../aidb`. Compose 文件只引用预构建镜像, 不负责 build 或 pull; 镜像名默认为
+`aikv:dev`, 可用 `AIKV_IMAGE` 覆盖.
+
+`up-single.sh` 只启动一个容器, 使用 named volume `aikv`. `up-cluster.sh` 会
+生成六份节点配置并启动 2 个分片、每个分片 1 主 2 从的 Redis Cluster 拓扑.
+启动时会清理同一 Compose project 中旧服务名产生的 orphan 容器. 运行时配置位于
+`deploy/.runtime/`, 默认 `down.sh` 保留 named volumes; 只有显式 `--purge`
+才删除数据卷. 该开发阶段快速部署参考不提供旧卷到新卷的数据迁移.
+
+集群容器名称为 `aikv-1` 至 `aikv-6`. 宿主机客户端端口依次为
+`6379`, `6380`, `6381`, `7379`, `7380`, `7381`; MetaRaft 端口依次为
+`16379`, `16380`, `16381`, `17379`, `17380`, `17381`; MultiRaft 端口依次为
+`26379`, `26380`, `26381`, `27379`, `27380`, `27381`; Metrics 端口为
+`9191-9196`. 本地客户端入口为 `redis-cli -c -p 6379`;
+`MOVED` 地址公布为 `127.0.0.1:<宿主客户端端口>`, 因此该拓扑面向同一台宿主机
+上的客户端.
+
+### 集群部署与运维
+
+多节点 Redis Cluster 部署, 端口规划与拓扑初始化指南请查阅 [docs/deployment.md](docs/deployment.md).
+
+---
+
+## 安全、平台与升级边界
+
+AiKv v1 不内建 `AUTH`, `ACL` 或 `TLS`. `RESP`, `MetaRaft` 和 `MultiRaft` 端口不得暴露到不可信网络. 需要跨越信任边界时, 必须使用认证/TLS proxy 或 service mesh, 并配置网络访问控制.
+
+Linux x86_64 是正式支持平台, 其他平台仅 best-effort. 从 v1 之前版本升级时, 数据目录, `DUMP`, Raft snapshot 和已有集群不可原地升级或滚动升级; 请使用新部署及经过验证的迁移或恢复方案, 不要混用不同版本节点或持久化产物.
+
+漏洞报告方式见 [SECURITY.md](SECURITY.md).
+
+---
+
+## 与 AiDb 协同开发 (Monorepo Setup)
+
+AiKv 通过 GitHub `main` 分支引入 [wiqun/AiDb](https://github.com/wiqun/AiDb). 本地高频联调时, 在 `~/.cargo/config.toml` 中配置 Git source 的本地覆盖:
+
+```toml
+[patch."https://github.com/wiqun/AiDb.git"]
+aidb = { path = "/absolute/path/to/aidb" }
+```
+
+---
+
+## 示例 (Examples)
+
+仓库内提供了开箱即用的示例代码:
+
+| 示例场景 | 源码入口 | 说明 | 运行命令 |
+| :--- | :--- | :--- | :--- |
+| **基础操作** | [`examples/basic.rs`](examples/basic.rs) | 内嵌内存 Server 快速演示 CRUD 与 INFO | `cargo run --example basic` |
+| **集群路由** | [`examples/cluster.rs`](examples/cluster.rs) | CRC16 槽位计算与 Hash Tag 提取演示 | `cargo run --features cluster --example cluster` |
+
+---
+
+## 功能特性矩阵 (Feature Matrix)
+
+| Feature | 默认状态 | 核心能力 | 依赖与说明 |
+| :--- | :--- | :--- | :--- |
+| **(none)** | ❌ (需 `--no-default-features`) | 单机 RESP2/3 服务, 内存 / AiDb 存储引擎 | 无可选 feature 的最小构建 |
+| **`cluster`** | 按需开启 | 16384 Slot 槽位计算, `-MOVED` / `-ASK` 重定向, MultiRaft 批处理 | 依赖 `aidb/cluster`, 构建需 `protoc` |
+| **`monitoring`** | 按需开启 | OTel 生产指标 (`aikv_*`), Tracing 链路导出, `:9191` `/health` HTTP 探活 | 依赖 `aidb/monitoring` |
+| **`compression`** | ✅ 默认开启 | 开启 SSTable 数据块压缩 (Snap / LZ4) | 依赖 `aidb/compression`; 可用 `--no-default-features` 关闭 |
+
+完整 CLI 参数与环境变量对照见 [docs/deployment.md](docs/deployment.md).
+
+---
+
+## 自动化测试与质量门禁
+
+```bash
+# 1. 运行核心单元与集成测试
+export RUSTFLAGS='-D warnings'
+cargo fmt --check
+cargo clippy --all-targets --features cluster,monitoring
+cargo test --features cluster,monitoring -- --test-threads=1
+
+# 2. 运行黑盒 E2E 测试 (需先部署服务)
+pytest e2e/function/ -v
+```
+
+测试规范与矩阵说明见 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## 文档导航
+
+开发与设计文档总览见 [docs/README.md](docs/README.md).
+
+| 文档分类 | 入口文件 | 适用场景与内容 |
+| :--- | :--- | :--- |
+| **系统架构** | [ARCHITECTURE.md](ARCHITECTURE.md) | 分层设计, KeyLock 并发模型, Subkey 编码, Cluster 路由原理 |
+| **设计决策** | [docs/design.md](docs/design.md) | 技术选型理由, 跨模块权衡 (Why), YAGNI 与已知限制 |
+| **部署与运维** | [docs/deployment.md](docs/deployment.md) | Feature 构建, CLI 参数, 集群多节点部署, OTel 监控告警 |
+| **安全政策** | [SECURITY.md](SECURITY.md) | 漏洞报告入口, 支持版本与网络安全边界 |
+| **开发与贡献** | [CONTRIBUTING.md](CONTRIBUTING.md) | Git 工作流, 测试矩阵, 规范要求与 PR 流程 |
+| **兼容矩阵** | [compatibility.md](docs/compatibility.md) | Redis 协议边界, 已实现命令与 `all_commands()` 自动核对 |
+| **AI 助手指南** | [AGENTS.md](AGENTS.md) | 编码硬约束 (Never / Always), 技术对照表与任务路由 |
+| **模块文档** | [docs/modules/](docs/modules/) | 8 篇模块深度规范 (Protocol, Server, Storage, Commands, Cluster, Observability) |
+| **变更记录** | [CHANGELOG.md](CHANGELOG.md) | 版本演进与特性变更日志 |
+
+---
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE) (见 [Cargo.toml](Cargo.toml)).
