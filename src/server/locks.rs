@@ -1,0 +1,153 @@
+//! `SlotLock` -> 升序 `KeyLock` 两级无死锁并发写锁管理器 (`LockManager`).
+
+use std::sync::Arc;
+
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+use crate::common::{SLOT_COUNT, key_slot};
+
+/// 写锁守卫; 字段顺序确保析构时先释放 `KeyLock`, 再释放 `SlotLock`.
+pub struct WriteLockGuard {
+    _key_guards: Vec<OwnedMutexGuard<()>>,
+    _slot_read_guards: Vec<OwnedRwLockReadGuard<()>>,
+    _slot_write_guards: Vec<OwnedRwLockWriteGuard<()>>,
+}
+
+/// 两级固定全序写锁管理器 (`SlotLock` -> 去重升序 `KeyLock`).
+pub struct LockManager {
+    slot_locks: Vec<Arc<RwLock<()>>>,
+    key_locks: Vec<Arc<Mutex<()>>>,
+    stripe_mask: usize,
+}
+
+impl LockManager {
+    pub fn new(key_lock_buckets: usize) -> Self {
+        let stripes = key_lock_buckets.max(64).next_power_of_two();
+        let slot_locks = (0..SLOT_COUNT as usize)
+            .map(|_| Arc::new(RwLock::new(())))
+            .collect();
+        let key_locks = (0..stripes).map(|_| Arc::new(Mutex::new(()))).collect();
+        Self {
+            slot_locks,
+            key_locks,
+            stripe_mask: stripes - 1,
+        }
+    }
+
+    /// 显式目标键写: 获取去重升序 `SlotLock::read`, 再获取去重升序 `KeyLock`.
+    pub async fn lock_keys_write(&self, keys: &[&[u8]]) -> WriteLockGuard {
+        if keys.is_empty() {
+            return empty_guard();
+        }
+        let slots = sorted_unique_slots(keys);
+        let mut slot_read_guards = Vec::with_capacity(slots.len());
+        for s in slots {
+            slot_read_guards.push(Arc::clone(&self.slot_locks[s as usize]).read_owned().await);
+        }
+        let stripes = sorted_unique_stripes(keys, self.stripe_mask);
+        let mut key_guards = Vec::with_capacity(stripes.len());
+        for idx in stripes {
+            key_guards.push(Arc::clone(&self.key_locks[idx]).lock_owned().await);
+        }
+        WriteLockGuard {
+            _key_guards: key_guards,
+            _slot_read_guards: slot_read_guards,
+            _slot_write_guards: Vec::new(),
+        }
+    }
+
+    /// 写型 `Lua` 脚本: 获取去重升序 `SlotLock::write`, 覆盖脚本内动态派生的同槽键.
+    pub async fn lock_slots_exclusive(&self, keys: &[&[u8]]) -> WriteLockGuard {
+        if keys.is_empty() {
+            return empty_guard();
+        }
+        let slots = sorted_unique_slots(keys);
+        let mut slot_write_guards = Vec::with_capacity(slots.len());
+        for s in slots {
+            slot_write_guards.push(Arc::clone(&self.slot_locks[s as usize]).write_owned().await);
+        }
+        WriteLockGuard {
+            _key_guards: Vec::new(),
+            _slot_read_guards: Vec::new(),
+            _slot_write_guards: slot_write_guards,
+        }
+    }
+}
+
+fn empty_guard() -> WriteLockGuard {
+    WriteLockGuard {
+        _key_guards: Vec::new(),
+        _slot_read_guards: Vec::new(),
+        _slot_write_guards: Vec::new(),
+    }
+}
+
+fn sorted_unique_slots(keys: &[&[u8]]) -> Vec<u16> {
+    let mut slots: Vec<u16> = keys.iter().map(|k| key_slot(k)).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+fn sorted_unique_stripes(keys: &[&[u8]], mask: usize) -> Vec<usize> {
+    let mut stripes: Vec<usize> = keys.iter().map(|k| fnv1a_64(k) as usize & mask).collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
+}
+
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn ab_ba_multi_key_and_slot_exclusive_no_deadlock() {
+        let mgr = Arc::new(LockManager::new(64));
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for tid in 0..8usize {
+            let m = Arc::clone(&mgr);
+            let c = Arc::clone(&counter);
+            tasks.push(tokio::spawn(async move {
+                for round in 0..40usize {
+                    let g = if (tid + round).is_multiple_of(2) {
+                        m.lock_keys_write(&[b"{s}:k1", b"{s}:k2"]).await
+                    } else {
+                        m.lock_keys_write(&[b"{s}:k2", b"{s}:k1"]).await
+                    };
+                    let cur = c.load(Ordering::Relaxed);
+                    c.store(cur + 1, Ordering::Relaxed);
+                    drop(g);
+                }
+            }));
+        }
+        let ex = {
+            let m = Arc::clone(&mgr);
+            tokio::spawn(async move {
+                let _g = m.lock_slots_exclusive(&[b"{s}:lua"]).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            ex.await.expect("ex");
+            for t in tasks {
+                t.await.expect("task");
+            }
+        })
+        .await
+        .expect("must not deadlock");
+        assert_eq!(counter.load(Ordering::Relaxed), 320);
+    }
+}
