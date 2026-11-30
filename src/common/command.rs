@@ -216,8 +216,8 @@ static COMMAND_TABLE: &[CommandMeta] = &[
     // Streams
     cmd("XADD", CommandCategory::Stream, -5, WR_OOM_FAST, K1),
     cmd("XDEL", CommandCategory::Stream, -3, WR_FAST, K1),
-    cmd("XRANGE", CommandCategory::Stream, 4, RO, K1),
-    cmd("XREVRANGE", CommandCategory::Stream, 4, RO, K1),
+    cmd("XRANGE", CommandCategory::Stream, -4, RO, K1),
+    cmd("XREVRANGE", CommandCategory::Stream, -4, RO, K1),
     cmd("XLEN", CommandCategory::Stream, 2, RO_FAST, K1),
     // JSON
     cmd("JSON.GET", CommandCategory::Json, -2, RO, K1),

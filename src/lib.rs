@@ -3,6 +3,7 @@
 
 pub mod codec;
 pub mod common;
+pub mod engine;
 pub mod protocol;
 pub mod pubsub;
 pub mod storage;
@@ -18,6 +19,7 @@ pub use common::{
     MetricOp, MetricsSnapshot, Result, SLOT_COUNT, SLOT_MASK, ScriptConfig, ServerConfig,
     ServerMetrics, StorageConfig, is_bitfield_lsb_first,
 };
+pub use engine::{Clock, CommandEngine, ManualClock, SystemClock, extract_atom_exec_keys};
 pub use protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue};
 pub use pubsub::{DeliverStatus, PubSubHub, PubSubMessage, PubSubSink, SubscriberId, glob_match};
 pub use storage::{
