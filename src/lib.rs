@@ -5,6 +5,7 @@ pub mod codec;
 pub mod common;
 pub mod protocol;
 pub mod pubsub;
+pub mod storage;
 
 pub use codec::{
     DataType, DecodedSubkey, DumpValue, MetaHeader, MetaValue, StreamId, SubkeyTag,
@@ -19,3 +20,7 @@ pub use common::{
 };
 pub use protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue};
 pub use pubsub::{DeliverStatus, PubSubHub, PubSubMessage, PubSubSink, SubscriberId, glob_match};
+pub use storage::{
+    CfKind, DataDB, DataSnapshot, MetaFilter, SegmentCache, SlotExportResult, StorageBatch,
+    StorageOp, StoreView, SubkeyFilter, TxOverlay, install_slot_range_from_ssts,
+};

@@ -1,0 +1,29 @@
+# storage 组件
+
+业务存储底座组件, 负责 `DataDB` 三列族 (`MetaCF`, `SubkeyCF`, `RaftMetaCF`) 装配与显式缓存注入, 统一同步读写视图 `StoreView`, 内存事务覆盖层 `TxOverlay`, 稀疏脏段缓存 `SegmentCache`, `CompactionFilter` 异步 GC 以及 `Slot` 区间 SST 快照导入导出.
+
+## 1. 职责与边界
+
+- **做什么**:
+  - 装配节点级 `DataDB` 实例, 显式注入 `BlockCache`, `TableCache` 与 `WriteBufferManager`, 绑定 `MetaFilter` 与 `SubkeyFilter`;
+  - 定义 `CfKind`, `StorageOp` 与可序列化的 `StorageBatch`, 将逻辑批量操作原子提交至 `DataDB`;
+  - 定义极简同步读契约 `StoreView`, 正反向归并写缓冲 `TxOverlay` 与 `4 KiB` 稀疏脏段 `SegmentCache`;
+  - 提供按 `Slot` 区间导出外部 SST 与 `install_slot_range_from_ssts` 零重写安全安装管线.
+- **不做什么**:
+  - 不实现 Redis 命令解析与参数校验, 不管理 `RaftLogDB` 或 MultiRaft 节点生命周期, 不执行网络 RPC 或并发锁.
+
+## 2. 依赖关系
+
+- **下游依赖**: `common`, `codec`, 以及本地存储引擎 `aidb`.
+
+## 3. 核心对外抽象
+
+- 存储实例与快照: `DataDB`, `DataSnapshot`, `SlotExportResult`, `install_slot_range_from_ssts`
+- 读写视图与批量: `CfKind`, `StorageOp`, `StorageBatch`, `StoreView`, `TxOverlay`, `SegmentCache`
+- 压实过滤器: `MetaFilter`, `SubkeyFilter`
+
+## 4. 关联决策与详细契约导航
+
+- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md).
+- 实例装配, 过滤器与槽快照规约: [specs/data-db-and-filters.md](./specs/data-db-and-filters.md) | 对应组件白盒: [specs/data-db-and-filters-test.md](./specs/data-db-and-filters-test.md)
+- 读写视图, 覆盖层与脏段缓存规约: [specs/view-overlay-and-segments.md](./specs/view-overlay-and-segments.md) | 对应组件白盒: [specs/view-overlay-and-segments-test.md](./specs/view-overlay-and-segments-test.md)
