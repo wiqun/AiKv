@@ -1,0 +1,25 @@
+[package]
+name = "aikv"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Redis RESP2/RESP3 compatible persistent KV server powered by AiDb"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+bitfield-lsb = []
+zstd = ["aidb/zstd"]
+
+[dependencies]
+aidb = { path = "../aidb" }
+bytes = { version = "1", features = ["serde"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.clippy]
+all = "warn"
