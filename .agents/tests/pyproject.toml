@@ -1,0 +1,31 @@
+[project]
+name = "aikv-blackbox"
+version = "0.1.0"
+description = "Independent external blackbox test suite for AiKv / Redis-compatible KV servers"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "redis>=5.0.3",
+    "pytest>=8.1.1",
+    "pytest-timeout>=2.4.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["functional"]
+addopts = "-ra --strict-markers"
+timeout = 30
+markers = [
+    "biz_doc: 文档存储与原子事务场景",
+    "biz_ts: 三层时序分段与延迟队列场景",
+    "biz_bit: 位图与二进制分片块场景",
+    "biz_lua: 多 Key Lua 原子状态机场景",
+    "biz_page: 分块游标分页与并发计数场景",
+    "biz_chat: 聊天离线队列与多设备单调 ACK 场景",
+    "biz_clu: 集群同槽路由与大集合边界场景",
+    "biz_ext: 备份往返与扩展能力场景",
+    "regression: 历史缺陷回归测试",
+    "cluster_only: 仅在集群模式下执行的场景",
+    "streams: Redis Streams 协议契约场景",
+    "pubsub: 轻量 Pub/Sub 广播场景",
+]
