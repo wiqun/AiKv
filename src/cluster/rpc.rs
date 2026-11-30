@@ -18,6 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::cluster::route::MetaCommand;
 use crate::cluster::types::{
     AppendReply, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId, NodeEndpoint,
     NodeId, decode_bin, encode_bin,
@@ -64,6 +65,7 @@ pub(crate) enum RpcRequest {
         channel: Vec<u8>,
         payload: Vec<u8>,
     },
+    ProposeMeta(MetaCommand),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ pub(crate) enum RpcResponse {
     ),
     TransferLeader(std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, String>),
     PubSubAck(usize),
+    ProposeMeta(std::result::Result<u64, String>),
     Err(String),
 }
 

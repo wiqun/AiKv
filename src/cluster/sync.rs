@@ -1,0 +1,176 @@
+//! 集群后台 Leader 同步, `MetaRaft` 请求转发与 `MOVED`/`TRYAGAIN` 重定向映射.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use openraft::async_runtime::watch::WatchReceiver;
+use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+use tokio::sync::watch;
+
+use crate::cluster::node::ClusterRaft;
+use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
+use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
+use crate::cluster::types::{
+    ClusterTypeConfig, GroupId, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload, RaftResponse,
+    data_group_id,
+};
+use crate::common::{Error, Result};
+
+pub(crate) struct SyncCtx {
+    pub(crate) node_id: NodeId,
+    pub(crate) data_group_count: u16,
+    pub(crate) groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
+    pub(crate) route_store: RouteStore,
+    pub(crate) rpc_pool: Arc<RpcClientPool>,
+    pub(crate) initial_peers: Arc<RwLock<Vec<NodeEndpoint>>>,
+}
+
+pub(crate) async fn leader_sync_loop(ctx: SyncCtx, mut shutdown_rx: watch::Receiver<bool>) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = ticker.tick() => sync_once(&ctx).await,
+        }
+    }
+}
+
+async fn sync_once(ctx: &SyncCtx) {
+    maybe_init_topology(ctx).await;
+    sync_group_leaders(ctx).await;
+}
+
+async fn maybe_init_topology(ctx: &SyncCtx) {
+    let Some(meta_raft) = ctx.groups.get(&META_GROUP_ID) else {
+        return;
+    };
+    let meta_leader = meta_raft.metrics().borrow_watched().current_leader;
+    if ctx.route_store.load().version != 0 || meta_leader != Some(ctx.node_id) {
+        return;
+    }
+    let peers = ctx.initial_peers.read().clone();
+    if peers.is_empty() {
+        return;
+    }
+    let nodes: BTreeMap<NodeId, NodeEndpoint> =
+        peers.into_iter().map(|ep| (ep.node_id, ep)).collect();
+    let mut init = RouteSnapshot::new_uniform(nodes, ctx.data_group_count);
+    for g in init.groups.values_mut() {
+        g.leader = None;
+    }
+    let _ = propose_meta_via_leader(
+        ctx.node_id,
+        &ctx.groups,
+        &ctx.route_store,
+        &ctx.rpc_pool,
+        MetaCommand::InitTopology(init),
+    )
+    .await;
+}
+
+async fn sync_group_leaders(ctx: &SyncCtx) {
+    let snap = ctx.route_store.load();
+    if snap.version == 0 {
+        return;
+    }
+    for idx in 0..ctx.data_group_count {
+        let gid = data_group_id(idx);
+        let Some(raft) = ctx.groups.get(&gid) else {
+            continue;
+        };
+        if raft.metrics().borrow_watched().state != openraft::ServerState::Leader {
+            continue;
+        }
+        if snap.groups.get(&gid).and_then(|g| g.leader) == Some(ctx.node_id) {
+            continue;
+        }
+        let _ = propose_meta_via_leader(
+            ctx.node_id,
+            &ctx.groups,
+            &ctx.route_store,
+            &ctx.rpc_pool,
+            MetaCommand::UpdateGroupLeader {
+                group_id: gid,
+                leader: Some(ctx.node_id),
+            },
+        )
+        .await;
+    }
+}
+
+pub(crate) async fn propose_meta_via_leader(
+    node_id: NodeId,
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    route_store: &RouteStore,
+    rpc_pool: &RpcClientPool,
+    cmd: MetaCommand,
+) -> Result<u64> {
+    let meta_raft = groups
+        .get(&META_GROUP_ID)
+        .ok_or_else(|| Error::Cluster("MetaRaft missing".into()))?;
+    match meta_raft.client_write(RaftPayload::Meta(cmd.clone())).await {
+        Ok(res) => match res.data {
+            RaftResponse::TopologyVersion(v) => Ok(v),
+            RaftResponse::Ok => Ok(route_store.load().version),
+        },
+        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+            let Some(leader_id) = fwd.leader_id.filter(|&id| id != node_id) else {
+                return Err(Error::TryAgain(
+                    "MetaRaft leader election in progress".into(),
+                ));
+            };
+            match rpc_pool
+                .call(
+                    leader_id,
+                    ChannelKind::Replication,
+                    &RpcRequest::ProposeMeta(cmd),
+                )
+                .await?
+            {
+                RpcResponse::ProposeMeta(Ok(v)) => Ok(v),
+                RpcResponse::ProposeMeta(Err(msg)) => Err(Error::Cluster(msg)),
+                RpcResponse::Err(msg) => Err(Error::Cluster(msg)),
+                _ => Err(Error::Cluster("unexpected ProposeMeta RPC response".into())),
+            }
+        }
+        Err(err) => Err(Error::Cluster(err.to_string())),
+    }
+}
+
+pub(crate) fn map_raft_write_err_for_slot(
+    route_store: &RouteStore,
+    slot: u16,
+    err: RaftError<ClusterTypeConfig, ClientWriteError<ClusterTypeConfig>>,
+) -> Error {
+    if let RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) = err {
+        return forward_to_slot_err(route_store, slot, fwd.leader_id);
+    }
+    Error::Cluster(err.to_string())
+}
+
+pub(crate) fn map_raft_read_err_for_slot(
+    route_store: &RouteStore,
+    slot: u16,
+    err: RaftError<ClusterTypeConfig, LinearizableReadError<ClusterTypeConfig>>,
+) -> Error {
+    if let RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) = err {
+        return forward_to_slot_err(route_store, slot, fwd.leader_id);
+    }
+    Error::Cluster(err.to_string())
+}
+
+fn forward_to_slot_err(route_store: &RouteStore, slot: u16, leader_id: Option<NodeId>) -> Error {
+    let snap = route_store.load();
+    if let Some(lid) = leader_id
+        && let Some(ep) = snap.nodes.get(&lid)
+    {
+        return Error::Moved {
+            slot,
+            addr: ep.client_addr.clone(),
+        };
+    }
+    Error::TryAgain("group leader election in progress".into())
+}

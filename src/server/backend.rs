@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::common::Result;
+use crate::common::{Error, Result};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::pubsub::PubSubHub;
@@ -14,6 +14,15 @@ use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, StorageBatch, StoreView};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 命令执行路由上下文.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecRoute {
+    pub slot: Option<u16>,
+    pub is_write: bool,
+    pub asking: bool,
+    pub readonly_conn: bool,
+}
 
 /// 单机与集群统一的异步命令与批量提交后端契约.
 pub trait ExecutionBackend: Send + Sync + 'static {
@@ -27,12 +36,16 @@ pub trait ExecutionBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    fn prepare_read(&self, _slot: Option<u16>, _readonly_conn: bool) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn read_snapshot(&self) -> Arc<dyn StoreView>;
 
     fn execute_and_commit(
         &self,
         engine: Arc<CommandEngine>,
-        slot: Option<u16>,
+        route: ExecRoute,
         cmd: String,
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>>;
@@ -45,6 +58,17 @@ pub trait ExecutionBackend: Send + Sync + 'static {
 
     fn is_cluster_enabled(&self) -> bool {
         false
+    }
+
+    fn handle_cluster_command<'a>(
+        &'a self,
+        _args: &'a [Bytes],
+    ) -> BoxFuture<'a, Result<RespValue>> {
+        Box::pin(async {
+            Err(Error::Command(
+                "This instance has cluster support disabled".into(),
+            ))
+        })
     }
 }
 
@@ -80,7 +104,7 @@ impl ExecutionBackend for StandaloneBackend {
     fn execute_and_commit(
         &self,
         engine: Arc<CommandEngine>,
-        _slot: Option<u16>,
+        _route: ExecRoute,
         cmd: String,
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>> {

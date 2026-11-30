@@ -124,3 +124,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::election_timeout_max_ms` | `u64` | `600` | `> election_timeout_min_ms` |
 | `ClusterConfig::rpc_connect_timeout_ms` | `u64` | `1_000` | `>= 1` |
 | `ClusterConfig::rpc_request_timeout_ms` | `u64` | `3_000` | `>= 1` |
+| `ClusterConfig::raft_bind` | `String` | `"127.0.0.1:16379"` | 非空字符串 (`RpcTransport` 监听地址) |
+| `ClusterConfig::advertise_client_addr` | `Option<String>` | `None` | 非空时覆盖对外通告的客户端地址 |
+| `ClusterConfig::advertise_raft_addr` | `Option<String>` | `None` | 非空时覆盖对外通告的 Raft 地址 |
+| `ClusterConfig::bootstrap` | `bool` | `false` | 为 `true` 时负责初始化 `MetaRaft` 与全部 `DataGroup` 成员 |
+| `ClusterConfig::peers` | `Vec<ClusterPeerConfig>` | `[]` | 集群启用时校验无重复 `node_id` 且各 `client_addr`/`raft_addr` 非空 |
+
+#### `ClusterPeerConfig`
+
+| 字段 | 类型 | 合法边界 |
+| :--- | :--- | :--- |
+| `node_id` | `u16` | `<= 1023`, 集群内唯一 |
+| `client_addr` | `String` | 非空字符串 (`host:port`) |
+| `raft_addr` | `String` | 非空字符串 (`host:port`) |

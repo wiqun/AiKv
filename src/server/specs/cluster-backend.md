@@ -1,0 +1,28 @@
+# 集群执行后端与 `CLUSTER *` 协议规约
+
+本规约定义 `ClusterBackend` 在 MultiRaft 集群模式下的请求路由, 线性一致读, 共识写入提交, Leader 自动同步与标准 `CLUSTER *` 协议响应契约.
+
+## 1. `ClusterBackend` 路由, 线性读与共识写入
+
+- **单一权威路由判定**:
+  - 从 `ClusterNode::route_snapshot()` 无锁读取不可变 `RouteSnapshot`; 若 `version == 0` 返回 `CLUSTERDOWN cluster is initializing`;
+  - 跨槽多键请求在 `Dispatcher` 入口直接拦截并返回 `CROSSSLOT`;
+  - 非 Leader 节点收到普通读写请求返回 `MOVED <slot> <leader_client_addr>`; 若当前正处于切主窗口尚无已知 Leader, 返回 `TRYAGAIN group leader election in progress`;
+  - 连接执行 `READONLY` 后允许在目标 `DataGroup` 的存活副本节点读取本地 `DataDB` 一致快照; `READWRITE` 恢复仅 Leader 可读;
+  - `SlotState::Migrating` / `CuttingOver` / `Importing` 结合连接 `ASKING` 标志遵循 `ASK` 重定向语义.
+- **线性一致读与持锁写提交 (`ADR-0005`)**:
+  - Leader 读请求与写命令执行前均调用 `ensure_linearizable_read_for_slot` (基于 `LeaseRead`, 租约失效自动回退 `ReadIndex`), 防止切主后读取陈旧本地快照;
+  - 写命令与 `EVAL`/`EVALSHA` 在 `SlotLock` / `KeyLock` 保护下生成 `StorageBatch` 并通过 `propose_data_batch_for_slot` 提交至所属 `DataGroup`, 共识落盘返回后才释放写锁;
+  - 若 `openraft` 在极短切主瞬间返回 `ForwardToLeader`, 统一映射为 `Error::Moved { slot, addr }` 或 `Error::TryAgain(...)` 供客户端自动刷新路由重试.
+- **后台 Leader 同步与全节点 `Pub/Sub`**:
+  - `ClusterNode` 后台 `leader_sync_loop` 周期性检查各 `DataGroup` 真实 Leader, 并通过本地 `MetaRaft` 或 `RpcRequest::ProposeMeta` 转发自动更新 `RouteSnapshot` 内的 Leader 归属;
+  - `publish_message` 委托 `ClusterNode::publish_cluster_pubsub`, 完成本机 `PubSubHub` 投递与 `RpcTransport` 集群广播.
+
+## 2. `CLUSTER *` 协议命令与集群生命周期
+
+- **`CLUSTER INFO`**: 输出 `cluster_state:ok|fail`, `cluster_slots_assigned`, `cluster_slots_ok`, `cluster_slots_pfail`, `cluster_slots_fail`, `cluster_known_nodes`, `cluster_size`, `cluster_current_epoch`, `cluster_my_epoch`.
+- **`CLUSTER SLOTS`**: 按连续闭区间 `[start_slot, end_slot_inclusive]` 输出 `[start, end, [leader_host, leader_port, leader_id40], [replica_host, replica_port, replica_id40], ...]`, 优先结合本地实时已知 Leader 保证 `RedisCluster` 客户端拓扑解析准确.
+- **`CLUSTER NODES` / `SHARDS` / `KEYSLOT` / `MYID` / `COUNTKEYSINSLOT` / `GETKEYSINSLOT` / `HELP`**: 输出标准 Redis Cluster 格式, 其中 `COUNTKEYSINSLOT` 与 `GETKEYSINSLOT` 在 `StorageWorkerPool` 上扫描 `MetaCF` `[slot, slot+1)` 并过滤过期键.
+- **集群启停**: `AiKvServer::start` 在 `cluster.enabled = true` 时先绑定客户端端口并启动 `ClusterNode`, `bootstrap = true` 节点调用 `bootstrap_members` 发起成员初始化; `shutdown()` 在排空 TCP 连接后依次停止 `ClusterNode` 与刷盘 `DataDB`.
+
+对应组件白盒测试见 [cluster-backend-test.md](./cluster-backend-test.md).

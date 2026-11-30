@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use crate::codec::decode_meta_header;
 use crate::codec::encode_meta_key;
 use crate::common::{
-    AiKvConfig, DEFAULT_DB_INDEX, Error, MetricOp, Result, ServerMetrics, all_commands,
-    command_count, is_bitfield_lsb_first, lookup_bytes,
+    AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, MetricOp, Result,
+    ServerMetrics, all_commands, command_count, is_bitfield_lsb_first, key_slot, lookup_bytes,
 };
 use crate::protocol::{ProtocolVersion, RespValue};
 use crate::pubsub::{SubscriberId, glob_match};
@@ -68,10 +68,10 @@ pub(crate) async fn dispatch_admin(
         "INFO" => handle_info(ctx.config, ctx.backend, ctx.metrics),
         "CONFIG" => handle_config(ctx.config, args)?,
         "COMMAND" => handle_command(args)?,
-        "OBJECT" => handle_object(ctx.backend, ctx.io_pool, args).await?,
+        "OBJECT" => handle_object(ctx.backend, ctx.io_pool, conn, args).await?,
         "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool).await?,
         "SHUTDOWN" => return handle_shutdown(ctx, args).await,
-        "CLUSTER" => handle_cluster(ctx.backend)?,
+        "CLUSTER" => ctx.backend.handle_cluster_command(args).await?,
         "READONLY" => {
             conn.readonly = true;
             RespValue::SimpleString("OK".into())
@@ -285,10 +285,7 @@ fn handle_config(cfg: &AiKvConfig, args: &[Bytes]) -> Result<RespValue> {
 
 fn handle_command(args: &[Bytes]) -> Result<RespValue> {
     let Some(sub_raw) = args.first() else {
-        let list = all_commands()
-            .iter()
-            .map(|m| RespValue::BulkString(Some(Bytes::from(m.name))))
-            .collect();
+        let list = all_commands().iter().map(command_entry_resp).collect();
         return Ok(RespValue::Array(Some(list)));
     };
     let sub = String::from_utf8_lossy(sub_raw).to_ascii_uppercase();
@@ -299,10 +296,7 @@ fn handle_command(args: &[Bytes]) -> Result<RespValue> {
             let out = args[1..]
                 .iter()
                 .map(|raw| match lookup_bytes(raw) {
-                    Some(m) => RespValue::Array(Some(vec![
-                        RespValue::BulkString(Some(Bytes::from(m.name))),
-                        RespValue::Integer(m.arity as i64),
-                    ])),
+                    Some(m) => command_entry_resp(m),
                     None => RespValue::BulkString(None),
                 })
                 .collect();
@@ -314,9 +308,45 @@ fn handle_command(args: &[Bytes]) -> Result<RespValue> {
     }
 }
 
+fn command_entry_resp(m: &CommandMeta) -> RespValue {
+    let mut flags = Vec::new();
+    if m.flags.contains(CommandFlags::READONLY) {
+        flags.push(RespValue::SimpleString("readonly".into()));
+    }
+    if m.flags.contains(CommandFlags::WRITE) {
+        flags.push(RespValue::SimpleString("write".into()));
+    }
+    if m.flags.contains(CommandFlags::FAST) {
+        flags.push(RespValue::SimpleString("fast".into()));
+    }
+    if m.flags.contains(CommandFlags::ADMIN) {
+        flags.push(RespValue::SimpleString("admin".into()));
+    }
+    if m.flags.contains(CommandFlags::PUBSUB) {
+        flags.push(RespValue::SimpleString("pubsub".into()));
+    }
+    if m.flags.contains(CommandFlags::MOVABLEKEYS) {
+        flags.push(RespValue::SimpleString("movablekeys".into()));
+    }
+    let (first, last, step) = match m.key_spec {
+        KeySpec::Range { first, last, step } => (first as i64, last as i64, step as i64),
+        KeySpec::Counted { first_key, .. } => (first_key as i64, 1, 1),
+        KeySpec::None | KeySpec::Dynamic => (0, 0, 0),
+    };
+    RespValue::Array(Some(vec![
+        RespValue::BulkString(Some(Bytes::from(m.name.to_ascii_lowercase()))),
+        RespValue::Integer(m.arity as i64),
+        RespValue::Array(Some(flags)),
+        RespValue::Integer(first),
+        RespValue::Integer(last),
+        RespValue::Integer(step),
+    ]))
+}
+
 async fn handle_object(
     backend: &Arc<dyn ExecutionBackend>,
     io_pool: &Arc<StorageWorkerPool>,
+    conn: &ConnMeta,
     args: &[Bytes],
 ) -> Result<RespValue> {
     if args.len() != 2 {
@@ -324,6 +354,9 @@ async fn handle_object(
     }
     let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     let key = args[1].clone();
+    let slot = Some(key_slot(&key));
+    backend.check_route(slot, false, conn.asking, conn.readonly)?;
+    backend.prepare_read(slot, conn.readonly).await?;
     let db = Arc::clone(backend.data_db());
     let exists = io_pool
         .run(move || {
@@ -363,13 +396,4 @@ async fn handle_shutdown(ctx: &AdminCtx<'_>, args: &[Bytes]) -> Result<(RespValu
     }
     let _ = ctx.shutdown_tx.send(true);
     Ok((RespValue::SimpleString("OK".into()), true))
-}
-
-fn handle_cluster(backend: &Arc<dyn ExecutionBackend>) -> Result<RespValue> {
-    if !backend.is_cluster_enabled() {
-        return Err(Error::Command(
-            "This instance has cluster support disabled".into(),
-        ));
-    }
-    Err(Error::Cluster("cluster router not attached".into()))
 }

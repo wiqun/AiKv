@@ -22,18 +22,18 @@ pub use codec::{
 };
 pub use common::{
     AiKvConfig, BITFIELD_BIT_ORDER, BitfieldBitOrder, CHUNKED_STRING_SEGMENT_BYTES,
-    COLLECTION_KEY_FORBIDDEN_BYTE, ClusterConfig, CommandCategory, CommandFlags, CommandMeta,
-    DEFAULT_DB_INDEX, Error, INLINE_STRING_THRESHOLD_BYTES, KeySpec, MAX_COLLECTION_ELEMENT_BYTES,
-    MetricOp, MetricsSnapshot, Result, SLOT_COUNT, SLOT_MASK, ScriptConfig, ServerConfig,
-    ServerMetrics, StorageConfig, is_bitfield_lsb_first,
+    COLLECTION_KEY_FORBIDDEN_BYTE, ClusterConfig, ClusterPeerConfig, CommandCategory, CommandFlags,
+    CommandMeta, DEFAULT_DB_INDEX, Error, INLINE_STRING_THRESHOLD_BYTES, KeySpec,
+    MAX_COLLECTION_ELEMENT_BYTES, MetricOp, MetricsSnapshot, Result, SLOT_COUNT, SLOT_MASK,
+    ScriptConfig, ServerConfig, ServerMetrics, StorageConfig, is_bitfield_lsb_first,
 };
 pub use engine::{Clock, CommandEngine, ManualClock, SystemClock, extract_atom_exec_keys};
 pub use protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue};
 pub use pubsub::{DeliverStatus, PubSubHub, PubSubMessage, PubSubSink, SubscriberId, glob_match};
 pub use script::{EvalRequest, ScriptOutput, ScriptRuntime, sha1_hex};
 pub use server::{
-    AiKvServer, ExecutionBackend, LockManager, ServerState, StandaloneBackend, StorageWorkerPool,
-    init_tracing, load_config_file,
+    AiKvServer, ClusterBackend, ExecRoute, ExecutionBackend, LockManager, ServerState,
+    StandaloneBackend, StorageWorkerPool, init_tracing, load_config_file,
 };
 pub use storage::{
     CfKind, DataDB, DataSnapshot, MetaFilter, OwnedDataSnapshot, SegmentCache, SlotExportResult,

@@ -74,7 +74,11 @@ impl RaftSnapshotBuilder<ClusterTypeConfig> for DataStateMachine {
     type SnapshotData = SnapshotCursor;
 
     async fn build_snapshot(&mut self) -> std::result::Result<ClusterSnapshot, io::Error> {
-        let ranges = self.route_store.load().group_slot_ranges(self.group_id);
+        let route = self.route_store.load();
+        if route.version == 0 {
+            return Err(io::Error::other("route snapshot not initialized"));
+        }
+        let ranges = route.group_slot_ranges(self.group_id);
         let db = Arc::clone(&self.db);
         let dir = self.snap_dir.join(format!(
             "g{}-build-{}",
@@ -203,10 +207,16 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<ClusterSnapshot>, io::Error> {
-        Ok(self.current_snap.as_ref().map(|(m, b)| Snapshot {
-            meta: m.clone(),
-            snapshot: Cursor::new(b.clone()),
-        }))
+        if let Some((m, b)) = &self.current_snap {
+            return Ok(Some(Snapshot {
+                meta: m.clone(),
+                snapshot: Cursor::new(b.clone()),
+            }));
+        }
+        if self.last_applied.is_some() && self.route_store.load().version > 0 {
+            return self.build_snapshot().await.map(Some);
+        }
+        Ok(None)
     }
 }
 

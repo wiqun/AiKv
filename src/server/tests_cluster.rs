@@ -1,0 +1,353 @@
+//! `server` 集群模式端到端白盒集成测试 (`SRV-CLU-01` ~ `SRV-CLU-02`).
+
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::common::{AiKvConfig, ClusterPeerConfig, key_slot};
+use crate::protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue, encode_bytes};
+use crate::server::AiKvServer;
+
+fn alloc_addr() -> String {
+    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    l.local_addr().expect("local_addr").to_string()
+}
+
+struct RespClient {
+    stream: TcpStream,
+    parser: RespParser,
+}
+
+impl RespClient {
+    async fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        Self {
+            stream,
+            parser: RespParser::new(ParseLimits::default()),
+        }
+    }
+
+    async fn cmd(&mut self, args: &[&[u8]]) -> RespValue {
+        let frame = RespValue::Array(Some(
+            args.iter()
+                .map(|a| RespValue::BulkString(Some(Bytes::copy_from_slice(a))))
+                .collect(),
+        ));
+        let wire = encode_bytes(&frame, ProtocolVersion::Resp2);
+        self.stream.write_all(&wire).await.expect("write");
+        self.read_reply().await
+    }
+
+    async fn read_reply(&mut self) -> RespValue {
+        let mut buf = [0u8; 8192];
+        loop {
+            if let Some(val) = self.parser.parse_next().expect("parse") {
+                return val;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), self.stream.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read io");
+            assert!(n > 0, "unexpected EOF");
+            self.parser.feed(&buf[..n]).expect("feed");
+        }
+    }
+}
+
+struct NodeSpec {
+    node_id: u16,
+    _dir: TempDir,
+    cfg: AiKvConfig,
+}
+
+fn make_3node_specs(group_count: u16) -> Vec<NodeSpec> {
+    let mut peers = Vec::new();
+    let mut dirs = Vec::new();
+    for nid in 1..=3u16 {
+        peers.push(ClusterPeerConfig {
+            node_id: nid,
+            client_addr: alloc_addr(),
+            raft_addr: alloc_addr(),
+        });
+        dirs.push(TempDir::new().expect("tempdir"));
+    }
+
+    peers
+        .iter()
+        .zip(dirs)
+        .map(|(p, dir)| {
+            let mut cfg = AiKvConfig::for_testing();
+            cfg.server.bind = p.client_addr.clone();
+            cfg.server.storage_worker_threads = 2;
+            cfg.server.script_worker_threads = 2;
+            cfg.storage.data_dir = dir.path().join("data").to_string_lossy().into_owned();
+            cfg.cluster.enabled = true;
+            cfg.cluster.node_id = p.node_id;
+            cfg.cluster.data_group_count = group_count;
+            cfg.cluster.raft_bind = p.raft_addr.clone();
+            cfg.cluster.raft_log_dir = dir.path().join("raft").to_string_lossy().into_owned();
+            cfg.cluster.bootstrap = p.node_id == 1;
+            cfg.cluster.peers = peers.clone();
+            NodeSpec {
+                node_id: p.node_id,
+                _dir: dir,
+                cfg,
+            }
+        })
+        .collect()
+}
+
+async fn start_cluster(specs: &[NodeSpec]) -> Vec<AiKvServer> {
+    let mut out = Vec::with_capacity(specs.len());
+    for s in specs {
+        out.push(AiKvServer::start(s.cfg.clone()).await.expect("start node"));
+    }
+    wait_cluster_ready(&out).await;
+    out
+}
+
+async fn wait_cluster_ready(nodes: &[AiKvServer]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut all_ok = true;
+        for srv in nodes {
+            let mut c = RespClient::connect(srv.local_addr()).await;
+            let RespValue::BulkString(Some(raw)) = c.cmd(&[b"CLUSTER", b"INFO"]).await else {
+                all_ok = false;
+                break;
+            };
+            let txt = String::from_utf8_lossy(&raw);
+            if !txt.contains("cluster_state:ok") || !txt.contains("cluster_slots_assigned:16384") {
+                all_ok = false;
+                break;
+            }
+            let snap_ready = srv
+                .cluster_node()
+                .map(|cn| {
+                    let rs = cn.route_snapshot();
+                    rs.version > 0 && rs.groups.values().all(|g| g.leader.is_some())
+                })
+                .unwrap_or(false);
+            if !snap_ready {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cluster did not become ready in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn find_slot_leader_idx(nodes: &[AiKvServer], slot: u16) -> usize {
+    let rs = nodes[0].cluster_node().expect("cluster").route_snapshot();
+    let gid = rs.slot_entry(slot).expect("slot").group_id;
+    let leader_id = rs.groups.get(&gid).and_then(|g| g.leader).expect("leader");
+    nodes
+        .iter()
+        .position(|s| s.cluster_node().is_some_and(|c| c.node_id() == leader_id))
+        .expect("leader idx")
+}
+
+#[tokio::test]
+async fn srv_clu_01_three_node_cluster_commands_and_redirects() {
+    let specs = make_3node_specs(4);
+    let nodes = start_cluster(&specs).await;
+
+    let mut c0 = RespClient::connect(nodes[0].local_addr()).await;
+    // CLUSTER KEYSLOT & MYID & NODES & SHARDS & SLOTS
+    assert_eq!(
+        c0.cmd(&[b"CLUSTER", b"KEYSLOT", b"{tag}:k1"]).await,
+        RespValue::Integer(i64::from(key_slot(b"{tag}:k1")))
+    );
+    assert!(matches!(
+        c0.cmd(&[b"CLUSTER", b"MYID"]).await,
+        RespValue::BulkString(Some(ref b)) if b.len() == 40
+    ));
+    assert!(matches!(
+        c0.cmd(&[b"CLUSTER", b"NODES"]).await,
+        RespValue::BulkString(Some(ref b)) if String::from_utf8_lossy(b).contains("connected")
+    ));
+    assert!(matches!(
+        c0.cmd(&[b"CLUSTER", b"SHARDS"]).await,
+        RespValue::Array(Some(ref arr)) if arr.len() == 4
+    ));
+    assert!(matches!(
+        c0.cmd(&[b"CLUSTER", b"SLOTS"]).await,
+        RespValue::Array(Some(ref arr)) if arr.len() == 4
+    ));
+
+    // 向目标槽 Leader 写入普通命令, 同槽多键, Lua 与 ATOM.EXEC
+    let key1 = b"{srvclu}:k1";
+    let key2 = b"{srvclu}:k2";
+    let slot = key_slot(key1);
+    let l_idx = find_slot_leader_idx(&nodes, slot);
+    let f_idx = (l_idx + 1) % nodes.len();
+
+    let mut lc = RespClient::connect(nodes[l_idx].local_addr()).await;
+    assert_eq!(
+        lc.cmd(&[b"MSET", key1, b"v1", key2, b"v2"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        lc.cmd(&[b"EVAL", b"return redis.call('GET', KEYS[1])", b"1", key1])
+            .await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    assert_eq!(
+        lc.cmd(&[b"CLUSTER", b"COUNTKEYSINSLOT", slot.to_string().as_bytes()])
+            .await,
+        RespValue::Integer(2)
+    );
+    assert!(matches!(
+        lc.cmd(&[
+            b"CLUSTER",
+            b"GETKEYSINSLOT",
+            slot.to_string().as_bytes(),
+            b"10"
+        ])
+        .await,
+        RespValue::Array(Some(ref arr)) if arr.len() == 2
+    ));
+
+    // 跨槽拒绝 CROSSSLOT
+    assert!(matches!(
+        lc.cmd(&[b"MGET", b"{crossA}:1", b"{crossB}:2"]).await,
+        RespValue::Error(ref msg) if msg.starts_with("CROSSSLOT ")
+    ));
+
+    // 非 Leader 节点返回 MOVED; READONLY 允许副本读
+    let mut fc = RespClient::connect(nodes[f_idx].local_addr()).await;
+    assert!(matches!(
+        fc.cmd(&[b"GET", key1]).await,
+        RespValue::Error(ref msg) if msg.starts_with(&format!("MOVED {slot} "))
+    ));
+    assert_eq!(
+        fc.cmd(&[b"READONLY"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    // 轮询等待 Follower apply 完成即可读到 v1
+    let mut got_ro = false;
+    for _ in 0..40 {
+        if fc.cmd(&[b"GET", key1]).await == RespValue::BulkString(Some(Bytes::from_static(b"v1"))) {
+            got_ro = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        got_ro,
+        "READONLY replica read must observe replicated value"
+    );
+
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+    drop(specs);
+}
+
+#[tokio::test]
+async fn srv_clu_02_failover_restart_and_cross_node_pubsub() {
+    let specs = make_3node_specs(4);
+    let mut nodes = start_cluster(&specs).await;
+
+    // 跨节点 Pub/Sub
+    let mut sub = RespClient::connect(nodes[1].local_addr()).await;
+    let mut pub_cli = RespClient::connect(nodes[0].local_addr()).await;
+    let _ack = sub.cmd(&[b"SUBSCRIBE", b"clu_ch"]).await;
+    let _ = pub_cli.cmd(&[b"PUBLISH", b"clu_ch", b"msg1"]).await;
+    let push = sub.read_reply().await;
+    assert_eq!(
+        push,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"message"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"clu_ch"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"msg1"))),
+        ]))
+    );
+    drop(sub);
+    drop(pub_cli);
+
+    // 写入数据后停掉该槽当前 Leader
+    let key = b"{failover}:k1";
+    let slot = key_slot(key);
+    let l_idx = find_slot_leader_idx(&nodes, slot);
+    let stopped_spec_idx = specs
+        .iter()
+        .position(|s| {
+            nodes[l_idx]
+                .cluster_node()
+                .is_some_and(|cn| cn.node_id() == u64::from(s.node_id))
+        })
+        .expect("spec idx");
+
+    {
+        let mut lc = RespClient::connect(nodes[l_idx].local_addr()).await;
+        assert_eq!(
+            lc.cmd(&[b"SET", key, b"before_failover"]).await,
+            RespValue::SimpleString("OK".into())
+        );
+    }
+
+    let downed = nodes.remove(l_idx);
+    downed.shutdown().await.expect("shutdown leader");
+
+    // 轮询剩余 2 节点自动选出新 Leader 并能继续读取和写入
+    let mut recovered_write = false;
+    for _ in 0..80 {
+        for srv in &nodes {
+            let mut c = RespClient::connect(srv.local_addr()).await;
+            if c.cmd(&[b"GET", key]).await
+                == RespValue::BulkString(Some(Bytes::from_static(b"before_failover")))
+                && c.cmd(&[b"SET", b"{failover}:k2", b"after_failover"]).await
+                    == RespValue::SimpleString("OK".into())
+            {
+                recovered_write = true;
+                break;
+            }
+        }
+        if recovered_write {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered_write,
+        "remaining nodes must elect new leader and serve"
+    );
+
+    // 重启原节点并验证追平新数据
+    let restarted = AiKvServer::start(specs[stopped_spec_idx].cfg.clone())
+        .await
+        .expect("restart node");
+    let mut rc = RespClient::connect(restarted.local_addr()).await;
+    assert_eq!(
+        rc.cmd(&[b"READONLY"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    let mut synced = false;
+    for _ in 0..80 {
+        if rc.cmd(&[b"GET", b"{failover}:k2"]).await
+            == RespValue::BulkString(Some(Bytes::from_static(b"after_failover")))
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(synced, "restarted node must catch up replicated writes");
+
+    restarted.shutdown().await.expect("shutdown restarted");
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}
