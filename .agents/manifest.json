@@ -1,0 +1,56 @@
+{
+  "budgets": {
+    "README.md": 300,
+    "GLOSSARY.md": 300,
+    "ARCHITECTURE.md": 300,
+    "ROADMAP.md": 300,
+    "AGENTS.md": 300,
+    "src/*/README.md": 300,
+    ".agents/tests/README.md": 300
+  },
+  "diagram_max_nodes": 15,
+  "ignore_dirs": [
+    "issues"
+  ],
+  "forbidden_paths": [
+    "docs/adr",
+    "docs/agents",
+    "GLOSSARY-MAP.md",
+    "CODING_STANDARDS.md"
+  ],
+  "adr": {
+    "dir": ".agents/adr",
+    "test_dir": ".agents/tests/adr",
+    "filename_pattern": "^[0-9]{4}-[a-z0-9-]+\\.md$",
+    "allowed_statuses": [
+      "Proposed",
+      "Accepted",
+      "Superseded",
+      "Deprecated"
+    ],
+    "required_headings": [
+      "## 1. 问题与背景",
+      "## 2. 最终决策",
+      "## 3. 否决的备选方案",
+      "## 4. 影响与妥协代价"
+    ]
+  },
+  "component_specs": {
+    "glob": "src/*/specs",
+    "require_test_pair": true,
+    "require_test_link": true,
+    "check_test_doc_structure": true
+  },
+  "glossary": {
+    "file": "GLOSSARY.md",
+    "test_file": ".agents/tests/GLOSSARY.md",
+    "check_forbidden_synonyms": true
+  },
+  "architecture": {
+    "file": "ARCHITECTURE.md",
+    "forbid_adr_list": true
+  },
+  "style": {
+    "forbid_cn_punctuation": true
+  }
+}
