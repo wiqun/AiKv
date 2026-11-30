@@ -8,6 +8,7 @@ pub mod node;
 pub mod raft_log_db;
 pub mod route;
 pub mod rpc;
+pub mod sync;
 pub mod types;
 
 #[cfg(test)]

@@ -179,9 +179,15 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<ClusterSnapshot>, io::Error> {
-        Ok(self.current_snap.as_ref().map(|(m, b)| Snapshot {
-            meta: m.clone(),
-            snapshot: Cursor::new(b.clone()),
-        }))
+        if let Some((m, b)) = &self.current_snap {
+            return Ok(Some(Snapshot {
+                meta: m.clone(),
+                snapshot: Cursor::new(b.clone()),
+            }));
+        }
+        if self.last_applied.is_some() {
+            return self.build_snapshot().await.map(Some);
+        }
+        Ok(None)
     }
 }

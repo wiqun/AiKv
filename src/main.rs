@@ -11,6 +11,11 @@ struct CliArgs {
     bind: Option<String>,
     data_dir: Option<String>,
     requirepass: Option<String>,
+    raft_bind: Option<String>,
+    raft_log_dir: Option<String>,
+    node_id: Option<u16>,
+    cluster: bool,
+    bootstrap: bool,
     help: bool,
 }
 
@@ -20,22 +25,45 @@ fn parse_args() -> Result<CliArgs> {
         bind: None,
         data_dir: None,
         requirepass: None,
+        raft_bind: None,
+        raft_log_dir: None,
+        node_id: None,
+        cluster: false,
+        bootstrap: false,
         help: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-h" | "--help" => out.help = true,
-            "-c" | "--config" => out.config = Some(PathBuf::from(next_val(&mut iter, "--config")?)),
-            "-b" | "--bind" => out.bind = Some(next_val(&mut iter, "--bind")?),
-            "-d" | "--data-dir" => out.data_dir = Some(next_val(&mut iter, "--data-dir")?),
-            "--requirepass" => out.requirepass = Some(next_val(&mut iter, "--requirepass")?),
-            other => {
-                return Err(aikv::Error::Config(format!("unknown argument: {other}")));
-            }
-        }
+        apply_cli_flag(&mut out, &arg, &mut iter)?;
     }
     Ok(out)
+}
+
+fn apply_cli_flag(
+    out: &mut CliArgs,
+    arg: &str,
+    iter: &mut impl Iterator<Item = String>,
+) -> Result<()> {
+    match arg {
+        "-h" | "--help" => out.help = true,
+        "-c" | "--config" => out.config = Some(PathBuf::from(next_val(iter, "--config")?)),
+        "-b" | "--bind" => out.bind = Some(next_val(iter, "--bind")?),
+        "-d" | "--data-dir" => out.data_dir = Some(next_val(iter, "--data-dir")?),
+        "--requirepass" => out.requirepass = Some(next_val(iter, "--requirepass")?),
+        "--raft-bind" => out.raft_bind = Some(next_val(iter, "--raft-bind")?),
+        "--raft-log-dir" => out.raft_log_dir = Some(next_val(iter, "--raft-log-dir")?),
+        "--node-id" => {
+            let raw = next_val(iter, "--node-id")?;
+            let id = raw
+                .parse::<u16>()
+                .map_err(|_| aikv::Error::Config(format!("invalid --node-id: {raw}")))?;
+            out.node_id = Some(id);
+        }
+        "--cluster" => out.cluster = true,
+        "--bootstrap" => out.bootstrap = true,
+        other => return Err(aikv::Error::Config(format!("unknown argument: {other}"))),
+    }
+    Ok(())
 }
 
 fn next_val(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
@@ -70,6 +98,21 @@ async fn run() -> Result<()> {
     }
     if let Some(pass) = cli.requirepass {
         cfg.server.requirepass = Some(pass);
+    }
+    if let Some(rb) = cli.raft_bind {
+        cfg.cluster.raft_bind = rb;
+    }
+    if let Some(rdir) = cli.raft_log_dir {
+        cfg.cluster.raft_log_dir = rdir;
+    }
+    if let Some(id) = cli.node_id {
+        cfg.cluster.node_id = id;
+    }
+    if cli.cluster {
+        cfg.cluster.enabled = true;
+    }
+    if cli.bootstrap {
+        cfg.cluster.bootstrap = true;
     }
 
     let server = AiKvServer::start(cfg).await?;

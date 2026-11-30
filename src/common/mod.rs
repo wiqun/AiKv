@@ -12,8 +12,9 @@ pub use command::{
 };
 pub use config::{
     AiKvConfig, BITFIELD_BIT_ORDER, BitfieldBitOrder, CHUNKED_STRING_SEGMENT_BYTES,
-    COLLECTION_KEY_FORBIDDEN_BYTE, ClusterConfig, DEFAULT_DB_INDEX, INLINE_STRING_THRESHOLD_BYTES,
-    MAX_COLLECTION_ELEMENT_BYTES, ScriptConfig, ServerConfig, StorageConfig, is_bitfield_lsb_first,
+    COLLECTION_KEY_FORBIDDEN_BYTE, ClusterConfig, ClusterPeerConfig, DEFAULT_DB_INDEX,
+    INLINE_STRING_THRESHOLD_BYTES, MAX_COLLECTION_ELEMENT_BYTES, ScriptConfig, ServerConfig,
+    StorageConfig, is_bitfield_lsb_first,
 };
 pub use error::{Error, Result};
 pub use metrics::{MetricOp, MetricsSnapshot, ServerMetrics};

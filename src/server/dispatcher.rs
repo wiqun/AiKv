@@ -15,7 +15,7 @@ use crate::protocol::RespValue;
 use crate::pubsub::{PubSubHub, SubscriberId};
 use crate::script::{EvalRequest, ScriptRuntime};
 use crate::server::admin::{AdminCtx, ConnMeta, dispatch_admin};
-use crate::server::backend::ExecutionBackend;
+use crate::server::backend::{ExecRoute, ExecutionBackend};
 use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
 
@@ -232,6 +232,7 @@ impl Dispatcher {
         } else {
             Some(self.locks.lock_slots_exclusive(&key_refs).await)
         };
+        self.backend.prepare_read(slot, ro && conn.readonly).await?;
         let out = self
             .run_eval_async(meta.name, &args[0], keys, argv, ro)
             .await?;
@@ -283,9 +284,15 @@ impl Dispatcher {
         let slot = self.resolve_slot_and_route(&keys, true, asking, conn.readonly)?;
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         let _guard = self.locks.lock_keys_write(&key_refs).await;
+        let route = ExecRoute {
+            slot,
+            is_write: true,
+            asking,
+            readonly_conn: conn.readonly,
+        };
         let resp = self
             .backend
-            .execute_and_commit(Arc::clone(&self.engine), slot, "ATOM.EXEC".into(), args)
+            .execute_and_commit(Arc::clone(&self.engine), route, "ATOM.EXEC".into(), args)
             .await?;
         self.record_metric(MetricOp::AtomExec, started);
         Ok(DispatchOutcome::Reply(resp))
@@ -308,9 +315,15 @@ impl Dispatcher {
         } else {
             Some(self.locks.lock_keys_write(&keys).await)
         };
+        let route = ExecRoute {
+            slot,
+            is_write: !is_ro,
+            asking,
+            readonly_conn: conn.readonly,
+        };
         let resp = self
             .backend
-            .execute_and_commit(Arc::clone(&self.engine), slot, meta.name.to_string(), args)
+            .execute_and_commit(Arc::clone(&self.engine), route, meta.name.to_string(), args)
             .await?;
         self.record_metric(
             if is_ro {

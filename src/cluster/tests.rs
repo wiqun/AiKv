@@ -100,7 +100,20 @@ async fn start_3_node_cluster(group_count: u16, snapshot_logs: u64) -> Vec<TestN
             .await
             .expect("update leader");
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if harnesses
+            .iter()
+            .all(|h| h.node.route_snapshot().version >= 1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "route_snapshot did not initialize on all nodes"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     harnesses
 }
 
@@ -274,18 +287,25 @@ async fn clu_snap_01_safe_slot_sst_snapshot_and_isolation() {
         .trigger_snapshot(gid)
         .await
         .expect("trigger snapshot");
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    for h in &nodes {
-        let got = h
-            .node
-            .data_db()
-            .get_pinned(
-                CfKind::Subkey,
-                &encode_subkey(key_a, 77, SubkeyTag::Hash, b"f1"),
-            )
-            .expect("get sub");
-        assert_eq!(got, Some(Bytes::from_static(b"val1")));
+    let subkey = encode_subkey(key_a, 77, SubkeyTag::Hash, b"f1");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let all_synced = nodes.iter().all(|h| {
+            h.node
+                .data_db()
+                .get_pinned(CfKind::Subkey, &subkey)
+                .ok()
+                .flatten()
+                == Some(Bytes::from_static(b"val1"))
+        });
+        if all_synced {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "snapshot/replication did not sync to all nodes in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     for h in nodes {

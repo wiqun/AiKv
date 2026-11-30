@@ -89,6 +89,14 @@ pub struct ScriptConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterPeerConfig {
+    pub node_id: u16,
+    pub client_addr: String,
+    pub raft_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClusterConfig {
     pub enabled: bool,
@@ -102,6 +110,11 @@ pub struct ClusterConfig {
     pub election_timeout_max_ms: u64,
     pub rpc_connect_timeout_ms: u64,
     pub rpc_request_timeout_ms: u64,
+    pub raft_bind: String,
+    pub advertise_client_addr: Option<String>,
+    pub advertise_raft_addr: Option<String>,
+    pub bootstrap: bool,
+    pub peers: Vec<ClusterPeerConfig>,
 }
 
 impl Default for ServerConfig {
@@ -165,6 +178,11 @@ impl Default for ClusterConfig {
             election_timeout_max_ms: 600,
             rpc_connect_timeout_ms: 1_000,
             rpc_request_timeout_ms: 3_000,
+            raft_bind: "127.0.0.1:16379".into(),
+            advertise_client_addr: None,
+            advertise_raft_addr: None,
+            bootstrap: false,
+            peers: Vec::new(),
         }
     }
 }
@@ -290,6 +308,31 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     if cl.rpc_connect_timeout_ms == 0 || cl.rpc_request_timeout_ms == 0 {
         return Err(cfg_err("cluster rpc timeouts must be >= 1"));
     }
+    if cl.raft_bind.trim().is_empty() {
+        return Err(cfg_err("cluster.raft_bind must not be empty"));
+    }
+    if cl.enabled {
+        validate_cluster_peers(&cl.peers)?;
+    }
+    Ok(())
+}
+
+fn validate_cluster_peers(peers: &[ClusterPeerConfig]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(peers.len());
+    for peer in peers {
+        if peer.node_id > 1023 {
+            return Err(cfg_err("cluster peer node_id must be <= 1023"));
+        }
+        if peer.client_addr.trim().is_empty() || peer.raft_addr.trim().is_empty() {
+            return Err(cfg_err("cluster peer addresses must not be empty"));
+        }
+        if !seen.insert(peer.node_id) {
+            return Err(cfg_err(format!(
+                "duplicate cluster peer node_id {}",
+                peer.node_id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -363,6 +406,26 @@ mod tests {
 
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.election_timeout_max_ms = cfg.cluster.election_timeout_min_ms;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_bind = String::new();
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.enabled = true;
+        cfg.cluster.peers = vec![
+            ClusterPeerConfig {
+                node_id: 1,
+                client_addr: "127.0.0.1:7001".into(),
+                raft_addr: "127.0.0.1:17001".into(),
+            },
+            ClusterPeerConfig {
+                node_id: 1,
+                client_addr: "127.0.0.1:7002".into(),
+                raft_addr: "127.0.0.1:17002".into(),
+            },
+        ];
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
     }
 

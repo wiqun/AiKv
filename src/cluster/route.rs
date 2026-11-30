@@ -216,10 +216,23 @@ pub enum MetaCommand {
     },
 }
 
+fn group_entry_mut(snap: &mut RouteSnapshot, group_id: GroupId) -> &mut GroupTopology {
+    snap.groups
+        .entry(group_id)
+        .or_insert_with(|| GroupTopology {
+            group_id,
+            members: BTreeSet::new(),
+            leader: None,
+        })
+}
+
 /// 将已提交 `MetaCommand` 确定性应用至 `RouteSnapshot` 并推进版本号.
 pub fn apply_meta_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
     match cmd {
         MetaCommand::InitTopology(next) => {
+            if snap.version > 0 {
+                return;
+            }
             *snap = next.clone();
             snap.version = snap.version.max(1);
             return;
@@ -231,26 +244,10 @@ pub fn apply_meta_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
             snap.nodes.remove(node_id);
         }
         MetaCommand::UpdateGroupLeader { group_id, leader } => {
-            let entry = snap
-                .groups
-                .entry(*group_id)
-                .or_insert_with(|| GroupTopology {
-                    group_id: *group_id,
-                    members: BTreeSet::new(),
-                    leader: None,
-                });
-            entry.leader = *leader;
+            group_entry_mut(snap, *group_id).leader = *leader;
         }
         MetaCommand::UpdateGroupMembers { group_id, members } => {
-            let entry = snap
-                .groups
-                .entry(*group_id)
-                .or_insert_with(|| GroupTopology {
-                    group_id: *group_id,
-                    members: BTreeSet::new(),
-                    leader: None,
-                });
-            entry.members = members.clone();
+            group_entry_mut(snap, *group_id).members = members.clone();
         }
         MetaCommand::SetSlotState { slot, state } => {
             if let Some(entry) = snap.slots.get_mut(*slot as usize) {
