@@ -1,0 +1,24 @@
+# 共识状态机, 双库日志与安全快照规约
+
+本规约定义 `openraft v0.10.2` MultiRaft 装配, 节点级物理隔离 `RaftLogDB` 与异步刷盘, 跨 CF 原子 `apply()` 以及在线安全 `Slot` 区间 SST `Snapshot` 管线.
+
+## 1. 节点级物理隔离 `RaftLogDB`
+
+- **物理资源隔离**: `RaftLogDB::open` 独立分配小配额 `BlockCache` (`ClusterConfig::raft_block_cache_bytes`) 与 `WriteBufferManager` (`ClusterConfig::raft_write_buffer_bytes`), 仅按需共享 `DataDB` 的 `TableCache`, 彻底防止业务 `WriteStall` 传导至共识日志刷盘.
+- **单默认列族与键值布局**: 采用 `[group_id: 8B BE][tag: 1B][opt index: 8B BE]` 划分全部共识组元数据与日志 (`TAG_VOTE = 0x01`, `TAG_PURGED = 0x02`, `TAG_COMMITTED = 0x03`, `TAG_ENTRY = 0x10`).
+- **异步攒批刷盘**: `GroupLogStore::append` 以 `sync = false` 写入内存表并将 `IOFlushed` 回调入队至专用 OS 线程 `LogSyncWriter`; `LogSyncWriter` 批量拉取回调后执行单次 `DB::sync_wal()` 统一回传 `io_completed(Ok(()))`, 合并跨组 `fdatasync` 且不阻塞共识循环.
+- **连续性不变量**: `save_vote`, `truncate_after` (逆序删尾部) 与 `purge` (先落盘 `last_purged_log_id` 再删旧区间) 均保证日志严禁出现空洞.
+
+## 2. `MetaRaft` 与 `DataGroup` 状态机
+
+- **`ClusterTypeConfig`**: 关闭 `openraft` `runtime-stats` 与 `clap` feature, 仅保留 `tokio-rt` + `serde`; `RaftPayload` 承载 `Meta(MetaCommand)` 与单次编码 `DataBatch(Vec<u8>)`.
+- **`MetaStateMachine` (`group_id = 0`)**: 将权威 `RouteSnapshot` 持久化至 `DataDB` `RaftMetaCF` (`b"meta:0:state"`), 每批提交同步更新 `RouteStore`.
+- **`DataStateMachine` (`group_id = 1..=N`)**: 流式消费 `apply()` 全部在途条目, 合并全部 `StorageBatch` 并附加 `RaftMetaCF` 位点键后执行单次跨 CF `DataDB::apply_batch`, 随后唤醒全部 `EntryResponder`.
+- **并发与线性读**: 直接利用 `OpenRaft` 原生批处理与流式消费 (零 `in-flight = 1` 瓶颈); 启用 `enable_local_lease_read = Some(true)`, 通过 `get_local_read_linearizer(ReadPolicy::LeaseRead)` 实现快速本地线性读.
+
+## 3. 在线安全 `Slot` 区间 `Snapshot`
+
+- **导出**: 依据当前 `RouteSnapshot::group_slot_ranges(group_id)` 调用 `storage::export_slot_range_to_ssts` 打包每段 `MetaCF` / `SubkeyCF` 外部 SST 字节 (`RaftSnapshotPayload::DataSst`).
+- **安装**: 在 `install_snapshot` 内将 SST 写入临时目录后调用 `storage::install_slot_range_from_ssts`, 全程保持 `DataDB` 打开与 `MetaFilter`/`SubkeyFilter` 挂载, 绝不误删其他 `DataGroup` 的槽位数据.
+
+对应组件白盒测试见 [consensus-and-logdb-test.md](./consensus-and-logdb-test.md).

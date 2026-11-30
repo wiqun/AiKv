@@ -13,11 +13,15 @@ zstd = ["aidb/zstd"]
 
 [dependencies]
 aidb = { path = "../aidb" }
+arc-swap = "1"
 bytes = { version = "1", features = ["serde"] }
+futures-util = "0.3"
 itoa = "1"
 memchr = "2"
 mlua = { version = "0.12", default-features = false, features = ["lua51", "vendored"] }
+openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt", "serde"] }
 parking_lot = "0.12"
+postcard = { version = "1", features = ["use-std"] }
 rustc-hash = "2"
 ryu = "1"
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,252 @@
+//! `openraft 0.10.2` `RaftNetworkFactory` 与 `RaftNetworkV2` 三通道隔离适配.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use openraft::BasicNode;
+use openraft::OptionalSend;
+use openraft::anyerror::AnyError;
+use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+
+use crate::cluster::batcher::AppendBatcher;
+use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
+use crate::cluster::types::{
+    ClusterSnapshot, ClusterTypeConfig, ClusterVote, GroupId, NodeId, SnapshotCursor,
+};
+
+/// 为指定 `GroupId` 创建隔离通道连接 (`Replication` / `Heartbeat` / `Snapshot`) 的网络工厂.
+#[derive(Clone)]
+pub(crate) struct GroupNetworkFactory {
+    group_id: GroupId,
+    pool: Arc<RpcClientPool>,
+    batcher: AppendBatcher,
+}
+
+impl GroupNetworkFactory {
+    pub(crate) fn new(group_id: GroupId, pool: Arc<RpcClientPool>, batcher: AppendBatcher) -> Self {
+        Self {
+            group_id,
+            pool,
+            batcher,
+        }
+    }
+}
+
+impl RaftNetworkFactory<ClusterTypeConfig> for GroupNetworkFactory {
+    type Network = GroupNetwork;
+
+    async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+        GroupNetwork {
+            target,
+            group_id: self.group_id,
+            channel: ChannelKind::Replication,
+            pool: Arc::clone(&self.pool),
+            batcher: self.batcher.clone(),
+        }
+    }
+
+    async fn new_heartbeat_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+        GroupNetwork {
+            target,
+            group_id: self.group_id,
+            channel: ChannelKind::Heartbeat,
+            pool: Arc::clone(&self.pool),
+            batcher: self.batcher.clone(),
+        }
+    }
+
+    async fn new_snapshot_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+        GroupNetwork {
+            target,
+            group_id: self.group_id,
+            channel: ChannelKind::Snapshot,
+            pool: Arc::clone(&self.pool),
+            batcher: self.batcher.clone(),
+        }
+    }
+}
+
+pub(crate) struct GroupNetwork {
+    target: NodeId,
+    group_id: GroupId,
+    channel: ChannelKind,
+    pool: Arc<RpcClientPool>,
+    batcher: AppendBatcher,
+}
+
+impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
+    type SnapshotData = SnapshotCursor;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<ClusterTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>> {
+        if rpc.entries.is_empty() && self.channel == ChannelKind::Heartbeat {
+            let reply = self
+                .batcher
+                .append(self.target, self.group_id, rpc)
+                .await
+                .map_err(|e| {
+                    RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+                })?;
+            return Ok(AppendResult::from(reply));
+        }
+        let resp = self
+            .pool
+            .call(
+                self.target,
+                self.channel,
+                &RpcRequest::AppendEntries {
+                    group_id: self.group_id,
+                    rpc,
+                },
+            )
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+            })?;
+        match resp {
+            RpcResponse::AppendEntries(Ok(reply)) => Ok(AppendResult::from(reply)),
+            RpcResponse::AppendEntries(Err(msg)) | RpcResponse::Err(msg) => Err(
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(msg))),
+            ),
+            _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
+                "unexpected AppendEntries RPC response",
+            )))),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<ClusterTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<ClusterTypeConfig>, RPCError<ClusterTypeConfig>> {
+        let resp = self
+            .pool
+            .call(
+                self.target,
+                self.channel,
+                &RpcRequest::Vote {
+                    group_id: self.group_id,
+                    rpc,
+                },
+            )
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+            })?;
+        match resp {
+            RpcResponse::Vote(Ok(v)) => Ok(v),
+            RpcResponse::Vote(Err(msg)) | RpcResponse::Err(msg) => Err(RPCError::Unreachable(
+                Unreachable::new(&AnyError::error(msg)),
+            )),
+            _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
+                "unexpected Vote RPC response",
+            )))),
+        }
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<ClusterTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<ClusterTypeConfig>, RPCError<ClusterTypeConfig>> {
+        let resp = self
+            .pool
+            .call(
+                self.target,
+                self.channel,
+                &RpcRequest::PreVote {
+                    group_id: self.group_id,
+                    rpc,
+                },
+            )
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+            })?;
+        match resp {
+            RpcResponse::Vote(Ok(v)) => Ok(v),
+            RpcResponse::Vote(Err(msg)) | RpcResponse::Err(msg) => Err(RPCError::Unreachable(
+                Unreachable::new(&AnyError::error(msg)),
+            )),
+            _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
+                "unexpected PreVote RPC response",
+            )))),
+        }
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: ClusterVote,
+        snapshot: ClusterSnapshot,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> std::result::Result<SnapshotResponse<ClusterTypeConfig>, StreamingError<ClusterTypeConfig>>
+    {
+        let req = RpcRequest::InstallFullSnapshot {
+            group_id: self.group_id,
+            vote,
+            meta: snapshot.meta,
+            data: snapshot.snapshot.into_inner(),
+        };
+        let fut = self.pool.call(self.target, ChannelKind::Snapshot, &req);
+        tokio::select! {
+            closed = cancel => Err(StreamingError::Closed(closed)),
+            res = fut => match res {
+                Ok(RpcResponse::InstallFullSnapshot(Ok(r))) => Ok(r),
+                Ok(RpcResponse::InstallFullSnapshot(Err(msg))) | Ok(RpcResponse::Err(msg)) => {
+                    Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(msg))))
+                }
+                Ok(_) => Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(
+                    "unexpected snapshot RPC response",
+                )))),
+                Err(err) => Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(
+                    err.to_string(),
+                )))),
+            }
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<ClusterTypeConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, RPCError<ClusterTypeConfig>>
+    {
+        let resp = self
+            .pool
+            .call(
+                self.target,
+                self.channel,
+                &RpcRequest::TransferLeader {
+                    group_id: self.group_id,
+                    req,
+                },
+            )
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+            })?;
+        match resp {
+            RpcResponse::TransferLeader(Ok(r)) => Ok(r),
+            RpcResponse::TransferLeader(Err(msg)) | RpcResponse::Err(msg) => Err(
+                RPCError::Unreachable(Unreachable::new(&AnyError::error(msg))),
+            ),
+            _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
+                "unexpected TransferLeader RPC response",
+            )))),
+        }
+    }
+
+    fn backoff(&self) -> Option<Backoff> {
+        Some(Backoff::new(std::iter::repeat(Duration::from_millis(200))))
+    }
+}

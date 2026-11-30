@@ -1,0 +1,18 @@
+# 轻量 RPC, 心跳合批与单源路由规约
+
+本规约定义 `RouteSnapshot` 单一权威路由视图, 多路复用二进制 TCP `RpcTransport`, `AppendBatcher` 心跳合批以及集群 `Pub/Sub` 广播.
+
+## 1. 单一事实源路由 (`RouteSnapshot` + `RouteStore`)
+
+- `RouteSnapshot` 覆盖全部 `16384` `Slot` 与 `SlotState` (`Stable`, `Migrating`, `Importing`, `CuttingOver`) 以及各组 `GroupTopology` (`members`, `leader`).
+- `RouteStore` 封装 `ArcSwap<RouteSnapshot>`, 仅由 `MetaRaft` 状态机原子发布, 读路径无锁 `load()`.
+- `route_slot(local_node, slot, is_write, asking)` 按 `SlotState` 与本地 Leader 归属精确返回 `Ok(group_id)`, `Error::Moved`, `Error::Ask` 或 `Error::ClusterDown`.
+
+## 2. 通道隔离 `RpcTransport` 与 `AppendBatcher`
+
+- **轻量二进制帧**: `[len:4B BE][req_id:8B BE][postcard_body]` 运行在原生 `tokio` TCP 长连接之上, 单帧上限 `64 MiB`, 支持并发请求多路复用与断连自动重连.
+- **三通道防队头阻塞**: 按 `(NodeId, ChannelKind)` 隔离 `Replication`, `Heartbeat` 与 `Snapshot` 连接, 分别对应 `RaftNetworkFactory::new_client`, `new_heartbeat_client` 与 `new_snapshot_client`.
+- **心跳合批 (`AppendBatcher`)**: 关闭组内独立定时心跳 (`enable_heartbeat = false`), 节点级统一定时器触发全组心跳并经 `AppendBatcher` 按 `1 ms` 窗口合并为单条 `RpcRequest::AppendBatch`, 消除 MultiRaft 心跳风暴.
+- **集群 `Pub/Sub` 广播**: `ClusterNode::publish_cluster_pubsub` 先本地投递 `PubSubHub`, 并通过 `RpcTransport` 并发广播 `RpcRequest::PubSubBroadcast` 至集群其余节点.
+
+对应组件白盒测试见 [rpc-and-routing-test.md](./rpc-and-routing-test.md).

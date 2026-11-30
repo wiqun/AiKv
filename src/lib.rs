@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! AiKv: 基于 AiDb 的高性能 RESP2/RESP3 兼容持久化键值服务端.
 
+pub mod cluster;
 pub mod codec;
 pub mod common;
 pub mod engine;
@@ -10,6 +11,11 @@ pub mod script;
 pub mod server;
 pub mod storage;
 
+pub use cluster::{
+    AppendBatcher, ClusterNode, GroupId, GroupRole, GroupTopology, META_GROUP_ID, MetaCommand,
+    NodeEndpoint, NodeId, RaftLogDB, RouteSnapshot, RouteStore, SlotEntry, SlotState,
+    data_group_id,
+};
 pub use codec::{
     DataType, DecodedSubkey, DumpValue, MetaHeader, MetaValue, StreamId, SubkeyTag,
     VersionGenerator,
