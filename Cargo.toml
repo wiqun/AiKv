@@ -14,7 +14,11 @@ zstd = ["aidb/zstd"]
 [dependencies]
 aidb = { path = "../aidb" }
 bytes = { version = "1", features = ["serde"] }
+itoa = "1"
+memchr = "2"
+parking_lot = "0.12"
 rustc-hash = "2"
+ryu = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
