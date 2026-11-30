@@ -1,0 +1,399 @@
+//! 分层配置模型, 共享编码常量与编译期 `BITFIELD` 位序开关.
+
+use aidb::CompressionType;
+use serde::{Deserialize, Serialize};
+
+use crate::common::error::Result;
+
+/// 服务端固定暴露逻辑库编号.
+pub const DEFAULT_DB_INDEX: usize = 0;
+
+/// `InlineString` 与 `ChunkedString` 晋升阈值 (`32 KiB`).
+pub const INLINE_STRING_THRESHOLD_BYTES: usize = 32 * 1024;
+
+/// `ChunkedString` 固定稀疏分块大小 (`4 KiB`).
+pub const CHUNKED_STRING_SEGMENT_BYTES: usize = 4 * 1024;
+
+/// 集合元素最大允许字节长度 (`65_535 B`).
+pub const MAX_COLLECTION_ELEMENT_BYTES: usize = 65_535;
+
+/// 集合逻辑主名禁止包含的保留字节.
+pub const COLLECTION_KEY_FORBIDDEN_BYTE: u8 = 0x01;
+
+/// `BITFIELD` 字节内位序枚举.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitfieldBitOrder {
+    MsbFirst,
+    LsbFirst,
+}
+
+#[cfg(not(feature = "bitfield-lsb"))]
+pub const BITFIELD_BIT_ORDER: BitfieldBitOrder = BitfieldBitOrder::MsbFirst;
+
+#[cfg(feature = "bitfield-lsb")]
+pub const BITFIELD_BIT_ORDER: BitfieldBitOrder = BitfieldBitOrder::LsbFirst;
+
+/// 返回当前构建是否启用 `LSB-first` 兼容位序.
+pub const fn is_bitfield_lsb_first() -> bool {
+    matches!(BITFIELD_BIT_ORDER, BitfieldBitOrder::LsbFirst)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiKvConfig {
+    pub server: ServerConfig,
+    pub storage: StorageConfig,
+    pub script: ScriptConfig,
+    pub cluster: ClusterConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub max_clients: usize,
+    pub storage_worker_threads: usize,
+    pub script_worker_threads: usize,
+    pub key_lock_buckets: usize,
+    pub proto_max_bulk_len: usize,
+    pub proto_max_buffer_size: usize,
+    pub proto_max_parse_depth: usize,
+    pub read_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub tcp_nodelay: bool,
+    pub tcp_keepalive_secs: u64,
+    pub requirepass: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    pub data_dir: String,
+    pub sync_wal: bool,
+    pub block_cache_bytes: usize,
+    pub write_buffer_manager_bytes: usize,
+    pub table_cache_capacity: usize,
+    pub meta_cf_write_buffer_bytes: usize,
+    pub subkey_cf_write_buffer_bytes: usize,
+    pub compression: CompressionType,
+    pub periodic_compaction_secs: u64,
+    pub tombstone_grace_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScriptConfig {
+    pub timeout_ms: u64,
+    pub memory_limit_bytes: usize,
+    pub cache_max_scripts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub node_id: u16,
+    pub data_group_count: u16,
+    pub raft_log_dir: String,
+    pub raft_write_buffer_bytes: usize,
+    pub raft_block_cache_bytes: usize,
+    pub heartbeat_interval_ms: u64,
+    pub election_timeout_min_ms: u64,
+    pub election_timeout_max_ms: u64,
+    pub rpc_connect_timeout_ms: u64,
+    pub rpc_request_timeout_ms: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:6379".into(),
+            max_clients: 10_000,
+            storage_worker_threads: 8,
+            script_worker_threads: 4,
+            key_lock_buckets: 4096,
+            proto_max_bulk_len: 512 * 1024 * 1024,
+            proto_max_buffer_size: 64 * 1024 * 1024,
+            proto_max_parse_depth: 64,
+            read_timeout_ms: 0,
+            idle_timeout_ms: 0,
+            tcp_nodelay: true,
+            tcp_keepalive_secs: 60,
+            requirepass: None,
+        }
+    }
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: "./data".into(),
+            sync_wal: false,
+            block_cache_bytes: 256 * 1024 * 1024,
+            write_buffer_manager_bytes: 256 * 1024 * 1024,
+            table_cache_capacity: 1000,
+            meta_cf_write_buffer_bytes: 16 * 1024 * 1024,
+            subkey_cf_write_buffer_bytes: 64 * 1024 * 1024,
+            compression: CompressionType::Lz4,
+            periodic_compaction_secs: 86_400,
+            tombstone_grace_secs: 300,
+        }
+    }
+}
+
+impl Default for ScriptConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 5_000,
+            memory_limit_bytes: 64 * 1024 * 1024,
+            cache_max_scripts: 4_096,
+        }
+    }
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: 1,
+            data_group_count: 16,
+            raft_log_dir: "./raft_log".into(),
+            raft_write_buffer_bytes: 32 * 1024 * 1024,
+            raft_block_cache_bytes: 16 * 1024 * 1024,
+            heartbeat_interval_ms: 100,
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            rpc_connect_timeout_ms: 1_000,
+            rpc_request_timeout_ms: 3_000,
+        }
+    }
+}
+
+impl AiKvConfig {
+    /// 构造低资源消耗的测试预设配置.
+    pub fn for_testing() -> Self {
+        let mut cfg = Self::default();
+        cfg.server.storage_worker_threads = 2;
+        cfg.server.script_worker_threads = 1;
+        cfg.storage.block_cache_bytes = 8 * 1024 * 1024;
+        cfg.storage.write_buffer_manager_bytes = 8 * 1024 * 1024;
+        cfg.storage.table_cache_capacity = 64;
+        cfg.storage.meta_cf_write_buffer_bytes = 256 * 1024;
+        cfg.storage.subkey_cf_write_buffer_bytes = 512 * 1024;
+        cfg.script.memory_limit_bytes = 4 * 1024 * 1024;
+        cfg.script.cache_max_scripts = 64;
+        cfg.cluster.raft_write_buffer_bytes = 2 * 1024 * 1024;
+        cfg.cluster.raft_block_cache_bytes = 2 * 1024 * 1024;
+        cfg
+    }
+
+    /// 校验全量配置合法性与参数边界.
+    pub fn validate(&self) -> Result<()> {
+        validate_server(&self.server)?;
+        validate_storage(&self.storage)?;
+        validate_script(&self.script)?;
+        validate_cluster(&self.cluster)
+    }
+}
+
+fn cfg_err(msg: impl Into<String>) -> crate::common::error::Error {
+    crate::common::error::Error::Config(msg.into())
+}
+
+fn validate_server(s: &ServerConfig) -> Result<()> {
+    if s.bind.trim().is_empty() {
+        return Err(cfg_err("server.bind must not be empty"));
+    }
+    if s.max_clients == 0 {
+        return Err(cfg_err("server.max_clients must be >= 1"));
+    }
+    if s.storage_worker_threads == 0 || s.script_worker_threads == 0 {
+        return Err(cfg_err("worker thread counts must be >= 1"));
+    }
+    if s.key_lock_buckets < 64 || !s.key_lock_buckets.is_power_of_two() {
+        return Err(cfg_err(
+            "server.key_lock_buckets must be power-of-two >= 64",
+        ));
+    }
+    if s.proto_max_bulk_len < 1024 {
+        return Err(cfg_err("server.proto_max_bulk_len must be >= 1024"));
+    }
+    let min_buf = s.proto_max_bulk_len.clamp(4096, 64 * 1024);
+    if s.proto_max_buffer_size < min_buf || s.proto_max_parse_depth == 0 {
+        return Err(cfg_err("invalid protocol buffer size or parse depth"));
+    }
+    if matches!(&s.requirepass, Some(p) if p.is_empty()) {
+        return Err(cfg_err("server.requirepass must not be empty when set"));
+    }
+    Ok(())
+}
+
+fn validate_storage(st: &StorageConfig) -> Result<()> {
+    const MIB: usize = 1024 * 1024;
+    if st.data_dir.trim().is_empty() {
+        return Err(cfg_err("storage.data_dir must not be empty"));
+    }
+    if st.block_cache_bytes < MIB || st.write_buffer_manager_bytes < MIB {
+        return Err(cfg_err(
+            "block_cache_bytes and write_buffer_manager_bytes must be >= 1 MiB",
+        ));
+    }
+    if st.table_cache_capacity < 16 {
+        return Err(cfg_err("storage.table_cache_capacity must be >= 16"));
+    }
+    if st.meta_cf_write_buffer_bytes < 64 * 1024 || st.subkey_cf_write_buffer_bytes < 64 * 1024 {
+        return Err(cfg_err("CF write buffer sizes must be >= 64 KiB"));
+    }
+    if st.compression == CompressionType::Zstd && !cfg!(feature = "zstd") {
+        return Err(cfg_err(
+            "CompressionType::Zstd requires cargo `zstd` feature",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_script(sc: &ScriptConfig) -> Result<()> {
+    if sc.timeout_ms == 0 {
+        return Err(cfg_err("script.timeout_ms must be >= 1"));
+    }
+    if sc.memory_limit_bytes < 1024 * 1024 {
+        return Err(cfg_err("script.memory_limit_bytes must be >= 1 MiB"));
+    }
+    if sc.cache_max_scripts == 0 {
+        return Err(cfg_err("script.cache_max_scripts must be >= 1"));
+    }
+    Ok(())
+}
+
+fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
+    const MIB: usize = 1024 * 1024;
+    if cl.node_id > 1023 {
+        return Err(cfg_err("cluster.node_id must be <= 1023"));
+    }
+    if cl.data_group_count == 0 || cl.data_group_count > 16_384 {
+        return Err(cfg_err("cluster.data_group_count must be in 1..=16384"));
+    }
+    if cl.raft_log_dir.trim().is_empty() {
+        return Err(cfg_err("cluster.raft_log_dir must not be empty"));
+    }
+    if cl.raft_write_buffer_bytes < MIB || cl.raft_block_cache_bytes < MIB {
+        return Err(cfg_err("cluster raft buffer/cache sizes must be >= 1 MiB"));
+    }
+    if cl.heartbeat_interval_ms == 0
+        || cl.election_timeout_min_ms <= cl.heartbeat_interval_ms
+        || cl.election_timeout_max_ms <= cl.election_timeout_min_ms
+    {
+        return Err(cfg_err(
+            "invalid cluster heartbeat/election timeout hierarchy",
+        ));
+    }
+    if cl.rpc_connect_timeout_ms == 0 || cl.rpc_request_timeout_ms == 0 {
+        return Err(cfg_err("cluster rpc timeouts must be >= 1"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::error::Error;
+
+    #[test]
+    fn default_and_testing_configs_validate_ok() {
+        assert!(AiKvConfig::default().validate().is_ok());
+        assert!(AiKvConfig::for_testing().validate().is_ok());
+    }
+
+    #[test]
+    fn server_and_storage_invalid_bounds_rejected() {
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.server.bind = String::new();
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.server.max_clients = 0;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.server.key_lock_buckets = 100;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.server.key_lock_buckets = 32;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.server.proto_max_bulk_len = 512;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.block_cache_bytes = 512 * 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.table_cache_capacity = 8;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.meta_cf_write_buffer_bytes = 32 * 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn script_and_cluster_invalid_bounds_rejected() {
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.script.timeout_ms = 0;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.script.memory_limit_bytes = 512 * 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.node_id = 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.data_group_count = 0;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.election_timeout_min_ms = cfg.cluster.heartbeat_interval_ms;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.election_timeout_max_ms = cfg.cluster.election_timeout_min_ms;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+    }
+
+    #[test]
+    fn zstd_and_bitfield_feature_gates() {
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.compression = CompressionType::Zstd;
+        if cfg!(feature = "zstd") {
+            assert!(cfg.validate().is_ok());
+        } else {
+            assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        }
+
+        if cfg!(feature = "bitfield-lsb") {
+            assert_eq!(BITFIELD_BIT_ORDER, BitfieldBitOrder::LsbFirst);
+            assert!(is_bitfield_lsb_first());
+        } else {
+            assert_eq!(BITFIELD_BIT_ORDER, BitfieldBitOrder::MsbFirst);
+            assert!(!is_bitfield_lsb_first());
+        }
+    }
+
+    #[test]
+    fn serde_partial_defaults_and_unknown_field_rejected() {
+        let parsed: AiKvConfig =
+            serde_json::from_str(r#"{"server":{"max_clients":256}}"#).expect("partial json");
+        assert_eq!(parsed.server.max_clients, 256);
+        assert_eq!(parsed.server.key_lock_buckets, 4096);
+        assert_eq!(parsed.cluster.data_group_count, 16);
+
+        let unknown = serde_json::from_str::<AiKvConfig>(r#"{"server":{"bogus":1}}"#);
+        assert!(unknown.is_err());
+    }
+}
