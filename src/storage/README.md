@@ -18,7 +18,7 @@
 
 ## 3. 核心对外抽象
 
-- 存储实例与快照: `DataDB`, `DataSnapshot`, `SlotExportResult`, `install_slot_range_from_ssts`
+- 存储实例与快照: `DataDB`, `DataSnapshot`, `OwnedDataSnapshot`, `SlotExportResult`, `install_slot_range_from_ssts`
 - 读写视图与批量: `CfKind`, `StorageOp`, `StorageBatch`, `StoreView`, `TxOverlay`, `SegmentCache`
 - 压实过滤器: `MetaFilter`, `SubkeyFilter`
 

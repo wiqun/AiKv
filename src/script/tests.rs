@@ -1,0 +1,516 @@
+//! `script` 组件白盒集成测试: 沙箱隔离, 并发 `SCRIPT KILL`, 全业务 Lua 剧本与 `DataDB` 端到端.
+
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tempfile::tempdir;
+
+use super::*;
+use crate::common::{AiKvConfig, ScriptConfig, ServerMetrics};
+use crate::engine::{CommandEngine, ManualClock};
+use crate::protocol::RespValue;
+use crate::storage::view::tests::MemStoreView;
+use crate::storage::{DataDB, StorageOp};
+
+fn apply_mem(base: &MemStoreView, batch: &crate::storage::StorageBatch) {
+    for op in batch.ops() {
+        match op {
+            StorageOp::Put { cf, key, value } => base.insert(*cf, key, value),
+            StorageOp::Delete { cf, key } => {
+                base.cfs[*cf as usize].write().remove(key);
+            }
+            StorageOp::DeleteRange { .. } => {}
+        }
+    }
+}
+
+fn eval_mem(
+    rt: &ScriptRuntime,
+    base: &Arc<MemStoreView>,
+    script: &[u8],
+    keys: &[&[u8]],
+    argv: &[&[u8]],
+) -> Result<RespValue> {
+    let ks = keys.iter().map(|k| Bytes::copy_from_slice(k)).collect();
+    let av = argv.iter().map(|a| Bytes::copy_from_slice(a)).collect();
+    let out = rt.eval(Arc::clone(base) as Arc<dyn StoreView>, script, ks, av)?;
+    apply_mem(base, &out.batch);
+    Ok(out.value)
+}
+
+fn engine_exec_mem(
+    engine: &CommandEngine,
+    base: &MemStoreView,
+    cmd: &str,
+    args: &[&[u8]],
+) -> Result<RespValue> {
+    let av: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
+    let (resp, batch) = engine.execute(base, cmd, &av)?;
+    apply_mem(base, &batch);
+    Ok(resp)
+}
+
+fn make_runtime(threads: usize) -> (Arc<CommandEngine>, ScriptRuntime) {
+    let cfg = AiKvConfig::for_testing().script;
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let rt = ScriptRuntime::new(Arc::clone(&engine), &cfg, threads).expect("runtime");
+    (engine, rt)
+}
+
+#[test]
+fn scr_sbx_01_02_sandbox_hardening_and_zero_cross_call_pollution() {
+    let (_, rt) = make_runtime(1);
+    let base = Arc::new(MemStoreView::default());
+
+    for dangerous in [
+        b"return os.clock()" as &[u8],
+        b"return io.open('/etc/passwd')",
+        b"return require('os')",
+        b"return dofile('x')",
+        b"return string.dump(function() return 1 end)",
+        b"_G.evil = 1; return _G.evil",
+        b"cjson.encode = 1",
+        b"bit.bor = 1",
+        b"string.sub = 1",
+        b"redis.call = 1",
+    ] {
+        assert!(
+            eval_mem(&rt, &base, dangerous, &[], &[]).is_err(),
+            "must block: {}",
+            String::from_utf8_lossy(dangerous)
+        );
+    }
+
+    // 同一 SHA1 两次调用隔离裸全局变量
+    let script = b"local prev = g_tmp; g_tmp = ARGV[1]; return prev";
+    let r1 = eval_mem(&rt, &base, script, &[], &[b"first"]).expect("r1");
+    let r2 = eval_mem(&rt, &base, script, &[], &[b"second"]).expect("r2");
+    assert_eq!(r1, RespValue::BulkString(None));
+    assert_eq!(r2, RespValue::BulkString(None));
+}
+
+#[test]
+fn scr_sbx_03_04_readonly_noscript_and_error_rollback() {
+    let clock = Arc::new(ManualClock::new(123_456));
+    let engine = Arc::new(CommandEngine::with_clock(1, clock).expect("engine"));
+    let cfg = AiKvConfig::for_testing().script;
+    let rt = ScriptRuntime::new(Arc::clone(&engine), &cfg, 1).expect("rt");
+    let base = Arc::new(MemStoreView::default());
+
+    // EVAL_RO 允许 TIME / PING / GET, 拒绝 SET
+    let ro_ok = rt
+        .eval_ro(
+            Arc::clone(&base) as Arc<dyn StoreView>,
+            b"local t = redis.call('TIME'); local p = redis.call('PING'); return {t[1], p.ok}",
+            vec![],
+            vec![],
+        )
+        .expect("eval_ro");
+    assert_eq!(
+        ro_ok.value,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"123"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"PONG"))),
+        ]))
+    );
+    let ro_err = rt.eval_ro(
+        Arc::clone(&base) as Arc<dyn StoreView>,
+        b"return redis.call('SET', KEYS[1], ARGV[1])",
+        vec![Bytes::from_static(b"k")],
+        vec![Bytes::from_static(b"v")],
+    );
+    assert!(matches!(ro_err, Err(Error::ReadOnly(_))));
+
+    // NOSCRIPT 命令禁止在脚本中调用
+    for forbidden in [
+        b"return redis.call('EVAL', 'return 1', 0)" as &[u8],
+        b"return redis.call('SCRIPT', 'FLUSH')",
+        b"return redis.call('SUBSCRIBE', 'ch')",
+    ] {
+        assert!(eval_mem(&rt, &base, forbidden, &[], &[]).is_err());
+    }
+
+    // 脚本失败时 TxOverlay 丢弃回滚, 且正常 SET 后再出错不产生任何持久化变更
+    let fail_script = b"redis.call('SET', KEYS[1], 'dirty'); error('boom')";
+    assert!(eval_mem(&rt, &base, fail_script, &[b"rb_k"], &[]).is_err());
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"rb_k"]).expect("get"),
+        RespValue::BulkString(None)
+    );
+}
+
+#[test]
+fn scr_sbx_05_script_flush_epoch_and_load_validation() {
+    let (_, rt) = make_runtime(1);
+    let base = Arc::new(MemStoreView::default());
+
+    assert!(rt.script_load(b"invalid lua @@@").is_err());
+    let sha = rt
+        .script_load(b"return tonumber(ARGV[1]) + 1")
+        .expect("load");
+    assert_eq!(rt.script_exists(&[&sha, "0000"]), vec![true, false]);
+
+    let res = rt
+        .evalsha(
+            Arc::clone(&base) as Arc<dyn StoreView>,
+            &sha,
+            vec![],
+            vec![Bytes::from_static(b"41")],
+        )
+        .expect("evalsha");
+    assert_eq!(res.value, RespValue::Integer(42));
+
+    let e0 = rt.cache_epoch();
+    let e1 = rt.script_flush();
+    assert_eq!(e1, e0 + 1);
+    assert_eq!(rt.script_exists(&[&sha]), vec![false]);
+    assert!(matches!(
+        rt.evalsha(
+            Arc::clone(&base) as Arc<dyn StoreView>,
+            &sha,
+            vec![],
+            vec![]
+        ),
+        Err(Error::NoScript(_))
+    ));
+}
+
+#[test]
+fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let cfg = ScriptConfig {
+        timeout_ms: 80,
+        memory_limit_bytes: 2 * 1024 * 1024,
+        cache_max_scripts: 64,
+    };
+    let rt = Arc::new(ScriptRuntime::new(engine, &cfg, 2).expect("rt"));
+    let base = Arc::new(MemStoreView::default());
+
+    // 空闲时 NOTBUSY
+    assert!(matches!(
+        rt.dispatch_script_command(&[Bytes::from_static(b"KILL")]),
+        Ok(RespValue::Error(ref m)) if m.starts_with("NOTBUSY ")
+    ));
+
+    // 超时终止
+    assert!(eval_mem(&rt, &base, b"while true do end", &[], &[]).is_err());
+
+    // 内存超限后 VM 仍可正常执行后续脚本
+    assert!(
+        eval_mem(
+            &rt,
+            &base,
+            b"local t = {}; for i = 1, 200000 do t[i] = string.rep('x', 64) end; return #t",
+            &[],
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        eval_mem(&rt, &base, b"return 7", &[], &[]).expect("recover"),
+        RespValue::Integer(7)
+    );
+
+    // 并发两线程: 死循环只读脚本可被精确 kill, 同时另一条正常脚本不受影响
+    let cfg_long = ScriptConfig {
+        timeout_ms: 5_000,
+        memory_limit_bytes: 4 * 1024 * 1024,
+        cache_max_scripts: 64,
+    };
+    let rt2 = Arc::new(
+        ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("e")), &cfg_long, 2).expect("rt2"),
+    );
+    let rt_bg = Arc::clone(&rt2);
+    let base_bg = Arc::clone(&base);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let req_id = rt_bg
+        .submit_eval(
+            b"while true do end",
+            EvalRequest {
+                view: base_bg,
+                keys: vec![],
+                argv: vec![],
+                read_only: false,
+            },
+            move |res| {
+                let _ = done_tx.send(res);
+            },
+        )
+        .expect("submit spin");
+
+    thread::sleep(Duration::from_millis(20));
+    let normal = eval_mem(&rt2, &base, b"return 99", &[], &[]).expect("concurrent normal");
+    assert_eq!(normal, RespValue::Integer(99));
+    rt2.kill_request(req_id).expect("kill spin");
+    let killed = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("spin finished");
+    assert!(killed.is_err());
+}
+
+#[test]
+fn scr_biz_01_all_business_lua_scripts_pass() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let engine = Arc::new(CommandEngine::with_clock(1, clock).expect("engine"));
+    let cfg = AiKvConfig::for_testing().script;
+    let rt = ScriptRuntime::new(Arc::clone(&engine), &cfg, 2).expect("rt");
+    let base = Arc::new(MemStoreView::default());
+
+    // BIZ-LUA-01: 5 Key 级联淘汰
+    let cascade = br#"
+        local main_z, detail_h, meta_h, idx_z, stat_h = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+        local member, score, detail, cap = ARGV[1], tonumber(ARGV[2]), ARGV[3], tonumber(ARGV[4])
+        redis.call('ZADD', main_z, score, member)
+        redis.call('ZADD', idx_z, score, member)
+        redis.call('HSET', detail_h, member, detail)
+        redis.call('HSET', meta_h, 'last', member)
+        local cnt = redis.call('ZCARD', main_z)
+        if cnt > cap then
+            local evicted = redis.call('ZRANGE', main_z, 0, cnt - cap - 1)
+            redis.call('ZREMRANGEBYRANK', main_z, 0, cnt - cap - 1)
+            for _, m in ipairs(evicted) do
+                redis.call('ZREM', idx_z, m)
+                redis.call('HDEL', detail_h, m)
+            end
+        end
+        local final_cnt = redis.call('ZCARD', main_z)
+        redis.call('HSET', stat_h, 'count', tostring(final_cnt))
+        return final_cnt
+    "#;
+    for i in 1..=8 {
+        let u = format!("u{i}");
+        let s = (i * 10).to_string();
+        let d = format!("d{i}");
+        let res = eval_mem(
+            &rt,
+            &base,
+            cascade,
+            &[b"mz", b"dh", b"mh", b"iz", b"sh"],
+            &[u.as_bytes(), s.as_bytes(), d.as_bytes(), b"5"],
+        )
+        .expect("biz-lua-01");
+        assert_eq!(res, RespValue::Integer(i.min(5)));
+    }
+
+    // BIZ-LUA-02: 52-bit 位打包 + 自毁
+    let pack = br#"
+        local score = tonumber(ARGV[2]) * 4294967296 + tonumber(ARGV[3])
+        redis.call('ZADD', KEYS[1], score, ARGV[1])
+        redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
+        local total = redis.call('INCR', KEYS[3])
+        if total >= tonumber(ARGV[4]) then
+            redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+            return 0
+        end
+        return score
+    "#;
+    let s1 = eval_mem(
+        &rt,
+        &base,
+        pack,
+        &[b"pz", b"ph", b"pc"],
+        &[b"m1", b"1048575", b"1700000001", b"2"],
+    )
+    .expect("s1");
+    assert_eq!(
+        s1,
+        RespValue::Integer(1_048_575 * (1i64 << 32) + 1_700_000_001)
+    );
+    assert_eq!(
+        eval_mem(
+            &rt,
+            &base,
+            pack,
+            &[b"pz", b"ph", b"pc"],
+            &[b"m2", b"1", b"1700000002", b"2"]
+        )
+        .expect("s2"),
+        RespValue::Integer(0)
+    );
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "EXISTS", &[b"pz", b"ph", b"pc"]).expect("gone"),
+        RespValue::Integer(0)
+    );
+
+    // BIZ-LUA-03: cjson UTF-8 中文/Emoji 往返
+    let cjson_rt = br#"
+        local obj = cjson.decode(ARGV[1])
+        obj.status = 'reviewed'
+        obj.reply = ARGV[2]
+        return cjson.encode(obj)
+    "#;
+    let out = eval_mem(
+        &rt,
+        &base,
+        cjson_rt,
+        &[],
+        &[
+            "{\"author\":\"测试用户\",\"text\":\"第一行\\n第二行\"}".as_bytes(),
+            "回复😀成功".as_bytes(),
+        ],
+    )
+    .expect("cjson");
+    let RespValue::BulkString(Some(raw)) = out else {
+        panic!("expected bulk");
+    };
+    let text = String::from_utf8(raw.to_vec()).expect("utf8");
+    assert!(text.contains("测试用户") && text.contains("回复😀成功") && !text.contains("\\u00e6"));
+
+    // BIZ-LUA-04: TIME + ZRANGEBYSCORE + ZRANGEBYLEX + 动态 #KEYS
+    engine_exec_mem(
+        &engine,
+        &base,
+        "ZADD",
+        &[b"lexz", b"0", b"lease_a", b"0", b"lease_b"],
+    )
+    .expect("zadd");
+    let lex_out = eval_mem(
+        &rt,
+        &base,
+        b"local t = redis.call('TIME'); return redis.call('ZRANGEBYLEX', KEYS[1], '-', '+', 'LIMIT', 0, 1)",
+        &[b"lexz"],
+        &[],
+    )
+    .expect("lex");
+    assert_eq!(
+        lex_out,
+        RespValue::Array(Some(vec![RespValue::BulkString(Some(Bytes::from_static(
+            b"lease_a"
+        )))]))
+    );
+
+    // BIZ-BIT-02: bit.bor + 含 \0 字节字符串
+    let mut rec = vec![0x01u8, 0, 0, 0, 0, 0, 0, 0, 0x07, 0xd0, 1, 0];
+    let merged = eval_mem(
+        &rt,
+        &base,
+        br#"
+            redis.call('SETRANGE', KEYS[1], 0, ARGV[1])
+            local old = redis.call('GETRANGE', KEYS[1], 0, 11)
+            local m = bit.bor(string.byte(old, 1), 0x02)
+            redis.call('SETRANGE', KEYS[1], 0, string.char(m) .. string.sub(old, 2))
+            return string.byte(redis.call('GETRANGE', KEYS[1], 0, 11), 1)
+        "#,
+        &[b"bit_k"],
+        &[&rec],
+    )
+    .expect("bit.bor");
+    assert_eq!(merged, RespValue::Integer(0x03));
+    rec.clear();
+
+    // BIZ-TS-03: 递归 tValues 32 参数展开 + BIZ-CHAT-02 unpack
+    let tvalues = br#"
+        local function tValues(t, idx)
+            idx = idx or 1
+            if idx > #t then return end
+            return t[idx], tValues(t, idx + 1)
+        end
+        return redis.call('HSET', KEYS[1], tValues(ARGV))
+    "#;
+    let mut args_32 = Vec::new();
+    let pairs: Vec<String> = (0..32).map(|i| format!("k{i}")).collect();
+    for p in &pairs {
+        args_32.push(p.as_bytes());
+    }
+    assert_eq!(
+        eval_mem(&rt, &base, tvalues, &[b"tv_h"], &args_32).expect("tvalues"),
+        RespValue::Integer(16)
+    );
+    let unpack_res = eval_mem(
+        &rt,
+        &base,
+        b"redis.call('MSET', unpack(ARGV)); return redis.call('GET', ARGV[1])",
+        &[],
+        &[b"uk1", b"uv1", b"uk2", b"uv2"],
+    )
+    .expect("unpack");
+    assert_eq!(
+        unpack_res,
+        RespValue::BulkString(Some(Bytes::from_static(b"uv1")))
+    );
+
+    // BIZ-EXT-03: Streams XREVRANGE -> XDEL -> XADD
+    engine_exec_mem(
+        &engine,
+        &base,
+        "XADD",
+        &[b"s1", b"1-0", b"id", b"101", b"ver", b"1"],
+    )
+    .expect("xadd");
+    let new_id = eval_mem(
+        &rt,
+        &base,
+        br#"
+            local last = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
+            local old_id = last[1][1]
+            local fields = last[1][2]
+            redis.call('XDEL', KEYS[1], old_id)
+            return redis.call('XADD', KEYS[1], '*', 'id', fields[2], 'ver', ARGV[1])
+        "#,
+        &[b"s1"],
+        &[b"2"],
+    )
+    .expect("stream lua");
+    assert!(matches!(new_id, RespValue::BulkString(Some(_))));
+}
+
+#[test]
+fn scr_e2e_01_datadb_owned_snapshot_persistence_and_metrics() {
+    let dir = tempdir().expect("tmp");
+    let cfg = AiKvConfig::for_testing();
+    let db = Arc::new(DataDB::open(dir.path(), &cfg.storage).expect("open db"));
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let metrics = Arc::new(ServerMetrics::new());
+    let rt = ScriptRuntime::with_metrics(
+        Arc::clone(&engine),
+        &cfg.script,
+        2,
+        Some(Arc::clone(&metrics)),
+    )
+    .expect("rt");
+
+    let script = b"redis.call('INCRBY', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])";
+    let out1 = rt
+        .eval(
+            Arc::new(db.owned_snapshot()),
+            script,
+            vec![Bytes::from_static(b"e2e_cnt")],
+            vec![Bytes::from_static(b"10")],
+        )
+        .expect("e2e eval1");
+    assert_eq!(
+        out1.value,
+        RespValue::BulkString(Some(Bytes::from_static(b"10")))
+    );
+    db.apply_batch(&out1.batch, false).expect("apply1");
+
+    let sha = sha1_hex(script);
+    assert!(matches!(
+        rt.evalsha(
+            Arc::new(db.owned_snapshot()),
+            "0000000000000000000000000000000000000000",
+            vec![],
+            vec![]
+        ),
+        Err(Error::NoScript(_))
+    ));
+    let out2 = rt
+        .evalsha(
+            Arc::new(db.owned_snapshot()),
+            &sha,
+            vec![Bytes::from_static(b"e2e_cnt")],
+            vec![Bytes::from_static(b"5")],
+        )
+        .expect("e2e evalsha");
+    assert_eq!(
+        out2.value,
+        RespValue::BulkString(Some(Bytes::from_static(b"15")))
+    );
+    db.apply_batch(&out2.batch, true).expect("apply2");
+
+    let snap = metrics.snapshot();
+    assert_eq!(snap.eval_cache_hits, 1);
+    assert_eq!(snap.eval_cache_misses, 1);
+}

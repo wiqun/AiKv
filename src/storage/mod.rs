@@ -8,7 +8,7 @@ pub mod slot_snapshot;
 pub mod view;
 
 pub use batch::{CfKind, StorageBatch, StorageOp};
-pub use data_db::{DataDB, DataSnapshot};
+pub use data_db::{DataDB, DataSnapshot, OwnedDataSnapshot};
 pub use filters::{MetaFilter, SubkeyFilter};
 pub use segment_cache::SegmentCache;
 pub use slot_snapshot::{

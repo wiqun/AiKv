@@ -22,6 +22,23 @@ pub trait StoreView: Send + Sync {
     ) -> Result<()>;
 }
 
+impl<T: StoreView + ?Sized> StoreView for std::sync::Arc<T> {
+    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+        (**self).get_pinned(cf, key)
+    }
+
+    fn scan_range(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()> {
+        (**self).scan_range(cf, start, end, reverse, visitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OverlayEntry {
     Put(Vec<u8>),
