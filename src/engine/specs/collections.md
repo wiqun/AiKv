@@ -1,0 +1,24 @@
+# 集合与 Streams 契约
+
+定义 `Hash`, `Set`, `List`, `ZSet` 与 `Streams` 在统一 `MetaKey + CollectionVersion + Subkey` 模型下的存储与语义约束.
+
+对应白盒测试清单: [collections-test.md](./collections-test.md)
+
+## 1. 统一集合模型与守卫
+
+- 所有集合与 `Streams` 均由 `MetaCF` 元信息 (`CollectionVersion` + 元计数/边界) 与 `SubkeyCF` 元素记录组成, 不设小集合内联双路径;
+- 集合写入与 `RESTORE` 恢复前强制调用 `validate_collection_key` (拒绝 `0x01`) 与 `validate_collection_element` (拒绝 `> 65535 B`);
+- 集合操作 (`HDEL`/`SREM`/`LPOP`/`RPOP`/`LTRIM`/`ZREM`/`ZPOPMIN`/`ZPOPMAX`/`ZREMRANGEBY*`) 使 `size == 0` 时立即删除 `MetaKey` (`EXISTS == 0`);
+- 重建同名集合时由 `VersionGenerator` 分配全新 `CollectionVersion`, 立即逻辑屏蔽旧 `Subkey`.
+
+## 2. Hash, Set 与 List
+
+- `Hash` (`HSET`/`HMSET`/`HSETNX`/`HGET`/`HMGET`/`HDEL`/`HEXISTS`/`HLEN`/`HKEYS`/`HVALS`/`HGETALL`/`HINCRBY`/`HINCRBYFLOAT`): 无序协议语义, `SubkeyTag::Hash` 载荷为 `field`;
+- `Set` (`SADD`/`SREM`/`SISMEMBER`/`SMISMEMBER`/`SMEMBERS`/`SCARD`/`SPOP`/`SRANDMEMBER`): 无序协议语义, `SubkeyTag::Set` 载荷为 `member`, 支持正负 `count`;
+- `List` (`LPUSH`/`LPUSHX`/`RPUSH`/`RPUSHX`/`LPOP`/`RPOP`/`LLEN`/`LRANGE`/`LINDEX`/`LSET`/`LREM`/`LTRIM`/`LINSERT`): 初始游标 `u64::MAX / 2`, 保持 `[head, tail)` 严格连续 (`tail - head == size`); `LTRIM` 仅删裁剪端 `Subkey`, `LREM`/`LINSERT` 变更后分配新 `CollectionVersion` 紧凑重排.
+
+## 3. ZSet 与 Streams
+
+- `ZSet` 维护双 `Subkey`: `SubkeyTag::ZSetMember` (`member -> f64 BE`) 与 `SubkeyTag::ZSetScore` (`[encode_sortable_score(score): 8B][member] -> []`);
+- 支持 `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`/`INCR`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`/`ZREVRANGE`, `ZRANGEBYSCORE`/`ZREVRANGEBYSCORE`, `ZRANGEBYLEX`/`ZREVRANGEBYLEX`, `ZCOUNT`, `ZLEXCOUNT`, `ZINCRBY`, `ZPOPMIN`/`ZPOPMAX`, `ZREMRANGEBYRANK`/`ZREMRANGEBYSCORE`/`ZREMRANGEBYLEX`;
+- `Streams` (`XADD`/`XDEL`/`XRANGE`/`XREVRANGE`/`XLEN`): 支持 `*`, `<ms>-*` 与显式 `ms-seq` 且强制单调 `> last_id` (拒绝 `0-0`); `XDEL` 清空后保留 `MetaValue::Stream` 与 `last_id` 以维持后续 `XADD` 单调性.

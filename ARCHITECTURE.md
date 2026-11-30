@@ -14,6 +14,8 @@ flowchart TD
     server --> protocol
     script --> engine
     engine --> storage
+    engine --> protocol
+    engine --> pubsub
     cluster --> storage
     cluster --> pubsub
     storage --> codec
