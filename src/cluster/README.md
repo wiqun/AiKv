@@ -1,0 +1,29 @@
+# cluster 组件
+
+MultiRaft 分布式共识与节点间通信组件, 基于 `openraft v0.10.2` 构建全局唯一 `MetaRaft` (`group_id = 0`) 与 `N` 个 `DataGroup` (`group_id = 1..=N`), 负责节点级独立 `RaftLogDB` 异步攒批刷盘, 单源 `RouteSnapshot` 原子发布, 多路复用二进制 `RpcTransport`, `AppendBatcher` 心跳合批, `Slot` 区间 SST `Snapshot` 安全安装以及集群 `Pub/Sub` 广播.
+
+## 1. 职责与边界
+
+- **做什么**:
+  - 打开并管理节点级物理隔离 `RaftLogDB` (独占 `BlockCache` 与 `WriteBufferManager`, 仅共享 `DataDB` 的 `TableCache`), 通过专用异步刷盘线程攒批调用 `DB::sync_wal()` 后回调 `IOFlushed`;
+  - 维护 `MetaRaft` + `DataGroup` 状态机 (`GroupStateMachine`), 将业务 `StorageBatch` 与 `RaftMetaCF` 提交位点单次跨列族原子落盘, 并通过 `storage::export_slot_range_to_ssts` / `install_slot_range_from_ssts` 实现在线零关库 `Snapshot` 安装;
+  - 维护唯一权威 `RouteSnapshot` (`ArcSwap<RouteSnapshot>`), 提供 `MOVED`/`ASK`/`CLUSTERDOWN` 路由判定, 线性一致 `LeaseRead` 校验与 `PubSubHub` 全节点广播;
+  - 提供通道隔离的轻量二进制 TCP `RpcTransport` 与 `AppendBatcher` 批量心跳聚合.
+- **不做什么**:
+  - 不解析 `RESP2`/`RESP3` 客户端协议 (`protocol`/`server`), 不执行 Redis 数据命令 (`engine`/`script`), 不管理客户端连接或 `SlotLock`/`KeyLock` (`server`).
+
+## 2. 依赖关系
+
+- **下游依赖**: `common`, `codec`, `storage`, `pubsub`, 以及外部依赖 `openraft`, `arc-swap`, `postcard`, `futures-util`, `tokio`.
+
+## 3. 核心对外抽象
+
+- 集群节点与标识: `ClusterNode`, `NodeId`, `GroupId`, `NodeEndpoint`, `GroupRole`, `META_GROUP_ID`, `data_group_id`
+- 路由与拓扑: `RouteSnapshot`, `RouteStore`, `SlotEntry`, `SlotState`, `GroupTopology`, `MetaCommand`
+- 日志与传输: `RaftLogDB`, `AppendBatcher`
+
+## 4. 关联决策与详细契约导航
+
+- 关联决策: [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md).
+- 共识状态机, 双库日志与安全快照规约: [specs/consensus-and-logdb.md](./specs/consensus-and-logdb.md) | 对应组件白盒: [specs/consensus-and-logdb-test.md](./specs/consensus-and-logdb-test.md)
+- 轻量 RPC, 心跳合批与单源路由规约: [specs/rpc-and-routing.md](./specs/rpc-and-routing.md) | 对应组件白盒: [specs/rpc-and-routing-test.md](./specs/rpc-and-routing-test.md)
