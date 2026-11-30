@@ -1,0 +1,292 @@
+//! `server` 组件端到端 TCP 白盒集成测试.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use super::*;
+use crate::common::AiKvConfig;
+use crate::protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue, encode_bytes};
+
+async fn start_test_server(dir: &std::path::Path, requirepass: Option<&str>) -> AiKvServer {
+    let mut cfg = AiKvConfig::for_testing();
+    cfg.server.bind = "127.0.0.1:0".into();
+    cfg.server.storage_worker_threads = 2;
+    cfg.server.script_worker_threads = 2;
+    cfg.server.requirepass = requirepass.map(str::to_string);
+    cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+    AiKvServer::start(cfg).await.expect("start test server")
+}
+
+struct TestRespClient {
+    stream: TcpStream,
+    parser: RespParser,
+}
+
+impl TestRespClient {
+    async fn connect(addr: std::net::SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        Self {
+            stream,
+            parser: RespParser::new(ParseLimits::default()),
+        }
+    }
+
+    async fn send_cmd(&mut self, args: &[&[u8]]) -> RespValue {
+        let frame = RespValue::Array(Some(
+            args.iter()
+                .map(|a| RespValue::BulkString(Some(Bytes::copy_from_slice(a))))
+                .collect(),
+        ));
+        let wire = encode_bytes(&frame, ProtocolVersion::Resp2);
+        self.stream.write_all(&wire).await.expect("write");
+        self.read_reply().await
+    }
+
+    async fn read_reply(&mut self) -> RespValue {
+        let mut buf = [0u8; 8192];
+        loop {
+            if let Some(val) = self.parser.parse_next().expect("parse") {
+                return val;
+            }
+            let n = tokio::time::timeout(Duration::from_secs(3), self.stream.read(&mut buf))
+                .await
+                .expect("read timeout")
+                .expect("read io");
+            assert!(n > 0, "unexpected EOF");
+            self.parser.feed(&buf[..n]).expect("feed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn srv_net_01_resp2_resp3_pipeline_and_large_1_5mib_payload() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    // HELLO 3 切换 RESP3
+    let hello = cli.send_cmd(&[b"HELLO", b"3"]).await;
+    assert!(matches!(hello, RespValue::Map(_)));
+    assert!(
+        cli.send_cmd(&[b"HELLO", b"2"])
+            .await
+            .into_command_args()
+            .is_err()
+    );
+
+    // 单包流水线多命令
+    let mut batch = Vec::new();
+    for i in 0..5 {
+        let f = RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"SET"))),
+            RespValue::BulkString(Some(Bytes::from(format!("pk{i}")))),
+            RespValue::BulkString(Some(Bytes::from(format!("pv{i}")))),
+        ]));
+        batch.extend_from_slice(&encode_bytes(&f, ProtocolVersion::Resp2));
+    }
+    cli.stream.write_all(&batch).await.expect("pipeline write");
+    for _ in 0..5 {
+        assert_eq!(cli.read_reply().await, RespValue::SimpleString("OK".into()));
+    }
+
+    // 1.5 MiB 大包读写
+    let big = vec![b'Z'; 1_572_864];
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"big_k", &big]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"big_k"]).await,
+        RespValue::BulkString(Some(Bytes::from(big)))
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_lock_01_concurrent_counters_abba_and_script_slot_mutex() {
+    let dir = tempdir().expect("tmp");
+    let srv = Arc::new(start_test_server(dir.path(), None).await);
+    let addr = srv.local_addr();
+
+    let mut tasks = Vec::new();
+    for t in 0..8usize {
+        tasks.push(tokio::spawn(async move {
+            let mut c = TestRespClient::connect(addr).await;
+            for r in 0..10usize {
+                c.send_cmd(&[b"INCR", b"{c}:cnt"]).await;
+                let m = if (t + r).is_multiple_of(2) {
+                    c.send_cmd(&[b"MSET", b"{c}:a", b"1", b"{c}:b", b"2"]).await
+                } else {
+                    c.send_cmd(&[b"MSET", b"{c}:b", b"2", b"{c}:a", b"1"]).await
+                };
+                assert_eq!(m, RespValue::SimpleString("OK".into()));
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("worker");
+    }
+
+    let mut check = TestRespClient::connect(addr).await;
+    assert_eq!(
+        check.send_cmd(&[b"GET", b"{c}:cnt"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"80")))
+    );
+    assert_eq!(
+        check
+            .send_cmd(&[
+                b"EVAL_RO",
+                b"return redis.call('GET', KEYS[1])",
+                b"1",
+                b"{c}:cnt"
+            ])
+            .await,
+        RespValue::BulkString(Some(Bytes::from_static(b"80")))
+    );
+
+    let srv = Arc::try_unwrap(srv).ok().expect("unique arc");
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_auth_01_auth_select_admin_and_cluster_disabled() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), Some("s3cr3t")).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert!(matches!(
+        cli.send_cmd(&[b"PING"]).await,
+        RespValue::Error(ref m) if m.starts_with("NOAUTH ")
+    ));
+    assert!(matches!(
+        cli.send_cmd(&[b"AUTH", b"wrong"]).await,
+        RespValue::Error(ref m) if m.starts_with("WRONGPASS ")
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"AUTH", b"s3cr3t"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SELECT", b"0"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"SELECT", b"1"]).await,
+        RespValue::Error(_)
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"CLIENT", b"SETINFO", b"LIB-NAME", b"test"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"CLIENT", b"SETNAME", b"alice"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"CLIENT", b"GETNAME"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"alice")))
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"CLUSTER", b"INFO"]).await,
+        RespValue::Error(ref m) if m.contains("cluster support disabled")
+    ));
+    assert!(matches!(
+        cli.send_cmd(&[b"INFO"]).await,
+        RespValue::BulkString(Some(_))
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"QUIT"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_pubsub_01_realtime_subscribe_publish_and_unsubscribe() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut sub = TestRespClient::connect(srv.local_addr()).await;
+    let mut pub_cli = TestRespClient::connect(srv.local_addr()).await;
+
+    let ack = sub.send_cmd(&[b"SUBSCRIBE", b"events"]).await;
+    assert_eq!(
+        ack,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"subscribe"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"events"))),
+            RespValue::Integer(1),
+        ]))
+    );
+
+    let delivered = pub_cli
+        .send_cmd(&[b"PUBLISH", b"events", b"hello-world"])
+        .await;
+    assert_eq!(delivered, RespValue::Integer(1));
+
+    let msg = sub.read_reply().await;
+    assert_eq!(
+        msg,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"message"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"events"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"hello-world"))),
+        ]))
+    );
+
+    let unsub = sub.send_cmd(&[b"UNSUBSCRIBE", b"events"]).await;
+    assert_eq!(
+        unsub,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"unsubscribe"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"events"))),
+            RespValue::Integer(0),
+        ]))
+    );
+    assert_eq!(
+        sub.send_cmd(&[b"PING"]).await,
+        RespValue::SimpleString("PONG".into())
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_life_01_config_loader_and_restart_persistence() {
+    let dir = tempdir().expect("tmp");
+    let toml_path = dir.path().join("aikv.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            "[server]\nbind = \"127.0.0.1:0\"\n[storage]\ndata_dir = \"{}\"\n",
+            dir.path().join("db").display()
+        ),
+    )
+    .expect("write toml");
+    let cfg = load_config_file(&toml_path).expect("load toml");
+
+    let srv1 = AiKvServer::start(cfg.clone()).await.expect("start1");
+    assert_eq!(srv1.state(), ServerState::Running);
+    let mut c1 = TestRespClient::connect(srv1.local_addr()).await;
+    c1.send_cmd(&[b"SET", b"persist_k", b"persist_v"]).await;
+    assert_eq!(
+        c1.send_cmd(&[b"SAVE"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    srv1.shutdown().await.expect("shutdown1");
+
+    let srv2 = AiKvServer::start(cfg).await.expect("start2");
+    let mut c2 = TestRespClient::connect(srv2.local_addr()).await;
+    assert_eq!(
+        c2.send_cmd(&[b"GET", b"persist_k"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"persist_v")))
+    );
+    srv2.shutdown().await.expect("shutdown2");
+}

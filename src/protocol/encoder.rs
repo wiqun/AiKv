@@ -10,9 +10,15 @@ pub fn encode(value: &RespValue, version: ProtocolVersion, dst: &mut BytesMut) {
         RespValue::SimpleString(s) => encode_line(b'+', s, dst),
         RespValue::Error(s) => encode_line(b'-', s, dst),
         RespValue::Integer(n) => encode_int(b':', *n, dst),
-        RespValue::BulkString(None) => dst.extend_from_slice(b"$-1\r\n"),
+        RespValue::BulkString(None) => match version {
+            ProtocolVersion::Resp3 => dst.extend_from_slice(b"_\r\n"),
+            ProtocolVersion::Resp2 => dst.extend_from_slice(b"$-1\r\n"),
+        },
         RespValue::BulkString(Some(b)) => encode_bulk(b'$', b, dst),
-        RespValue::Array(None) => dst.extend_from_slice(b"*-1\r\n"),
+        RespValue::Array(None) => match version {
+            ProtocolVersion::Resp3 => dst.extend_from_slice(b"_\r\n"),
+            ProtocolVersion::Resp2 => dst.extend_from_slice(b"*-1\r\n"),
+        },
         RespValue::Array(Some(items)) => encode_seq(b'*', items, version, dst),
         RespValue::Null => match version {
             ProtocolVersion::Resp3 => dst.extend_from_slice(b"_\r\n"),
@@ -186,9 +192,7 @@ mod tests {
             RespValue::Error("ERR boom".into()),
             RespValue::Integer(-42),
             RespValue::BulkString(Some(Bytes::from_static(b"hi\x00there"))),
-            RespValue::BulkString(None),
             RespValue::Array(Some(vec![RespValue::Integer(1)])),
-            RespValue::Array(None),
             RespValue::Null,
             RespValue::Boolean(true),
             RespValue::Boolean(false),
@@ -216,6 +220,14 @@ mod tests {
         for sample in samples {
             assert_eq!(roundtrip_resp3(sample.clone()), sample);
         }
+        assert_eq!(
+            encode_bytes(&RespValue::BulkString(None), ProtocolVersion::Resp3).as_ref(),
+            b"_\r\n"
+        );
+        assert_eq!(
+            encode_bytes(&RespValue::Array(None), ProtocolVersion::Resp3).as_ref(),
+            b"_\r\n"
+        );
 
         let dirty = encode_bytes(
             &RespValue::Error("ERR bad\r\nline".into()),
