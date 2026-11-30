@@ -35,6 +35,12 @@ pub struct DataSnapshot<'a> {
     db: &'a DataDB,
 }
 
+/// 持有 `Arc<DataDB>` 所有权的持久化快照视图, 可安全跨线程传递.
+pub struct OwnedDataSnapshot {
+    snap: Snapshot,
+    db: Arc<DataDB>,
+}
+
 impl DataDB {
     pub fn open(dir: impl AsRef<Path>, cfg: &StorageConfig) -> Result<Self> {
         Self::open_inner(dir, cfg, None)
@@ -123,6 +129,14 @@ impl DataDB {
         DataSnapshot {
             snap: self.db.snapshot(),
             db: self,
+        }
+    }
+
+    /// 创建持有 `Arc<DataDB>` 所有权的一致性快照视图, 用于脚本线程池等跨线程读取.
+    pub fn owned_snapshot(self: &Arc<Self>) -> OwnedDataSnapshot {
+        OwnedDataSnapshot {
+            snap: self.db.snapshot(),
+            db: Arc::clone(self),
         }
     }
 
@@ -271,12 +285,33 @@ impl StoreView for DataDB {
     }
 }
 
+fn snapshot_get_pinned(
+    db: &DataDB,
+    snap: &Snapshot,
+    cf: CfKind,
+    key: &[u8],
+) -> Result<Option<Bytes>> {
+    let slice = snap.get_pinned_cf(db.cf_handle(cf), &ReadOptions::default(), key)?;
+    Ok(slice.map(|s| s.into_bytes()))
+}
+
+fn snapshot_scan_range(
+    db: &DataDB,
+    snap: &Snapshot,
+    cf: CfKind,
+    start: &[u8],
+    end: Option<&[u8]>,
+    reverse: bool,
+    visitor: ScanVisitor<'_>,
+) -> Result<()> {
+    let ro = build_read_opts(start, end);
+    let iter = snap.iter_cf(db.cf_handle(cf), ro)?;
+    drive_db_iterator(iter, start, end, reverse, visitor)
+}
+
 impl StoreView for DataSnapshot<'_> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
-        let slice = self
-            .snap
-            .get_pinned_cf(self.db.cf_handle(cf), &ReadOptions::default(), key)?;
-        Ok(slice.map(|s| s.into_bytes()))
+        snapshot_get_pinned(self.db, &self.snap, cf, key)
     }
 
     fn scan_range(
@@ -287,9 +322,24 @@ impl StoreView for DataSnapshot<'_> {
         reverse: bool,
         visitor: ScanVisitor<'_>,
     ) -> Result<()> {
-        let ro = build_read_opts(start, end);
-        let iter = self.snap.iter_cf(self.db.cf_handle(cf), ro)?;
-        drive_db_iterator(iter, start, end, reverse, visitor)
+        snapshot_scan_range(self.db, &self.snap, cf, start, end, reverse, visitor)
+    }
+}
+
+impl StoreView for OwnedDataSnapshot {
+    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+        snapshot_get_pinned(&self.db, &self.snap, cf, key)
+    }
+
+    fn scan_range(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()> {
+        snapshot_scan_range(&self.db, &self.snap, cf, start, end, reverse, visitor)
     }
 }
 

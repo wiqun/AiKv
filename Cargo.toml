@@ -16,6 +16,7 @@ aidb = { path = "../aidb" }
 bytes = { version = "1", features = ["serde"] }
 itoa = "1"
 memchr = "2"
+mlua = { version = "0.12", default-features = false, features = ["lua51", "vendored"] }
 parking_lot = "0.12"
 rustc-hash = "2"
 ryu = "1"

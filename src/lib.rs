@@ -6,6 +6,7 @@ pub mod common;
 pub mod engine;
 pub mod protocol;
 pub mod pubsub;
+pub mod script;
 pub mod storage;
 
 pub use codec::{
@@ -22,7 +23,8 @@ pub use common::{
 pub use engine::{Clock, CommandEngine, ManualClock, SystemClock, extract_atom_exec_keys};
 pub use protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue};
 pub use pubsub::{DeliverStatus, PubSubHub, PubSubMessage, PubSubSink, SubscriberId, glob_match};
+pub use script::{EvalRequest, ScriptOutput, ScriptRuntime, sha1_hex};
 pub use storage::{
-    CfKind, DataDB, DataSnapshot, MetaFilter, SegmentCache, SlotExportResult, StorageBatch,
-    StorageOp, StoreView, SubkeyFilter, TxOverlay, install_slot_range_from_ssts,
+    CfKind, DataDB, DataSnapshot, MetaFilter, OwnedDataSnapshot, SegmentCache, SlotExportResult,
+    StorageBatch, StorageOp, StoreView, SubkeyFilter, TxOverlay, install_slot_range_from_ssts,
 };
