@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
 //! AiKv: 基于 AiDb 的高性能 RESP2/RESP3 兼容持久化键值服务端.
 
+pub mod codec;
 pub mod common;
+pub mod protocol;
+pub mod pubsub;
 
+pub use codec::{
+    DataType, DecodedSubkey, DumpValue, MetaHeader, MetaValue, StreamId, SubkeyTag,
+    VersionGenerator,
+};
 pub use common::{
     AiKvConfig, BITFIELD_BIT_ORDER, BitfieldBitOrder, CHUNKED_STRING_SEGMENT_BYTES,
     COLLECTION_KEY_FORBIDDEN_BYTE, ClusterConfig, CommandCategory, CommandFlags, CommandMeta,
@@ -10,3 +17,5 @@ pub use common::{
     MetricOp, MetricsSnapshot, Result, SLOT_COUNT, SLOT_MASK, ScriptConfig, ServerConfig,
     ServerMetrics, StorageConfig, is_bitfield_lsb_first,
 };
+pub use protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue};
+pub use pubsub::{DeliverStatus, PubSubHub, PubSubMessage, PubSubSink, SubscriberId, glob_match};
