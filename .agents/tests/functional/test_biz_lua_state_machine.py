@@ -1,15 +1,13 @@
-"""BIZ-LUA: 多 Key 同槽 Lua 原子状态机, 53-bit 位打包, cjson UTF-8 与租约协调测试."""
+"""[FB] 多 Key 同槽 Lua 原子状态机, 52-bit 位打包, cjson UTF-8 与租约协调契约."""
 
 from __future__ import annotations
 
 import json
 
 import pytest
-import redis
 from redis.exceptions import NoScriptError
 
-from common.client import CaseNamespace, TargetContext
-from common.lua import eval_sha_with_fallback, script_sha1
+from common.target import CaseNamespace, TargetContext, script_sha1
 
 _FIVE_KEY_CASCADE_LUA = """
 local main_z = KEYS[1]
@@ -150,15 +148,17 @@ return removed
 """
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
-def test_biz_lua_01_five_key_cascade_eviction(
+def test_lua_five_key_cascade_eviction(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-LUA-01: 5 Key 同槽原子级联写入与超限同步淘汰清理."""
+    """验证 5 Key 同槽原子级联写入与超限同步淘汰清理."""
     keys = [ns.k("main_z"), ns.k("detail_h"), ns.k("meta_h"), ns.k("idx_z"), ns.k("stat_h")]
+    cnt = 0
     for idx in range(1, 9):
-        cnt = eval_sha_with_fallback(
-            target.client, _FIVE_KEY_CASCADE_LUA, keys, [f"u{idx}", str(idx * 10), f"d{idx}", "5"]
+        cnt = target.eval_sha(
+            _FIVE_KEY_CASCADE_LUA, keys, [f"u{idx}", str(idx * 10), f"d{idx}", "5"]
         )
     assert cnt == 5
     assert target.client.zrange(keys[0], 0, -1) == ["u4", "u5", "u6", "u7", "u8"]
@@ -168,35 +168,37 @@ def test_biz_lua_01_five_key_cascade_eviction(
     assert target.client.hget(keys[4], "count") == "5"
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
-def test_biz_lua_02_52bit_score_bitpack_and_threshold_self_destruct(
+def test_lua_52bit_score_bitpack_and_threshold_self_destruct(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-LUA-02: 52-bit 整数 Score 精度往返与达阈值三键原子自毁."""
+    """验证 52-bit 整数 Score 精度往返与达阈值三键原子自毁."""
     keys = [ns.k("pack_z"), ns.k("pack_h"), ns.k("pack_c")]
-    s1 = eval_sha_with_fallback(
-        target.client, _BITPACK_52_SELF_DESTRUCT_LUA, keys, ["m1", "1048575", "1700000001", "2"]
+    s1 = target.eval_sha(
+        _BITPACK_52_SELF_DESTRUCT_LUA, keys, ["m1", "1048575", "1700000001", "2"]
     )
     expected_s1 = 1048575 * (1 << 32) + 1700000001
     assert int(s1) == expected_s1
     assert int(target.client.zscore(keys[0], "m1")) == expected_s1
 
-    s2 = eval_sha_with_fallback(
-        target.client, _BITPACK_52_SELF_DESTRUCT_LUA, keys, ["m2", "1", "1700000002", "2"]
+    s2 = target.eval_sha(
+        _BITPACK_52_SELF_DESTRUCT_LUA, keys, ["m2", "1", "1700000002", "2"]
     )
     assert s2 == 0
     assert all(target.client.exists(k) == 0 for k in keys)
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
 @pytest.mark.regression
-def test_biz_lua_03_cjson_utf8_roundtrip(target: TargetContext) -> None:
-    """BIZ-LUA-03 [Regression]: Lua cjson.encode 保留合法 UTF-8 中文与 Emoji, 只转义控制字符."""
-    raw_in = json.dumps({"author": "测试用户", "text": "第一行\n第二行\"引用\"\\斜杠"}, ensure_ascii=False)
-    reply_text = "回复😀成功"
-    out = eval_sha_with_fallback(
-        target.client, _CJSON_UTF8_ROUNDTRIP_LUA, [], [raw_in, reply_text]
+def test_lua_cjson_utf8_roundtrip(target: TargetContext) -> None:
+    """[Regression] 验证 Lua cjson.encode 保留合法 UTF-8 中文与 Emoji, 只转义控制字符."""
+    raw_in = json.dumps(
+        {"author": "测试用户", "text": "第一行\n第二行\"引用\"\\斜杠"}, ensure_ascii=False
     )
+    reply_text = "回复😀成功"
+    out = target.eval_sha(_CJSON_UTF8_ROUNDTRIP_LUA, [], [raw_in, reply_text])
     text = out.decode("utf-8") if isinstance(out, bytes) else str(out)
     assert "\\u00e6" not in text
     assert "测试用户" in text and "回复😀成功" in text
@@ -205,41 +207,42 @@ def test_biz_lua_03_cjson_utf8_roundtrip(target: TargetContext) -> None:
     assert parsed["text"] == "第一行\n第二行\"引用\"\\斜杠"
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
-def test_biz_lua_04_cluster_lease_7keys_time_lex_and_dynamic_keys(
+def test_lua_cluster_lease_time_lex_and_dynamic_keys(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-LUA-04: 7 Key 租约状态机 (Lua TIME + ZRANGEBYSCORE + ZRANGEBYLEX + 动态 #KEYS DEL)."""
+    """验证 7 Key 租约状态机 (Lua TIME + ZRANGEBYSCORE + ZRANGEBYLEX + 动态 #KEYS DEL)."""
     meta = ns.k("meta")
     e0 = [ns.k("leases", "0"), ns.k("expiry", "0"), ns.k("members", "0")]
     e1 = [ns.k("leases", "1"), ns.k("expiry", "1"), ns.k("members", "1")]
     e2 = [ns.k("leases", "2"), ns.k("expiry", "2"), ns.k("members", "2")]
 
-    # 预先写入一条已过期租约到 epoch 0, 触发 TIME 清理与 epoch 推进.
     target.client.hset(meta, mapping={"epoch": "0", "had_members": "1", "token": "0"})
     target.client.hset(e0[0], "old_lease", "0")
     target.client.zadd(e0[1], {"old_lease": 1000})
     target.client.zadd(e0[2], {"old_lease": 0})
 
-    tok1 = eval_sha_with_fallback(target.client, _LEASE_CLAIM_LUA, [meta, *e0, *e1], ["lease_b", "60000"])
-    tok2 = eval_sha_with_fallback(target.client, _LEASE_CLAIM_LUA, [meta, *e1, *e2], ["lease_a", "60000"])
+    tok1 = target.eval_sha(_LEASE_CLAIM_LUA, [meta, *e0, *e1], ["lease_b", "60000"])
+    tok2 = target.eval_sha(_LEASE_CLAIM_LUA, [meta, *e1, *e2], ["lease_a", "60000"])
     assert tok1 == 1 and tok2 == 2
     assert target.client.hget(meta, "epoch") == "1"
 
-    p1 = eval_sha_with_fallback(target.client, _LEASE_PAGE_AND_CLEANUP_LUA, [e1[2]], ["", "1"])
-    p2 = eval_sha_with_fallback(target.client, _LEASE_PAGE_AND_CLEANUP_LUA, [e1[2]], [p1[0], "1"])
+    p1 = target.eval_sha(_LEASE_PAGE_AND_CLEANUP_LUA, [e1[2]], ["", "1"])
+    p2 = target.eval_sha(_LEASE_PAGE_AND_CLEANUP_LUA, [e1[2]], [p1[0], "1"])
     assert p1 == ["lease_a"] and p2 == ["lease_b"]
 
-    deleted = eval_sha_with_fallback(target.client, _DYNAMIC_EPOCH_CLEANUP_LUA, [meta, *e0], ["1"])
+    deleted = target.eval_sha(_DYNAMIC_EPOCH_CLEANUP_LUA, [meta, *e0], ["1"])
     assert int(deleted) >= 0
     assert target.client.hget(meta, "cleaned") == "1"
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
-def test_biz_lua_05_hash_manifest_cjson_bounded_cleanup(
+def test_lua_hash_manifest_cjson_bounded_cleanup(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-LUA-05: Hash 清单使用 cjson.decode 保护 latest 并有界清理历史 attempt."""
+    """验证 Hash 清单使用 cjson.decode 保护 latest 并有界清理历史 attempt."""
     hkey = ns.k("manifest")
     target.client.hset(
         hkey,
@@ -251,24 +254,25 @@ def test_biz_lua_05_hash_manifest_cjson_bounded_cleanup(
             "plan:a3": "p3",
         },
     )
-    removed = eval_sha_with_fallback(target.client, _MANIFEST_CLEANUP_LUA, [hkey], [])
+    removed = target.eval_sha(_MANIFEST_CLEANUP_LUA, [hkey], [])
     assert removed == 2
     assert target.client.hget(hkey, "plan:a2") == "p2"
     assert target.client.hget(hkey, "plan:a1") is None
     assert target.client.hget(hkey, "attempt_index") == "a2"
 
 
+@pytest.mark.business
 @pytest.mark.biz_lua
-def test_biz_lua_06_evalsha_cache_hit_and_noscript_fallback(
+def test_lua_evalsha_cache_hit_and_noscript_fallback(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-LUA-06: 唯一脚本 EVALSHA 首次 NOSCRIPT 回退 EVAL 后命中缓存."""
+    """验证唯一脚本 EVALSHA 首次 NOSCRIPT 回退 EVAL 后命中缓存."""
     unique_script = f"-- {ns.case_id}\nreturn tonumber(ARGV[1]) + 41"
     sha = script_sha1(unique_script)
     with pytest.raises(NoScriptError):
         target.client.evalsha(sha, 0, "1")
 
-    res = eval_sha_with_fallback(target.client, unique_script, [], ["1"])
+    res = target.eval_sha(unique_script, [], ["1"])
     assert res == 42
     assert target.client.script_exists(sha) == [True]
     assert target.client.evalsha(sha, 0, "2") == 43

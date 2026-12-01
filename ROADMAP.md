@@ -51,7 +51,7 @@ flowchart TD
 
 4. **Step 4 (`engine`)**: 加载 `src/engine/README.md`, `specs/` 与下游 `README.md`, 验收 `cargo test engine::` 100% 通过 (覆盖 `String`/`Bitmap` MSB 与编译期 LSB, `Hash`, `Set`, `ZSet`, `List`, `Streams`, `JSON.*`, `ATOM.EXEC` 零拷贝回滚与 TTL 保留).
 5. **Step 5 (`script`)**: 加载 `src/script/README.md`, `specs/` 与 `common`/`storage`/`engine` 的 `README.md`, 验收 `cargo test script::` 100% 通过 (覆盖独立线程 VM 沙箱, `cjson` UTF-8 与数字键保对象, `bit`, `TIME` 只读与 `EVALSHA` LRU).
-6. **Step 6 (`server` 单机交付与黑盒门禁)**: 加载 `src/server/README.md`, `specs/` 与下游 `README.md`; 验收 `cargo test server::` 全绿且对单机实例跑通 [.agents/tests/functional/business/](./.agents/tests/functional/business/README.md) 全部 `37` 条业务剧本 (集群专属用例除外) 与 `functional/core/` 基础契约.
+6. **Step 6 (`server` 单机交付与黑盒门禁)**: 加载 `src/server/README.md`, `specs/` 与下游 `README.md`; 验收 `cargo test server::` 全绿且对单机实例跑通 [.agents/tests/functional/](./.agents/tests/functional/README.md) 全部 `37` 条业务剧本 (集群专属用例除外) 与 `6` 条核心契约.
 
 ### Phase 3: MultiRaft 静态分片集群闭环 (`cluster` -> `server` 集群后端)
 

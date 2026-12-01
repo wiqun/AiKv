@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import Iterator
+import uuid
 
 import pytest
 
-from common.client import CaseNamespace, TargetContext, create_target_context
 from common.config import BlackboxConfig
+from common.target import CaseNamespace, TargetContext
 
 
 @pytest.fixture(scope="session")
@@ -16,10 +16,10 @@ def target() -> Iterator[TargetContext]:
     """会话级目标数据库连接与前置健康检查, 结束时按前缀清理."""
     try:
         cfg = BlackboxConfig.from_env()
-        ctx = create_target_context(cfg)
+        ctx = TargetContext.from_config(cfg)
     except Exception as exc:
         pytest.exit(
-            f"目标数据库不可用 (请检查 BLACKBOX_HOST / BLACKBOX_PORT): {exc}",
+            f"目标数据库不可用 (请检查 BLACKBOX_HOST / BLACKBOX_PORT 或 BLACKBOX_MANAGED): {exc}",
             returncode=1,
         )
     try:
@@ -31,7 +31,7 @@ def target() -> Iterator[TargetContext]:
 
 @pytest.fixture
 def ns(target: TargetContext, request: pytest.FixtureRequest) -> CaseNamespace:
-    """用例级键命名空间, 共享同一 Hash Tag 并按用例名与短随机串隔离."""
+    """用例级键命名空间, 共享同一 HashTag 并按用例名与短随机串隔离."""
     short_id = f"{request.node.name[:24]}_{uuid.uuid4().hex[:6]}"
     return CaseNamespace(target=target, case_id=short_id)
 

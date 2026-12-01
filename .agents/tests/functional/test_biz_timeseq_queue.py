@@ -1,11 +1,20 @@
-"""BIZ-TS: 三层时序分段索引, 递归参数展开与 53-bit 延迟/死信队列测试."""
+"""[FB] 三层时序分段索引, 递归参数展开与 53-bit 延迟/死信队列契约."""
 
 from __future__ import annotations
 
 import pytest
 
-from common.client import CaseNamespace, TargetContext
-from common.lua import LUA_RECURSIVE_TVALUES, eval_sha_with_fallback
+from common.target import CaseNamespace, TargetContext
+
+_LUA_RECURSIVE_TVALUES = """
+local function tValues(t, idx)
+    idx = idx or 1
+    if idx > #t then
+        return
+    end
+    return t[idx], tValues(t, idx + 1)
+end
+"""
 
 _TS_APPEND_LUA = """
 local prex = KEYS[1]
@@ -55,7 +64,7 @@ end
 return removed
 """
 
-_TVALUES_BATCH_LUA = LUA_RECURSIVE_TVALUES + """
+_TVALUES_BATCH_LUA = _LUA_RECURSIVE_TVALUES + """
 local args = {}
 for i = 1, #ARGV do
     args[i] = ARGV[i]
@@ -117,16 +126,16 @@ return 1
 """
 
 
+@pytest.mark.business
 @pytest.mark.biz_ts
-def test_biz_ts_01_three_tier_segment_auto_split(
+def test_timeseq_three_tier_segment_auto_split(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-TS-01: 单前缀三层时序模型 (AllTmSeg + TmSeg + IdSeg) 达阈值自动分段."""
+    """验证单前缀三层时序模型 (AllTmSeg + TmSeg + IdSeg) 达阈值自动分段."""
     prex = ns.k("ts")
     segs: list[str] = []
     for idx in range(1, 13):
-        seg = eval_sha_with_fallback(
-            target.client,
+        seg = target.eval_sha(
             _TS_APPEND_LUA,
             [prex],
             [str(100 + idx), str(1000 + idx * 10), f"ev-{idx}", "5"],
@@ -141,52 +150,53 @@ def test_biz_ts_01_three_tier_segment_auto_split(
     assert target.client.hget(f"{prex}:id:{112 % 4}", "112") == "ev-12"
 
 
+@pytest.mark.business
 @pytest.mark.biz_ts
-def test_biz_ts_02_backfill_below_max_ts_no_split_and_delete(
+def test_timeseq_backfill_below_max_ts_no_split_and_delete(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-TS-02: 历史回补时间戳 <= 段最大时间时不分裂段, 清空段后同步移除段索引."""
+    """验证历史回补时间戳 <= 段最大时间时不分裂段, 清空段后同步移除段索引."""
     prex = ns.k("ts_backfill")
     for idx in range(1, 6):
-        eval_sha_with_fallback(
-            target.client, _TS_APPEND_LUA, [prex], [str(idx), str(2000 + idx * 10), f"v{idx}", "5"]
+        target.eval_sha(
+            _TS_APPEND_LUA, [prex], [str(idx), str(2000 + idx * 10), f"v{idx}", "5"]
         )
 
-    seg = eval_sha_with_fallback(
-        target.client, _TS_APPEND_LUA, [prex], ["99", "2005", "backfill", "5"]
-    )
+    seg = target.eval_sha(_TS_APPEND_LUA, [prex], ["99", "2005", "backfill", "5"])
     assert str(seg) == "1"
     assert target.client.zcard(f"{prex}:seg:1") == 6
     assert target.client.zcard(f"{prex}:all") == 1
 
     for member in ["1", "2", "3", "4", "5", "99"]:
-        eval_sha_with_fallback(target.client, _TS_DEL_LUA, [prex], ["1", member])
+        target.eval_sha(_TS_DEL_LUA, [prex], ["1", member])
 
     assert target.client.zcard(f"{prex}:all") == 0
     assert target.client.exists(f"{prex}:seg:1") == 0
 
 
+@pytest.mark.business
 @pytest.mark.biz_ts
-def test_biz_ts_03_recursive_tvalues_without_unpack(
+def test_timeseq_recursive_tvalues_without_unpack(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-TS-03: 递归 tValues 展开多参数写入 (不依赖 Lua unpack)."""
+    """验证递归 tValues 展开多参数写入 (不依赖 Lua unpack)."""
     hkey = ns.k("tvalues")
     flat_args: list[str] = []
     for idx in range(16):
         flat_args.extend([f"f{idx}", f"val{idx}"])
 
-    added = eval_sha_with_fallback(target.client, _TVALUES_BATCH_LUA, [hkey], flat_args)
+    added = target.eval_sha(_TVALUES_BATCH_LUA, [hkey], flat_args)
     assert int(added) == 16
     assert target.client.hlen(hkey) == 16
     assert target.client.hget(hkey, "f15") == "val15"
 
 
+@pytest.mark.business
 @pytest.mark.biz_ts
-def test_biz_ts_04_delay_queue_53bit_score_and_dead_letter(
+def test_delay_queue_53bit_score_and_dead_letter(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-TS-04: 53-bit 位打包延迟队列, 投递版本校验与超限转入死信队列."""
+    """验证 53-bit 位打包延迟队列, 投递版本校验与超限转入死信队列."""
     zkey = ns.k("dq", "z")
     hkey = ns.k("dq", "h")
     dead_z = ns.k("dq", "dead_z")
@@ -196,24 +206,17 @@ def test_biz_ts_04_delay_queue_53bit_score_and_dead_letter(
     target.client.zadd(zkey, {"t1": 100 * base + 0, "t2": 100 * base + 0})
     target.client.hset(hkey, mapping={"t1": "job1", "t2": "job2"})
 
-    polled = eval_sha_with_fallback(
-        target.client,
-        _DELAY_POLL_AND_REHIDE_LUA,
-        [zkey, hkey, dead_z, dead_h],
-        ["100", "200", "2"],
+    polled = target.eval_sha(
+        _DELAY_POLL_AND_REHIDE_LUA, [zkey, hkey, dead_z, dead_h], ["100", "200", "2"]
     )
     assert set(polled) == {"t1:1", "t2:1"}
 
-    # 旧投递版本 dc=0 必须被拒绝, 新版本 dc=1 允许确认删除.
-    assert eval_sha_with_fallback(target.client, _DELAY_ACK_LUA, [zkey, hkey], ["t1", "0"]) == -1
-    assert eval_sha_with_fallback(target.client, _DELAY_ACK_LUA, [zkey, hkey], ["t1", "1"]) == 1
+    assert target.eval_sha(_DELAY_ACK_LUA, [zkey, hkey], ["t1", "0"]) == -1
+    assert target.eval_sha(_DELAY_ACK_LUA, [zkey, hkey], ["t1", "1"]) == 1
 
-    # t2 再经历两次超时投递后 (dc: 1 -> 2 -> 3 > max_retry=2) 移入死信队列.
-    eval_sha_with_fallback(
-        target.client, _DELAY_POLL_AND_REHIDE_LUA, [zkey, hkey, dead_z, dead_h], ["200", "300", "2"]
-    )
-    dead_res = eval_sha_with_fallback(
-        target.client, _DELAY_POLL_AND_REHIDE_LUA, [zkey, hkey, dead_z, dead_h], ["300", "400", "2"]
+    target.eval_sha(_DELAY_POLL_AND_REHIDE_LUA, [zkey, hkey, dead_z, dead_h], ["200", "300", "2"])
+    dead_res = target.eval_sha(
+        _DELAY_POLL_AND_REHIDE_LUA, [zkey, hkey, dead_z, dead_h], ["300", "400", "2"]
     )
     assert dead_res == ["t2:DEAD:3"]
     assert target.client.zscore(zkey, "t2") is None

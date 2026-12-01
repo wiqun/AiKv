@@ -16,6 +16,8 @@ testpaths = ["functional"]
 addopts = "-ra --strict-markers"
 timeout = 30
 markers = [
+    "core: 基础 RESP2/RESP3 协议与数据类型核心契约场景",
+    "business: 高保真业务剧本场景",
     "biz_doc: 文档存储与原子事务场景",
     "biz_ts: 三层时序分段与延迟队列场景",
     "biz_bit: 位图与二进制分片块场景",
@@ -28,7 +30,6 @@ markers = [
     "cluster_only: 仅在集群模式下执行的场景",
     "streams: Redis Streams 协议契约场景",
     "pubsub: 轻量 Pub/Sub 广播场景",
-    "core: 基础 RESP2/RESP3 协议与数据类型核心契约场景",
     "resilience: 独占隔离容错与稳定性黑盒场景",
     "fault: 外部物理故障注入场景",
     "sim: 高并发随机状态机模拟场景",
