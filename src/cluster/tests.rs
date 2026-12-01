@@ -552,3 +552,94 @@ async fn clu_mig_03_fence_blocks_stale_source_and_disjoint_purge() {
         h.node.shutdown().await.expect("shutdown");
     }
 }
+
+async fn start_slow_hb_3_node_cluster() -> Vec<TestNodeHarness> {
+    let mut harnesses = Vec::with_capacity(3);
+    for node_id in 1..=3 {
+        let data_dir = TempDir::new().expect("data tmp");
+        let log_dir = TempDir::new().expect("log tmp");
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.data_dir = data_dir.path().to_string_lossy().into_owned();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = node_id;
+        cfg.cluster.data_group_count = 1;
+        cfg.cluster.raft_log_dir = log_dir.path().to_string_lossy().into_owned();
+        cfg.cluster.heartbeat_interval_ms = 1_000;
+        cfg.cluster.election_timeout_min_ms = 1_200;
+        cfg.cluster.election_timeout_max_ms = 1_800;
+        cfg.cluster.auto_balance_leaders = false;
+
+        let data_db = Arc::new(DataDB::open(data_dir.path(), &cfg.storage).expect("open data db"));
+        let pubsub = Arc::new(PubSubHub::new());
+        let node = ClusterNode::start(&cfg.cluster, data_db, pubsub, String::new(), "127.0.0.1:0")
+            .await
+            .expect("start cluster node");
+        harnesses.push(TestNodeHarness {
+            node,
+            _data_dir: data_dir,
+            _log_dir: log_dir,
+        });
+    }
+    let endpoints: Vec<NodeEndpoint> = harnesses
+        .iter()
+        .map(|h| NodeEndpoint {
+            node_id: h.node.node_id(),
+            client_addr: format!("127.0.0.1:{}", 7000 + h.node.node_id()),
+            raft_addr: h.node.raft_addr().to_string(),
+        })
+        .collect();
+    for h in &harnesses {
+        h.node.register_peers(&endpoints);
+    }
+    harnesses[0]
+        .node
+        .bootstrap(endpoints)
+        .await
+        .expect("bootstrap");
+    let gid = data_group_id(0);
+    harnesses[0]
+        .node
+        .wait_group_leader(gid, Duration::from_secs(5))
+        .await
+        .expect("initial group leader");
+    harnesses
+}
+
+#[tokio::test]
+async fn fresh_leader_after_transfer_falls_back_from_lease_to_read_index() {
+    let nodes = start_slow_hb_3_node_cluster().await;
+    let gid = data_group_id(0);
+    let l_idx = find_leader_idx(&nodes, gid);
+    let t_idx = (l_idx + 1) % 3;
+    let target_id = nodes[t_idx].node.node_id();
+
+    nodes[l_idx]
+        .node
+        .transfer_group_leader(gid, target_id)
+        .await
+        .expect("transfer_leader");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while nodes[t_idx].node.group_role(gid) != GroupRole::Leader {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "target node did not become leader in time"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    nodes[t_idx]
+        .node
+        .ensure_linearizable_read_for_slot(0, gid)
+        .await
+        .expect("fresh leader ensure_linearizable_read_for_slot must fall back to ReadIndex");
+    nodes[t_idx]
+        .node
+        .ensure_linearizable_read(gid)
+        .await
+        .expect("fresh leader ensure_linearizable_read must fall back to ReadIndex");
+
+    for h in nodes {
+        h.node.shutdown().await.expect("shutdown");
+    }
+}
