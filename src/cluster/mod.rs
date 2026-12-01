@@ -1,5 +1,6 @@
 //! MultiRaft 共识与节点间传输组件 (`cluster`).
 
+pub(crate) mod append_worker;
 pub mod batcher;
 pub mod data_sm;
 pub mod meta_sm;

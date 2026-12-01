@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::raft::ReadPolicy;
+use openraft::vote::RaftLeaderId;
 use openraft::{BasicNode, Config, ServerState as RaftServerState, Snapshot, SnapshotPolicy};
 use parking_lot::RwLock as SyncRwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
+use crate::cluster::append_worker::AppendWorkerPool;
 use crate::cluster::batcher::AppendBatcher;
 use crate::cluster::data_sm::{DataStateMachine, GroupStateMachine};
 use crate::cluster::meta_sm::MetaStateMachine;
@@ -40,6 +42,7 @@ pub(crate) type ClusterRaft = openraft::Raft<ClusterTypeConfig, GroupStateMachin
 
 struct NodeRuntime {
     rpc_server: RpcServer,
+    append_workers: Arc<AppendWorkerPool>,
     shutdown_tx: watch::Sender<bool>,
     heartbeat_task: JoinHandle<()>,
     leader_sync_task: JoinHandle<()>,
@@ -64,12 +67,16 @@ pub struct ClusterNode {
 
 struct NodeRpcHandler {
     groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
+    append_workers: Arc<AppendWorkerPool>,
     pubsub: Arc<PubSubHub>,
     route_store: RouteStore,
 }
 
 impl RpcHandler for NodeRpcHandler {
-    fn handle(&self, req: RpcRequest) -> RpcFuture<'_> {
+    fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture {
+        if let RpcRequest::AppendEntries { group_id, rpc } = req {
+            return self.append_workers.enqueue(group_id, rpc);
+        }
         Box::pin(
             async move { dispatch_rpc(&self.groups, &self.pubsub, &self.route_store, req).await },
         )
@@ -84,7 +91,15 @@ impl ClusterNode {
         client_addr: String,
         raft_bind_addr: &str,
     ) -> Result<Self> {
-        Self::start_with_cfg(cfg, data_db, pubsub, client_addr, raft_bind_addr, 500).await
+        Self::start_with_cfg(
+            cfg,
+            data_db,
+            pubsub,
+            client_addr,
+            raft_bind_addr,
+            cfg.snapshot_logs_threshold,
+        )
+        .await
     }
 
     #[allow(dead_code)]
@@ -133,6 +148,7 @@ impl ClusterNode {
         let sync_ctx = SyncCtx {
             node_id,
             data_group_count: cfg.data_group_count,
+            auto_balance_leaders: cfg.auto_balance_leaders,
             groups: Arc::clone(&groups),
             route_store: route_store.clone(),
             rpc_pool: Arc::clone(&rpc_pool),
@@ -256,6 +272,36 @@ impl ClusterNode {
             .await
             .map_err(|err| map_raft_write_err_for_slot(&self.route_store, slot, err))?;
         Ok(())
+    }
+
+    /// 写路径零跳转快速校验: 确认本地已作为已提交 Leader 应用本任期日志.
+    pub fn ensure_write_leader_ready(&self, slot: u16, group_id: GroupId) -> Result<bool> {
+        let raft = self
+            .groups
+            .get(&group_id)
+            .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
+        let m = raft.metrics().borrow_watched().clone();
+        if m.state != RaftServerState::Leader || m.current_leader != Some(self.node_id) {
+            return Err(self.not_leader_err_for_slot(slot, m.current_leader));
+        }
+        let term_applied = m.vote.is_committed()
+            && m.last_applied
+                .is_some_and(|id| id.leader_id.term() == m.current_term);
+        Ok(term_applied)
+    }
+
+    fn not_leader_err_for_slot(&self, slot: u16, leader_id: Option<NodeId>) -> Error {
+        let snap = self.route_store.load();
+        if let Some(lid) = leader_id
+            && lid != self.node_id
+            && let Some(ep) = snap.nodes.get(&lid)
+        {
+            return Error::Moved {
+                slot,
+                addr: ep.client_addr.clone(),
+            };
+        }
+        Error::TryAgain("group leader election in progress".into())
     }
 
     /// 基于 `OpenRaft 0.10.2` `LeaseRead` 确保本地线性一致读.
@@ -394,12 +440,13 @@ impl ClusterNode {
             return Ok(());
         };
         let _ = rt.shutdown_tx.send(true);
+        self.rpc_pool.shutdown();
+        rt.append_workers.shutdown().await;
         let _ = rt.heartbeat_task.await;
         let _ = rt.leader_sync_task.await;
         for raft in self.groups.values() {
             let _ = raft.shutdown().await;
         }
-        self.rpc_pool.shutdown();
         rt.rpc_server.shutdown().await;
         self.log_db.flush()?;
         Ok(())
@@ -509,13 +556,15 @@ async fn start_runtime(
     sync_ctx: SyncCtx,
     pubsub: &Arc<PubSubHub>,
 ) -> Result<NodeRuntime> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
     let handler: Arc<dyn RpcHandler> = Arc::new(NodeRpcHandler {
         groups: Arc::clone(&sync_ctx.groups),
+        append_workers: Arc::clone(&append_workers),
         pubsub: Arc::clone(pubsub),
         route_store: sync_ctx.route_store.clone(),
     });
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let heartbeat_task = tokio::spawn(heartbeat_loop(
         Arc::clone(&sync_ctx.groups),
         Duration::from_millis(heartbeat_interval_ms),
@@ -524,6 +573,7 @@ async fn start_runtime(
     let leader_sync_task = tokio::spawn(leader_sync_loop(sync_ctx, shutdown_rx));
     Ok(NodeRuntime {
         rpc_server,
+        append_workers,
         shutdown_tx,
         heartbeat_task,
         leader_sync_task,
@@ -575,19 +625,20 @@ async fn dispatch_append_batch(
         openraft::raft::AppendEntriesRequest<ClusterTypeConfig>,
     )>,
 ) -> RpcResponse {
-    let mut out = Vec::with_capacity(items.len());
-    for (gid, rpc) in items {
-        let res = match groups.get(&gid) {
-            Some(r) => r
-                .append_entries(rpc)
-                .await
-                .map(AppendReply::from)
-                .map_err(|e| e.to_string()),
-            None => Err(format!("unknown group {gid}")),
-        };
-        out.push(res);
-    }
-    RpcResponse::AppendBatch(out)
+    let futs = items.into_iter().map(|(gid, rpc)| {
+        let raft = groups.get(&gid).cloned();
+        async move {
+            match raft {
+                Some(r) => r
+                    .append_entries(rpc)
+                    .await
+                    .map(AppendReply::from)
+                    .map_err(|e| e.to_string()),
+                None => Err(format!("unknown group {gid}")),
+            }
+        }
+    });
+    RpcResponse::AppendBatch(futures_util::future::join_all(futs).await)
 }
 
 async fn dispatch_snapshot(

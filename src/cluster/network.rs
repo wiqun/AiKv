@@ -4,9 +4,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
 use openraft::BasicNode;
 use openraft::OptionalSend;
 use openraft::anyerror::AnyError;
+use openraft::base::{BoxFuture, BoxStream};
+use openraft::entry::RaftEntry;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
@@ -88,39 +91,76 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
         rpc: AppendEntriesRequest<ClusterTypeConfig>,
         _option: RPCOption,
     ) -> std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>> {
-        if rpc.entries.is_empty() && self.channel == ChannelKind::Heartbeat {
-            let reply = self
-                .batcher
-                .append(self.target, self.group_id, rpc)
-                .await
-                .map_err(|e| {
-                    RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
-                })?;
-            return Ok(AppendResult::from(reply));
-        }
-        let resp = self
-            .pool
-            .call(
-                self.target,
-                self.channel,
-                &RpcRequest::AppendEntries {
-                    group_id: self.group_id,
-                    rpc,
-                },
-            )
-            .await
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
-            })?;
-        match resp {
-            RpcResponse::AppendEntries(Ok(reply)) => Ok(AppendResult::from(reply)),
-            RpcResponse::AppendEntries(Err(msg)) | RpcResponse::Err(msg) => Err(
-                RPCError::Unreachable(Unreachable::new(&AnyError::error(msg))),
-            ),
-            _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
-                "unexpected AppendEntries RPC response",
-            )))),
-        }
+        send_append_rpc(
+            &self.pool,
+            &self.batcher,
+            self.target,
+            self.group_id,
+            self.channel,
+            rpc,
+        )
+        .await
+    }
+
+    fn stream_append<'s, S>(
+        &'s mut self,
+        input: S,
+        _option: RPCOption,
+    ) -> BoxFuture<
+        's,
+        std::result::Result<
+            BoxStream<
+                's,
+                std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>>,
+            >,
+            RPCError<ClusterTypeConfig>,
+        >,
+    >
+    where
+        S: Stream<Item = AppendEntriesRequest<ClusterTypeConfig>> + OptionalSend + Unpin + 'static,
+    {
+        let pool = Arc::clone(&self.pool);
+        let batcher = self.batcher.clone();
+        let target = self.target;
+        let gid = self.group_id;
+        let ch = self.channel;
+        let strm = input
+            .map(move |rpc| {
+                let p = Arc::clone(&pool);
+                let b = batcher.clone();
+                let expected_last = rpc
+                    .entries
+                    .last()
+                    .map(RaftEntry::log_id)
+                    .or(rpc.prev_log_id);
+                async move {
+                    let res = send_append_rpc(&p, &b, target, gid, ch, rpc).await;
+                    (expected_last, res)
+                }
+            })
+            .buffered(16)
+            .scan(false, |stopped, (expected_last, res)| {
+                let out = if *stopped {
+                    None
+                } else {
+                    match res {
+                        Ok(reply) => {
+                            let fully_acked = reply.as_ref().ok() == Some(&expected_last);
+                            if !fully_acked {
+                                *stopped = true;
+                            }
+                            Some(Ok(reply))
+                        }
+                        Err(err) => {
+                            *stopped = true;
+                            Some(Err(err))
+                        }
+                    }
+                };
+                std::future::ready(out)
+            });
+        let boxed: BoxStream<'s, _> = Box::pin(strm);
+        Box::pin(async move { Ok(boxed) })
     }
 
     async fn vote(
@@ -247,6 +287,47 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
     }
 
     fn backoff(&self) -> Option<Backoff> {
-        Some(Backoff::new(std::iter::repeat(Duration::from_millis(200))))
+        let fast = [
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        ]
+        .into_iter();
+        Some(Backoff::new(
+            fast.chain(std::iter::repeat(Duration::from_millis(200))),
+        ))
+    }
+}
+
+async fn send_append_rpc(
+    pool: &RpcClientPool,
+    batcher: &AppendBatcher,
+    target: NodeId,
+    group_id: GroupId,
+    channel: ChannelKind,
+    rpc: AppendEntriesRequest<ClusterTypeConfig>,
+) -> std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>> {
+    if rpc.entries.is_empty() && channel == ChannelKind::Heartbeat {
+        let reply = batcher.append(target, group_id, rpc).await.map_err(|e| {
+            RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string())))
+        })?;
+        return Ok(AppendResult::from(reply));
+    }
+    let resp = pool
+        .call(
+            target,
+            channel,
+            &RpcRequest::AppendEntries { group_id, rpc },
+        )
+        .await
+        .map_err(|e| RPCError::Unreachable(Unreachable::new(&AnyError::error(e.to_string()))))?;
+    match resp {
+        RpcResponse::AppendEntries(Ok(reply)) => Ok(AppendResult::from(reply)),
+        RpcResponse::AppendEntries(Err(msg)) | RpcResponse::Err(msg) => Err(RPCError::Unreachable(
+            Unreachable::new(&AnyError::error(msg)),
+        )),
+        _ => Err(RPCError::Unreachable(Unreachable::new(&AnyError::error(
+            "unexpected AppendEntries RPC response",
+        )))),
     }
 }

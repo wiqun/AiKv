@@ -147,7 +147,11 @@ impl ExecutionBackend for ClusterBackend {
         Box::pin(async move {
             let gid = if let Some(s) = route.slot {
                 let g = self.resolve_group(s, route.is_write, route.asking, route.readonly_conn)?;
-                if route.is_write || !route.readonly_conn {
+                if route.is_write {
+                    if !self.cluster.ensure_write_leader_ready(s, g)? {
+                        self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
+                    }
+                } else if !route.readonly_conn {
                     self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
                 }
                 Some((s, g))
