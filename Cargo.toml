@@ -14,7 +14,7 @@ bitfield-lsb = []
 zstd = ["aidb/zstd"]
 
 [dependencies]
-aidb = { path = "../aidb" }
+aidb = { git = "https://github.com/wiqun/AiDb.git", rev = "ea091c9f607ef3a0c3f5048cd69202c53f7020ea" }
 arc-swap = "1"
 bytes = { version = "1", features = ["serde"] }
 futures-util = "0.3"
