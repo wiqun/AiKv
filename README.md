@@ -36,12 +36,19 @@ flowchart LR
 - Rust >= 1.100 (最新稳定版)
 - 本地 `AiDb` 引擎源码 (工作区默认路径 `../aidb`)
 - Python >= 3.15 与 `uv` >= 0.13 (用于文档门禁, 工程看板与 `.agents/tests/` 黑盒验收)
+- 容器镜像构建另需 Docker Engine 23+ (BuildKit). 本机黑盒仍使用 `cargo build --release` 的二进制.
 
 ### 构建与测试
 
 ```sh
 cargo build --release
 cargo test
+```
+
+### 容器
+
+```sh
+docker build -t aikv:dev .
 ```
 
 ## 文档导航
