@@ -11,20 +11,16 @@ use crate::protocol::RespValue;
 use crate::storage::{StorageBatch, StoreView, TxOverlay};
 
 mod atom;
-mod bitfield;
 mod bitmap;
 mod context;
-mod dump;
 mod hash;
 mod json;
-mod jsonpath;
 mod key;
 mod list;
 mod set;
 mod stream;
 mod string;
 mod zset;
-mod zset_range;
 
 pub(crate) use atom::extract_atom_exec_keys;
 #[cfg(test)]
