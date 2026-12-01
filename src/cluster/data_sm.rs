@@ -17,6 +17,7 @@ use crate::cluster::types::{
     GroupId, NodeId, RaftPayload, RaftResponse, RaftSnapshotPayload, SlotRangeSstBytes,
     SnapshotCursor, decode_bin, encode_bin,
 };
+use crate::codec::slot_range_bounds;
 use crate::common::{Result, SLOT_COUNT};
 use crate::storage::{
     CfKind, DataDB, StorageBatch, StorageOp, StoreView, export_slot_range_to_ssts,
@@ -176,10 +177,13 @@ impl DataStateMachine {
                 .and_then(|e| route.groups.get(&e.group_id))
                 .is_some_and(|g| g.members.contains(&self.node_id));
             if !still_mine {
+                let (start, Some(end)) = slot_range_bounds(slot) else {
+                    continue;
+                };
                 combined.push(StorageOp::DeleteRange {
                     cf: CfKind::Meta,
-                    start: slot.to_be_bytes().to_vec(),
-                    end: slot.saturating_add(1).to_be_bytes().to_vec(),
+                    start: start.to_vec(),
+                    end: end.to_vec(),
                 });
             }
         }

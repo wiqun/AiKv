@@ -555,6 +555,16 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
 
     // 验证 CLUSTER SETSLOT IMPORTING + ASKING -> STABLE
     let s2 = (slot + 1) % crate::common::SLOT_COUNT;
+    let s2_key = (0..10_000)
+        .map(|i| format!("{{s2_obj_{i}}}:k"))
+        .find(|k| key_slot(k.as_bytes()) == s2)
+        .expect("find key in s2");
+    let s2_leader = find_slot_leader_idx(&nodes, s2);
+    let mut s2c = RespClient::connect(nodes[s2_leader].local_addr()).await;
+    assert_eq!(
+        s2c.cmd(&[b"SET", s2_key.as_bytes(), b"v_s2"]).await,
+        RespValue::SimpleString("OK".into())
+    );
     let s2_gid = nodes[0]
         .cluster_node()
         .expect("cn")
@@ -574,12 +584,22 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
         .await,
         RespValue::SimpleString("OK".into())
     );
-    let s2_leader = find_slot_leader_idx(&nodes, s2);
-    let mut s2c = RespClient::connect(nodes[s2_leader].local_addr()).await;
+    assert!(matches!(
+        s2c.cmd(&[b"OBJECT", b"ENCODING", s2_key.as_bytes()]).await,
+        RespValue::Error(_)
+    ));
     assert_eq!(
         s2c.cmd(&[b"ASKING"]).await,
         RespValue::SimpleString("OK".into())
     );
+    assert_eq!(
+        s2c.cmd(&[b"OBJECT", b"ENCODING", s2_key.as_bytes()]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"String")))
+    );
+    assert!(matches!(
+        s2c.cmd(&[b"OBJECT", b"ENCODING", s2_key.as_bytes()]).await,
+        RespValue::Error(_)
+    ));
     assert_eq!(
         adm.cmd(&[b"CLUSTER", b"SETSLOT", s2.to_string().as_bytes(), b"STABLE"])
             .await,

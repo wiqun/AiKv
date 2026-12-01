@@ -36,4 +36,4 @@ pub struct SlotExportResult {
   - 跨 CF 查询失败或父键字节损坏 -> 保守 `Keep`;
   - 父键缺失, 非集合/分块类型或 `version` 不匹配 -> 立即 `Remove`;
   - 父键 `expire_ms > 0 && now_ms >= expire_ms + grace_ms` (`grace_ms = 300_000`) -> `Remove`, 宽限期内 `Keep` 以防并发 `EXPIRE` 续期竞态.
-- **`DataDB` 核心方法**: `open`, `apply_batch(&self, batch: &StorageBatch, sync: bool)`, `snapshot(&self) -> DataSnapshot<'_>`, `flush_all(&self)`, `compact_all(&self)`, `export_slot_range_to_ssts(...)`, `install_slot_range_from_ssts(...)`, `block_cache_stats()`.
+- **`DataDB` 核心方法**: `open`, `apply_batch(&self, batch: &StorageBatch, sync: bool)`, `snapshot(&self) -> DataSnapshot<'_>`, `flush_all(&self)`, `compact_all(&self)`, `export_slot_range_to_ssts(...)`, `install_slot_range_from_ssts(...)`, `scan_live_slot_keys(...)`, `block_cache_stats()`.

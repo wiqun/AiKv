@@ -5,7 +5,7 @@
 ## 1. `ClusterBackend` 路由, 线性读与共识写入
 
 - **单一权威路由判定**:
-  - 从 `ClusterNode::route_snapshot()` 无锁读取不可变 `RouteSnapshot`; 若 `version == 0` 返回 `CLUSTERDOWN cluster is initializing`;
+  - 由 `ClusterNode::authorize_slot(slot, is_write, asking, readonly_conn)` 统一读取 `RouteSnapshot` 与实时 Leader 状态完成路由裁决; 若 `version == 0` 返回 `CLUSTERDOWN cluster is initializing`;
   - 跨槽多键请求在 `Dispatcher` 入口直接拦截并返回 `CROSSSLOT`;
   - 非 Leader 节点收到普通读写请求返回 `MOVED <slot> <leader_client_addr>`; 若当前正处于切主窗口尚无已知 Leader, 返回 `TRYAGAIN group leader election in progress`;
   - 连接执行 `READONLY` 后允许在目标 `DataGroup` 的存活副本节点读取本地 `DataDB` 一致快照; `READWRITE` 恢复仅 Leader 可读;
@@ -22,7 +22,7 @@
 
 - **`CLUSTER INFO`**: 输出 `cluster_state:ok|fail`, `cluster_slots_assigned`, `cluster_slots_ok`, `cluster_slots_pfail`, `cluster_slots_fail`, `cluster_known_nodes`, `cluster_size`, `cluster_current_epoch`, `cluster_my_epoch`.
 - **`CLUSTER SLOTS`**: 按连续闭区间 `[start_slot, end_slot_inclusive]` 输出 `[start, end, [leader_host, leader_port, leader_id40], [replica_host, replica_port, replica_id40], ...]`, 优先结合本地实时已知 Leader 保证 `RedisCluster` 客户端拓扑解析准确.
-- **`CLUSTER NODES` / `SHARDS` / `KEYSLOT` / `MYID` / `COUNTKEYSINSLOT` / `GETKEYSINSLOT` / `HELP`**: 输出标准 Redis Cluster 格式, 其中 `COUNTKEYSINSLOT` 与 `GETKEYSINSLOT` 在 `StorageWorkerPool` 上扫描 `MetaCF` `[slot, slot+1)` 并过滤过期键.
+- **`CLUSTER NODES` / `SHARDS` / `KEYSLOT` / `MYID` / `COUNTKEYSINSLOT` / `GETKEYSINSLOT` / `HELP`**: 输出标准 Redis Cluster 格式, 其中 `COUNTKEYSINSLOT` 与 `GETKEYSINSLOT` 在 `StorageWorkerPool` 上委托 `storage::scan_live_slot_keys` 扫描 `MetaCF` `[slot, slot+1)` 并过滤过期键.
 - **`CLUSTER MIGRATE` / `MIGRATION` / `SETSLOT`**:
   - `CLUSTER MIGRATE <slot> <target>` 与 `CLUSTER MIGRATE <start> <end> <target>` 触发 `SlotMigration` 在线迁移单槽或闭区间槽位 (目标支持 `DataGroup` 编号或 40 位十六进制 `NodeId`);
   - `CLUSTER MIGRATION [STATUS]` 返回当前与历史迁槽状态摘要;

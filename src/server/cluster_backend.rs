@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::cluster::{ClusterNode, GroupId, GroupRole, RouteSnapshot, SlotState, data_group_id};
-use crate::common::{Error, Result};
+use crate::cluster::{ClusterNode, GroupId, data_group_id};
+use crate::common::Result;
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::server::backend::{BoxFuture, ExecRoute, ExecutionBackend};
 use crate::server::cluster_cmd::dispatch_cluster_cmd;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{DataDB, StorageBatch, StorageOp, StoreView};
+use crate::storage::{DataDB, StorageBatch, StoreView};
 
 /// 集群模式执行后端: 对接 `ClusterNode` (`MetaRaft` + `DataGroup`) 与 `StorageWorkerPool`.
 pub struct ClusterBackend {
@@ -25,74 +25,11 @@ impl ClusterBackend {
         Self { cluster, io_pool }
     }
 
-    fn resolve_group(
-        &self,
-        slot: u16,
-        is_write: bool,
-        asking: bool,
-        readonly_conn: bool,
-    ) -> Result<GroupId> {
-        let snap = self.cluster.route_snapshot();
-        if snap.version == 0 {
-            return Err(Error::ClusterDown("cluster is initializing".into()));
-        }
-        let entry = snap
-            .slot_entry(slot)
-            .ok_or_else(|| Error::ClusterDown("slot out of range".into()))?;
-        if entry.group_id == 0 {
-            return Err(Error::ClusterDown("slot not assigned".into()));
-        }
-        let target_gid = resolve_slot_state(
-            &self.cluster,
-            &snap,
-            slot,
-            entry.group_id,
-            entry.state,
-            is_write,
-            asking,
-        )?;
-        self.authorize_node(&snap, slot, target_gid, is_write, readonly_conn)
-    }
-
-    fn authorize_node(
-        &self,
-        snap: &RouteSnapshot,
-        slot: u16,
-        gid: GroupId,
-        is_write: bool,
-        readonly_conn: bool,
-    ) -> Result<GroupId> {
-        if self.cluster.group_role(gid) == GroupRole::Leader {
-            return Ok(gid);
-        }
-        let local_id = self.cluster.node_id();
-        let topo = snap
-            .groups
-            .get(&gid)
-            .ok_or_else(|| Error::ClusterDown("data group missing".into()))?;
-        if !is_write && readonly_conn && topo.members.contains(&local_id) {
-            return Ok(gid);
-        }
-        let leader_id = self.cluster.group_current_leader(gid).or(topo.leader);
-        if let Some(lid) = leader_id
-            && lid != local_id
-            && let Some(ep) = snap.nodes.get(&lid)
-        {
-            return Err(Error::Moved {
-                slot,
-                addr: ep.client_addr.clone(),
-            });
-        }
-        Err(Error::TryAgain(format!(
-            "group {gid} leader election in progress"
-        )))
-    }
-
     async fn commit_unslotted_batch(&self, batch: StorageBatch) -> Result<()> {
         let snap = self.cluster.route_snapshot();
         let mut per_group: BTreeMap<GroupId, StorageBatch> = BTreeMap::new();
         for op in batch.ops().iter().cloned() {
-            if let Some(slot) = op_slot(&op) {
+            if let Some(slot) = op.single_slot() {
                 let gid = snap
                     .slot_entry(slot)
                     .map(|e| e.group_id)
@@ -122,7 +59,8 @@ impl ExecutionBackend for ClusterBackend {
         readonly_conn: bool,
     ) -> Result<()> {
         if let Some(s) = slot {
-            self.resolve_group(s, is_write, asking, readonly_conn)?;
+            self.cluster
+                .authorize_slot(s, is_write, asking, readonly_conn)?;
         }
         Ok(())
     }
@@ -140,7 +78,7 @@ impl ExecutionBackend for ClusterBackend {
             if readonly_conn {
                 return Ok(());
             }
-            let gid = self.resolve_group(s, false, asking, false)?;
+            let gid = self.cluster.authorize_slot(s, false, asking, false)?;
             self.cluster.ensure_linearizable_read_for_slot(s, gid).await
         })
     }
@@ -158,7 +96,12 @@ impl ExecutionBackend for ClusterBackend {
     ) -> BoxFuture<'_, Result<RespValue>> {
         Box::pin(async move {
             let gid = if let Some(s) = route.slot {
-                let g = self.resolve_group(s, route.is_write, route.asking, route.readonly_conn)?;
+                let g = self.cluster.authorize_slot(
+                    s,
+                    route.is_write,
+                    route.asking,
+                    route.readonly_conn,
+                )?;
                 if route.is_write {
                     if !self.cluster.ensure_write_leader_ready(s, g)? {
                         self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
@@ -202,10 +145,11 @@ impl ExecutionBackend for ClusterBackend {
             if batch.is_empty() {
                 return Ok(());
             }
-            let Some(s) = slot.or_else(|| first_slot_in_batch(&batch)) else {
+            let Some(s) = slot.or_else(|| batch.ops().iter().find_map(|op| op.single_slot()))
+            else {
                 return self.commit_unslotted_batch(batch).await;
             };
-            let gid = self.resolve_group(s, true, asking, false)?;
+            let gid = self.cluster.authorize_slot(s, true, asking, false)?;
             self.cluster
                 .propose_data_batch_for_slot(s, gid, batch)
                 .await
@@ -224,78 +168,13 @@ impl ExecutionBackend for ClusterBackend {
         true
     }
 
-    fn handle_cluster_command<'a>(&'a self, args: &'a [Bytes]) -> BoxFuture<'a, Result<RespValue>> {
-        Box::pin(async move { dispatch_cluster_cmd(&self.cluster, &self.io_pool, args).await })
+    fn handle_cluster_command<'a>(
+        &'a self,
+        args: &'a [Bytes],
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<RespValue>> {
+        Box::pin(
+            async move { dispatch_cluster_cmd(&self.cluster, &self.io_pool, args, now_ms).await },
+        )
     }
-}
-
-fn resolve_slot_state(
-    cluster: &ClusterNode,
-    snap: &RouteSnapshot,
-    slot: u16,
-    group_id: GroupId,
-    state: SlotState,
-    is_write: bool,
-    asking: bool,
-) -> Result<GroupId> {
-    match state {
-        SlotState::Stable => Ok(group_id),
-        SlotState::Migrating { target_group } => {
-            if asking {
-                if cluster.group_role(target_group) == GroupRole::Leader {
-                    return Err(Error::TryAgain(format!("slot {slot} migrating")));
-                }
-                return Err(ask_err(snap, slot, target_group));
-            }
-            Ok(group_id)
-        }
-        SlotState::CuttingOver { target_group } => {
-            if is_write {
-                if asking && cluster.group_role(target_group) == GroupRole::Leader {
-                    return Err(Error::TryAgain(format!("slot {slot} cutting over")));
-                }
-                return Err(ask_err(snap, slot, target_group));
-            }
-            Ok(group_id)
-        }
-        SlotState::Importing { .. } => {
-            if !asking {
-                return Err(moved_err(snap, slot, group_id));
-            }
-            Ok(group_id)
-        }
-    }
-}
-
-fn moved_err(snap: &RouteSnapshot, slot: u16, group_id: GroupId) -> Error {
-    match snap.group_leader_endpoint(group_id) {
-        Some(ep) => Error::Moved {
-            slot,
-            addr: ep.client_addr.clone(),
-        },
-        None => Error::TryAgain(format!("group {group_id} leader election in progress")),
-    }
-}
-
-fn ask_err(snap: &RouteSnapshot, slot: u16, group_id: GroupId) -> Error {
-    match snap.group_leader_endpoint(group_id) {
-        Some(ep) => Error::Ask {
-            slot,
-            addr: ep.client_addr.clone(),
-        },
-        None => Error::TryAgain(format!("slot {slot} cutting over")),
-    }
-}
-
-fn op_slot(op: &StorageOp) -> Option<u16> {
-    match op {
-        StorageOp::Put { key, .. } | StorageOp::Delete { key, .. } if key.len() >= 2 => {
-            Some(u16::from_be_bytes([key[0], key[1]]))
-        }
-        _ => None,
-    }
-}
-
-fn first_slot_in_batch(batch: &StorageBatch) -> Option<u16> {
-    batch.ops().iter().find_map(op_slot)
 }

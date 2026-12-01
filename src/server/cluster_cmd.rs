@@ -1,23 +1,22 @@
 //! Redis Cluster 兼容命令实现 (`CLUSTER INFO`/`SLOTS`/`NODES`/`SHARDS`/`KEYSLOT`/`MYID`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT`).
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
 use crate::cluster::{
     ClusterNode, GroupId, MetaCommand, NodeEndpoint, NodeId, RouteSnapshot, SlotState,
 };
-use crate::codec::{decode_meta_header, decode_meta_key};
 use crate::common::{Error, Result, SLOT_COUNT, key_slot};
 use crate::protocol::RespValue;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{CfKind, StoreView};
+use crate::storage::scan_live_slot_keys;
 
 pub(crate) async fn dispatch_cluster_cmd(
     cluster: &Arc<ClusterNode>,
     io_pool: &Arc<StorageWorkerPool>,
     args: &[Bytes],
+    now_ms: u64,
 ) -> Result<RespValue> {
     let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     match sub.as_str() {
@@ -29,13 +28,13 @@ pub(crate) async fn dispatch_cluster_cmd(
         "KEYSLOT" if args.len() == 2 => Ok(RespValue::Integer(i64::from(key_slot(&args[1])))),
         "COUNTKEYSINSLOT" if args.len() == 2 => {
             let slot = parse_slot(&args[1])?;
-            let keys = scan_slot_keys(cluster, io_pool, slot, usize::MAX).await?;
+            let keys = scan_slot_keys(cluster, io_pool, slot, now_ms, usize::MAX).await?;
             Ok(RespValue::Integer(keys.len() as i64))
         }
         "GETKEYSINSLOT" if args.len() == 3 => {
             let slot = parse_slot(&args[1])?;
             let count = parse_count(&args[2])?;
-            let keys = scan_slot_keys(cluster, io_pool, slot, count).await?;
+            let keys = scan_slot_keys(cluster, io_pool, slot, now_ms, count).await?;
             Ok(RespValue::Array(Some(
                 keys.into_iter()
                     .map(|k| RespValue::BulkString(Some(k)))
@@ -233,6 +232,7 @@ async fn scan_slot_keys(
     cluster: &Arc<ClusterNode>,
     io_pool: &Arc<StorageWorkerPool>,
     slot: u16,
+    now_ms: u64,
     limit: usize,
 ) -> Result<Vec<Bytes>> {
     if limit == 0 {
@@ -240,34 +240,7 @@ async fn scan_slot_keys(
     }
     let db = Arc::clone(cluster.data_db());
     io_pool
-        .run(move || {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let start = slot.to_be_bytes().to_vec();
-            let end = slot.saturating_add(1).to_be_bytes().to_vec();
-            let end_opt = if slot == SLOT_COUNT - 1 {
-                None
-            } else {
-                Some(end.as_slice())
-            };
-            let snap = db.snapshot();
-            let mut out = Vec::new();
-            snap.scan_range(CfKind::Meta, &start, end_opt, false, &mut |k, v| {
-                if let Ok(hdr) = decode_meta_header(v)
-                    && (hdr.expire_ms == 0 || hdr.expire_ms > now_ms)
-                    && let Ok((_, user_key)) = decode_meta_key(k)
-                {
-                    out.push(Bytes::copy_from_slice(user_key));
-                    if out.len() >= limit {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })?;
-            Ok::<_, Error>(out)
-        })
+        .run(move || scan_live_slot_keys(&db.snapshot(), slot, now_ms, limit))
         .await?
 }
 

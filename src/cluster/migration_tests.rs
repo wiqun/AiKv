@@ -5,6 +5,7 @@ use crate::cluster::route::apply_meta_command;
 use crate::cluster::types::NodeEndpoint;
 use crate::codec::{SubkeyTag, encode_meta_key, encode_subkey};
 use crate::common::key_slot;
+use crate::storage::CfKind;
 
 #[test]
 fn clu_mig_01_fence_and_cutover_self_loop_guard() {
@@ -60,11 +61,11 @@ fn clu_mig_01_fence_and_cutover_self_loop_guard() {
     );
     // 源节点收到写返回 ASK 指向节点 2; 目标节点 2 收到 ASKING 返回 TRYAGAIN 防止自环
     assert!(matches!(
-        snap.route_slot(1, 0, true, false),
+        snap.route_slot_for_test(1, 0, true, false, false),
         Err(Error::Ask { slot: 0, ref addr }) if addr == "127.0.0.1:7002"
     ));
     assert!(matches!(
-        snap.route_slot(2, 0, true, true),
+        snap.route_slot_for_test(2, 0, true, true, false),
         Err(Error::TryAgain(_))
     ));
 
@@ -76,6 +77,14 @@ fn clu_mig_01_fence_and_cutover_self_loop_guard() {
             new_group: 2,
         },
     );
-    assert_eq!(snap.route_slot(2, 0, true, false).expect("new owner"), 2);
-    assert_eq!(snap.route_slot(2, 3, true, false).expect("new owner"), 2);
+    assert_eq!(
+        snap.route_slot_for_test(2, 0, true, false, false)
+            .expect("new owner"),
+        2
+    );
+    assert_eq!(
+        snap.route_slot_for_test(2, 3, true, false, false)
+            .expect("new owner"),
+        2
+    );
 }

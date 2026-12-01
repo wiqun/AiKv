@@ -24,7 +24,7 @@ use crate::cluster::migration::{
 };
 use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::raft_log_db::RaftLogDB;
-use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
+use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState};
 use crate::cluster::rpc::{
     ChannelKind, RpcClientPool, RpcFuture, RpcHandler, RpcRequest, RpcServer,
 };
@@ -285,6 +285,28 @@ impl ClusterNode {
         Ok(())
     }
 
+    /// 统一槽位路由裁决: 结合 `RouteSnapshot` 与实时 `DataGroup` Leader 状态返回 `GroupId` 或标准重定向错误.
+    pub fn authorize_slot(
+        &self,
+        slot: u16,
+        is_write: bool,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<GroupId> {
+        let query = SlotAccess {
+            slot,
+            is_write,
+            asking,
+            readonly_conn,
+        };
+        self.route_store.load().authorize_slot_with(
+            self.node_id,
+            query,
+            |gid| self.group_current_leader(gid),
+            |gid| self.group_role(gid) == GroupRole::Leader,
+        )
+    }
+
     /// 面向客户端 `Slot` 的共识写提案, 自动映射 `ForwardToLeader` 为 `MOVED`/`TRYAGAIN`.
     pub async fn propose_data_batch_for_slot(
         &self,
@@ -293,17 +315,13 @@ impl ClusterNode {
         batch: StorageBatch,
     ) -> Result<()> {
         let _gate = self.migration.enter_slot_write(slot).await;
-        if let Some(entry) = self.route_store.load().slot_entry(slot) {
+        let snap = self.route_store.load();
+        if let Some(entry) = snap.slot_entry(slot) {
             if let SlotState::CuttingOver { target_group } = entry.state {
                 return Err(self.ask_or_tryagain_for_slot(slot, target_group));
             }
             if entry.group_id != group_id {
-                let lid = self
-                    .route_store
-                    .load()
-                    .groups
-                    .get(&entry.group_id)
-                    .and_then(|g| g.leader);
+                let lid = snap.groups.get(&entry.group_id).and_then(|g| g.leader);
                 return Err(self.not_leader_err_for_slot(slot, lid));
             }
         }
@@ -313,7 +331,9 @@ impl ClusterNode {
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         raft.client_write(RaftPayload::DataBatch(batch.encode()))
             .await
-            .map_err(|err| map_raft_write_err_for_slot(&self.route_store, slot, err))?;
+            .map_err(|err| {
+                map_raft_write_err_for_slot(&self.route_store, self.node_id, slot, err)
+            })?;
         Ok(())
     }
 
@@ -334,16 +354,15 @@ impl ClusterNode {
 
     fn ask_or_tryagain_for_slot(&self, slot: u16, target_group: GroupId) -> Error {
         let snap = self.route_store.load();
-        if let Some(ep) = snap.group_leader_endpoint(target_group) {
-            if ep.node_id == self.node_id {
-                return Error::TryAgain(format!("slot {slot} cutting over"));
-            }
-            return Error::Ask {
-                slot,
-                addr: ep.client_addr.clone(),
-            };
-        }
-        Error::TryAgain(format!("slot {slot} cutting over"))
+        let lid = self
+            .group_current_leader(target_group)
+            .or_else(|| snap.groups.get(&target_group).and_then(|g| g.leader));
+        snap.ask_or_tryagain(
+            self.node_id,
+            slot,
+            lid,
+            &format!("slot {slot} cutting over"),
+        )
     }
 
     /// 写路径零跳转快速校验: 确认本地已作为已提交 Leader 应用本任期日志.
@@ -363,17 +382,12 @@ impl ClusterNode {
     }
 
     fn not_leader_err_for_slot(&self, slot: u16, leader_id: Option<NodeId>) -> Error {
-        let snap = self.route_store.load();
-        if let Some(lid) = leader_id
-            && lid != self.node_id
-            && let Some(ep) = snap.nodes.get(&lid)
-        {
-            return Error::Moved {
-                slot,
-                addr: ep.client_addr.clone(),
-            };
-        }
-        Error::TryAgain("group leader election in progress".into())
+        self.route_store.load().moved_or_tryagain(
+            self.node_id,
+            slot,
+            leader_id,
+            "group leader election in progress",
+        )
     }
 
     /// 基于 `OpenRaft 0.10.2` `LeaseRead` 确保本地线性一致读.
@@ -407,7 +421,9 @@ impl ClusterNode {
         let linearizer = raft
             .get_local_read_linearizer(ReadPolicy::LeaseRead)
             .await
-            .map_err(|err| map_raft_read_err_for_slot(&self.route_store, slot, err))?;
+            .map_err(|err| {
+                map_raft_read_err_for_slot(&self.route_store, self.node_id, slot, err)
+            })?;
         linearizer
             .try_await_ready(raft, Some(Duration::from_secs(3)))
             .await
@@ -520,7 +536,10 @@ impl ClusterNode {
             let _ = raft.shutdown().await;
         }
         rt.rpc_server.shutdown().await;
-        self.log_db.flush()?;
+        let log_db = Arc::clone(&self.log_db);
+        tokio::task::spawn_blocking(move || log_db.flush())
+            .await
+            .map_err(raft_err)??;
         Ok(())
     }
 

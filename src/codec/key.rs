@@ -165,10 +165,21 @@ pub fn decode_subkey(raw: &[u8]) -> Result<DecodedSubkey<'_>> {
     })
 }
 
+pub fn decode_slot_prefix(raw: &[u8]) -> Option<u16> {
+    if raw.len() < 2 {
+        return None;
+    }
+    Some(u16::from_be_bytes([raw[0], raw[1]]))
+}
+
 pub fn slot_range_bounds(slot: u16) -> ([u8; 2], Option<[u8; 2]>) {
     let start = slot.to_be_bytes();
     let end = slot.checked_add(1).map(u16::to_be_bytes);
     (start, end)
+}
+
+pub fn slot_span_bounds(slot_start: u16, slot_end_exclusive: u16) -> ([u8; 2], [u8; 2]) {
+    (slot_start.to_be_bytes(), slot_end_exclusive.to_be_bytes())
 }
 
 pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
