@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicU64;
 use aidb::{
     BlockCache, CacheStats, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
     DBIterator, DBSharedResources, DEFAULT_CF_ID, DEFAULT_CF_NAME, DbOptions,
-    IngestExternalFileOptions, ReadOptions, Snapshot, TableCache, WriteBatch, WriteBufferManager,
-    WriteOptions,
+    IngestExternalFileOptions, ReadOptions, Snapshot, Statistics, StatsSnapshot, TableCache,
+    WriteBatch, WriteBufferManager, WriteOptions,
 };
 use bytes::Bytes;
 
@@ -59,7 +59,9 @@ impl DataDB {
         cfg: &StorageConfig,
         clock: Option<Arc<AtomicU64>>,
     ) -> Result<Self> {
-        let block_cache = BlockCache::with_capacity(cfg.block_cache_bytes, None);
+        let stats = Arc::new(Statistics::new());
+        let block_cache =
+            BlockCache::with_capacity(cfg.block_cache_bytes, Some(Arc::clone(&stats)));
         let table_cache = Arc::new(TableCache::new(cfg.table_cache_capacity));
         let wbm = Arc::new(WriteBufferManager::new(
             cfg.write_buffer_manager_bytes,
@@ -72,6 +74,7 @@ impl DataDB {
         };
         let db_opts = DbOptions {
             max_open_files: cfg.table_cache_capacity,
+            statistics: Some(stats),
             ..DbOptions::default()
         };
         let cfs = build_cf_descriptors(cfg, clock);
@@ -165,6 +168,14 @@ impl DataDB {
 
     pub fn block_cache_stats(&self) -> CacheStats {
         self.block_cache.stats()
+    }
+
+    pub fn statistics_snapshot(&self) -> StatsSnapshot {
+        self.db.statistics().snapshot()
+    }
+
+    pub fn table_cache_stats(&self) -> CacheStats {
+        self.table_cache.stats()
     }
 
     pub fn table_cache(&self) -> &Arc<TableCache> {
@@ -534,5 +545,36 @@ mod tests {
             .expect("ttl_sub"),
             None
         );
+    }
+
+    #[test]
+    fn datadb_shared_statistics_tracks_block_cache_wal_and_table_cache() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = DataDB::open(dir.path(), &StorageConfig::default()).expect("open");
+        let mut batch = StorageBatch::default();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(b"{stat}:k1"),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"val1".to_vec(),
+            }
+            .encode(),
+        });
+        db.apply_batch(&batch, false).expect("apply");
+        db.flush_all().expect("flush");
+
+        let mk = encode_meta_key(b"{stat}:k1");
+        assert!(db.get_pinned(CfKind::Meta, &mk).expect("get1").is_some());
+        assert!(db.get_pinned(CfKind::Meta, &mk).expect("get2").is_some());
+
+        let snap = db.statistics_snapshot();
+        assert!(snap.logical_write_bytes > 0);
+        assert!(snap.wal_written_bytes > 0);
+        assert!(snap.flush_written_bytes > 0);
+        assert!(snap.block_cache_data_hits + snap.block_cache_data_misses > 0);
+
+        let tc = db.table_cache_stats();
+        assert!(tc.hits + tc.misses > 0);
     }
 }

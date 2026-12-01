@@ -24,7 +24,8 @@ flowchart LR
   - `HELLO 2|3 [AUTH user pass] [SETNAME name]` 原子切换 `ProtocolVersion` (`Resp2`/`Resp3`) 并返回标准服务端属性 `Map`.
 - **单库与运维命令**:
   - `SELECT 0` 返回 `+OK`, 非零库返回越界错误;
-  - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO`, `CONFIG GET <pattern>`, `COMMAND [COUNT|INFO|DOCS]`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
+  - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO [section ...]`, `CONFIG GET <pattern>`, `COMMAND [COUNT|INFO|DOCS]`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
+  - `INFO` 支持 `all` / `default` 全量输出或按 `server`, `clients`, `stats`, `latency`, `storage`, `cluster`, `keyspace` 过滤, 其中 `# Latency` 暴露 `ServerMetrics` 各操作微秒分位, `# Storage` 暴露 `DataDB` 存储引擎统计与缓存指标;
   - 单机模式下 `CLUSTER *` 返回 `"ERR This instance has cluster support disabled"`.
 - **`PubSubHub` 实时推送**:
   - 首次 `SUBSCRIBE` 时在 `PubSubHub` 注册连接级有界异步推送通道; 订阅态下仅放行 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`QUIT`;
