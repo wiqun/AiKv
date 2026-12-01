@@ -5,7 +5,7 @@
 ## 1. 职责与边界
 
 - **做什么**:
-  - 定义 `RespValue` (`RESP2` 与 `RESP3` 全部 17 个变体), `ProtocolVersion` (`Resp2` 默认 / `Resp3`) 与 `ParseLimits`;
+  - 定义 `RespValue` (`RESP2` 与 `RESP3` 全部 16 个变体), `ProtocolVersion` (`Resp2` 默认 / `Resp3`) 与 `ParseLimits`;
   - 提供基于游标推进与 `BytesMut` 零拷贝切片分离的增量 `RespParser`, 支持普通 `Array`, `Inline` 文本命令与分片到达大帧 (`1.5 MiB+`) 解析;
   - 提供基于 `itoa`/`ryu` 的零中间分配 `encode` / `encode_bytes` 编码器, 支持 `RESP3 -> RESP2` 语义降级与 `\r\n` 帧注入清洗.
 - **不做什么**:

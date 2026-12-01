@@ -129,6 +129,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::advertise_raft_addr` | `Option<String>` | `None` | 非空时覆盖对外通告的 Raft 地址 |
 | `ClusterConfig::bootstrap` | `bool` | `false` | 为 `true` 时负责初始化 `MetaRaft` 与全部 `DataGroup` 成员 |
 | `ClusterConfig::peers` | `Vec<ClusterPeerConfig>` | `[]` | 集群启用时校验无重复 `node_id` 且各 `client_addr`/`raft_addr` 非空 |
+| `ClusterConfig::snapshot_logs_threshold` | `u64` | `10_000` | `>= 1` (触发 Raft 日志快照阈值) |
+| `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |
 
 #### `ClusterPeerConfig`
 

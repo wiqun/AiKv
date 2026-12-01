@@ -6,6 +6,15 @@
 
 ## 1. 统一集合模型与守卫
 
+```mermaid
+flowchart LR
+    Write["集合写入 / RESTORE"] --> Guard["validate_collection_key/element"]
+    Guard --> Meta["MetaCF: MetaKey + CollectionVersion"]
+    Meta --> Sub["SubkeyCF: 绑定 Version 的 Subkey"]
+    Del["DEL / 清空元素"] -->|"O(1) 删除 MetaKey"| Drop["旧 Subkey 逻辑屏蔽"]
+    Rebuild["重建同名集合"] -->|"分配新 Version"| Meta
+```
+
 - 所有集合与 `Streams` 均由 `MetaCF` 元信息 (`CollectionVersion` + 元计数/边界) 与 `SubkeyCF` 元素记录组成, 不设小集合内联双路径;
 - 集合写入与 `RESTORE` 恢复前强制调用 `validate_collection_key` (拒绝 `0x01`) 与 `validate_collection_element` (拒绝 `> 65535 B`);
 - 集合操作 (`HDEL`/`SREM`/`LPOP`/`RPOP`/`LTRIM`/`ZREM`/`ZPOPMIN`/`ZPOPMAX`/`ZREMRANGEBY*`) 使 `size == 0` 时立即删除 `MetaKey` (`EXISTS == 0`);

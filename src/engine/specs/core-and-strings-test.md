@@ -5,18 +5,18 @@
 ## 运行命令
 
 ```sh
-rtk bypass cargo test --lib engine::
-rtk bypass cargo test --lib --all-features engine::
+cargo test --lib engine::
+cargo test --lib --all-features engine::
 ```
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 预期断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `ENG-STR-01` | `SET` 覆写清 TTL 与 `KEEPTTL` 保留 | 裸 `SET` 后 `TTL == -1`, `SET KEEPTTL` 与 `SETRANGE`/`APPEND`/`INCR` 保留剩余 TTL |
-| `ENG-STR-02` | `16 KiB` Inline 与 `1.5 MiB` `ChunkedString` | 大偏移 `SETRANGE`/`GETRANGE` 触发自适应晋升, 局部写回仅产出脏分块 |
-| `ENG-STR-03` | 二进制键 `0x01` 与 `MSETNX` 原子性 | 含 `0x01` 的 String 键正常读写; `MSETNX` 任意键存在则整批不写入 |
-| `ENG-BIT-01` | `SETBIT`/`BITFIELD`/`BITPOS` 与 MSB/LSB | 默认 MSB 断言 `0x04`, `--features bitfield-lsb` 断言 `0x20` 翻转等价, `BITPOS ... BIT` 定位与归零 |
-| `ENG-BIT-02` | `BITFIELD` 溢出模式与 `BITFIELD_RO` | `WRAP`/`SAT`/`FAIL` 对齐 Redis 语义; `BITFIELD_RO` 拒绝写子命令; 写后保留 TTL |
-| `ENG-KEY-01` | `ManualClock` 惰性过期与 `EXPIRE` 标志 | 到期后读返空, `NX`/`XX`/`GT`/`LT` 按条件生效 |
-| `ENG-KEY-02` | `DUMP`/`RESTORE` 全类型与守卫 | 7 种类型往返一致, 无 `REPLACE` 返回 `BUSYKEY`, 集合超长/含 `0x01` 被拒绝 |
+| [W] `SET` 覆写清 TTL 与 `KEEPTTL` 保留 | 对带 TTL 的键分别执行裸 `SET`, `SET KEEPTTL`, `SETRANGE`, `APPEND` 与 `INCR` | 裸 `SET` 后 `TTL == -1`, `SET KEEPTTL` 与就地修改类命令保留剩余 TTL |
+| [W] `InlineString` 到 `ChunkedString` 自适应晋升 | 写入 `16 KiB` 内联串与 `1.5 MiB` 分块串, 并在跨界偏移执行 `SETRANGE` 与 `GETRANGE` | 越过 `32 KiB` 阈值自动晋升分块存储, 局部写回仅产出命中脏分块 |
+| [W] 二进制安全键 `0x01` 与 `MSETNX` 原子性 | 构造含 `0x01` 字节的 `String` 键读写, 以及部分键已存在的 `MSETNX` 批次 | 含 `0x01` 的 `String` 键正常往返; `MSETNX` 任一键已存在则整批拒绝写入 |
+| [W] `SETBIT`/`BITFIELD`/`BITPOS` 位序开关等价 | 在默认 `MSB-first` 与 `--features bitfield-lsb` 下执行 `SETBIT`, `BITFIELD` 与 `BITPOS` | 默认 `MSB` 断言 `0x04`, `bitfield-lsb` 断言 `0x20` 翻转等价, `BITPOS ... BIT` 精确定位 |
+| [W] `BITFIELD` 溢出策略与 `BITFIELD_RO` 只读约束 | 构造 `WRAP`, `SAT`, `FAIL` 溢出边界以及含写子命令的 `BITFIELD_RO` | 溢出语义对齐 Redis, `BITFIELD_RO` 拒绝写子命令, 写操作保留既有 TTL |
+| [W] `ManualClock` 惰性过期与 `EXPIRE` 条件标志 | 写入带 TTL 键后推进 `ManualClock`, 并组合测试 `NX`/`XX`/`GT`/`LT` | 到期后读返空且不写入脏墓碑, 条件标志按目标状态准确生效 |
+| [W] `DUMP`/`RESTORE` 全类型往返与守卫拦截 | 导出并恢复 `7` 种数据类型, 并注入无 `REPLACE` 冲突, 超长元素与含 `0x01` 集合键 | 全类型往返一致, 冲突返回 `BUSYKEY`, 越界或含 `0x01` 的集合恢复被拒绝 |

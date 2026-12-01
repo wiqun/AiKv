@@ -4,7 +4,17 @@
 
 ## 1. 状态机与分块迁移流程
 
-- **单活迁移与分块粒度**: 同一时刻仅允许执行一个 `SlotMigration` 任务 (`MigrationManager`), 并发发起返回 `TRYAGAIN`; 按每批最多 `64` 个连续 `Slot` 切分迁移区间 `[slot_start, slot_end)`.
+```mermaid
+flowchart LR
+    S["Stable (源组)"] -->|"MetaRaft 提交"| M["Migrating (每批 <= 64 槽)"]
+    M -->|"MetaRaft 提交"| C["CuttingOver (源端拒写返 ASK)"]
+    C -->|"写门控排空 + 线性读"| E["导出外部 SST"]
+    E -->|"目标 DataGroup 共识"| I["InstallSlotRange 零重写导入"]
+    I -->|"MetaRaft 提交"| Done["Stable (目标组)"]
+    E -.->|"失败回退"| S
+```
+
+- **单活迁移与分块粒度**: 同一时刻仅允许执行一个 `SlotMigration` 任务, 并发发起返回 `TRYAGAIN`; 按每批最多 `64` 个连续 `Slot` 切分迁移区间 `[slot_start, slot_end)`.
 - **四阶段原子状态转移**:
   1. **准备 (`Migrating`)**: 通过 `MetaRaft` 原子提交 `SetSlotRangeState`, 将目标区间标记为 `SlotState::Migrating`, 并等待路由版本同步;
   2. **切主门控 (`CuttingOver`)**: 提交 `SetSlotRangeState` 将区间切为 `SlotState::CuttingOver`, 源端拒绝新写请求并返回 `ASK` (目标端 `ASKING` 期间若仍未见新归属则防自环返回 `TRYAGAIN`);
@@ -13,7 +23,7 @@
 
 ## 2. 零丢写与共享 `DataDB` 安全不变量
 
-- **写门控排空 (`SlotWriteGate`)**: 客户端写提案在进入 `DataGroup` 共识前先获取对应 `Slot` 的分条带读锁并复核 `RouteSnapshot` 状态; 源端导出前按升序获取区间写锁排空全部在途写提案, 随后再执行一次线性一致读确认已提交日志全部落盘.
+- **槽区间写门控排空**: 客户端写提案在进入 `DataGroup` 共识前先获取对应 `Slot` 的分条带读锁并复核 `RouteSnapshot` 状态; 源端导出前按升序获取区间写锁排空全部在途写提案, 随后再执行一次线性一致读确认已提交日志全部落盘.
 - **归属版本围栏**: 节点级共享 `DataDB` 场景下, 各 `DataGroup` 状态机共享同一 `MetaCF` 与 `SubkeyCF`; 归属版本围栏追踪每个 `Slot` 的最新权威归属组与版本号, 自动跳过延迟旧源组日志中已迁走 `Slot` 的过期 `MetaCF`/`SubkeyCF` 写入, 并拦截乱序旧版本 SST 安装.
 - **安全迁后清理**: 源端仅在**非目标 `DataGroup` 成员**的节点上范围删除已迁走 `Slot` 的旧 `MetaCF` 键 (旧 `Subkey` 交由 `SubkeyFilter` 异步回收); 若本节点同时属于目标 `DataGroup` 成员, 则安全跳过清理以保护共享 `DataDB` 内的已迁入数据.
 

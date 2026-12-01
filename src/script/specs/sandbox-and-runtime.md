@@ -4,8 +4,16 @@
 
 ## 1. 线程独占 `!Send` 线程池
 
+```mermaid
+flowchart LR
+    Req["submit_eval / submit_evalsha"] --> Pool["专用 OS 工作线程池"]
+    Pool --> VM["线程独占 !Send LuaSandbox"]
+    VM -->|"redis.call"| Engine["CommandEngine::execute_in_overlay"]
+    Engine -->|"TxOverlay"| Out["成功输出 StorageBatch / 异常整批丢弃"]
+```
+
 - **关闭 `send` feature**: `mlua` 仅启用 `lua51` 与 `vendored`, 确保单个 VM 内采用无锁 `Rc`, 严禁跨线程发送 `Lua` 实例.
-- **专用工作线程**: `ScriptRuntime` 按 `ServerConfig::script_worker_threads` 启动固定数量 OS 线程 (`aikv-lua-{idx}`), 每线程在启动阶段独立初始化 `1` 个 `LuaSandbox` 并通过 `Mutex<VecDeque<WorkerTask>>` + `Condvar` 接收任务.
+- **专用工作线程**: `ScriptRuntime` 按 `ServerConfig::script_worker_threads` 启动固定数量 OS 线程 (`aikv-lua-{idx}`), 每线程在启动阶段独立初始化 `1` 个 `LuaSandbox` 并通过并发安全队列接收任务.
 - **优雅退出**: `ScriptRuntime` 析构时置位关闭标志, 唤醒全部工作线程并 `join` 回收资源.
 - **非阻塞提交入口**: 提供非阻塞回调接口 `submit_eval` / `submit_evalsha` 与 `dispatch_script_command`, 便于编排层对接异步运行时而不阻塞网络事件循环.
 
@@ -15,15 +23,15 @@
 - **冻结只读全局基表**: 为 `_G`, `string`, `table`, `math`, `cjson`, `cjson.safe`, `bit` 统一挂接只读元表 (`__metatable = false`, `__newindex` 抛出只读错误).
 - **单次调用独立环境**:
   - 每次执行创建全新空表 `env`, 绑定 `KEYS`, `ARGV` 与仅本次调用有效的只读 `redis` 表;
-  - `env` 元表通过 `__index = frozen_globals` 继承只读全局表, `__metatable = false` 禁止读取或篡改元表;
-  - 通过 `func.set_environment(env)` 注入隔离环境, 调用结束无论成功或失败均立即将环境复位为 `frozen_globals` 以释放临时表与闭包引用.
+  - `env` 元表继承只读全局基表, `__metatable = false` 禁止读取或篡改元表;
+  - 通过 `func.set_environment(env)` 注入隔离环境, 调用结束无论成功或失败均立即复位环境以释放临时表与闭包引用.
 - **线程本地字节码复用与 `cache_epoch`**:
-  - 每线程维护以 `sha1` 为键的已编译函数 `RegistryKey` 缓存 (按 FIFO 上限 `ScriptConfig::cache_max_scripts` 淘汰);
-  - 每次执行前检查共享 `cache_epoch`, 若落后于最新值则立即清理全部线程本地 `RegistryKey`, 释放已编译字节码并触发 `gc_collect`.
+  - 每线程维护以 `sha1` 为键的已编译函数本地缓存 (按 FIFO 上限 `ScriptConfig::cache_max_scripts` 淘汰);
+  - 每次执行前检查共享 `cache_epoch`, 若落后于最新值则立即清理全部线程本地缓存, 释放已编译字节码并触发 `gc_collect`.
 
 ## 3. `CommandEngine` 委托与事务边界
 
-- **零拷贝覆盖层**: 在 `lua.scope` 内以 `RefCell<ExecState>` 持有针对 `req.view` 创建的 `TxOverlay`, `redis.call` / `redis.pcall` 将参数转换为 `Bytes` 后 100% 委托 `CommandEngine::execute_in_overlay`.
+- **零拷贝覆盖层**: 在单次执行作用域内持有针对 `req.view` 创建的 `TxOverlay`, `redis.call` / `redis.pcall` 将参数转换为 `Bytes` 后 100% 委托 `CommandEngine::execute_in_overlay`.
 - **命令权限护栏**:
   - 查表未命中返回未知命令错误;
   - 禁止在脚本内调用含 `CommandFlags::NOSCRIPT` 或 `CommandFlags::ADMIN` 的命令 (`EVAL`, `EVALSHA`, `SCRIPT`, `SUBSCRIBE`, `CONFIG` 等);

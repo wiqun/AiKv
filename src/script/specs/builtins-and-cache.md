@@ -4,11 +4,20 @@
 
 ## 1. `sha1_hex` 与 `ScriptCache`
 
+```mermaid
+flowchart LR
+    Req["EVAL / EVALSHA / SCRIPT LOAD"] -->|"EVALSHA"| Lookup["大小写不敏感 SHA1 查表"]
+    Lookup -->|"命中"| Hit["更新访问序号并投递运行"]
+    Lookup -->|"未命中"| NoScript["返回 NOSCRIPT"]
+    Req -->|"EVAL / SCRIPT LOAD"| Compile["工作线程语法校验与缓存"]
+    Compile -->|"满容"| Evict["精确 LRU 淘汰最久未用"]
+```
+
 - **摘要算法**: 内置纯 Rust FIPS 180-4 `SHA-1` 计算, 输出 `40` 字符小写十六进制字符串, 支持任意含 `\0` 的原始脚本字节切片.
 - **LRU 脚本缓存**:
   - 上限默认 `4096` (由 `ScriptConfig::cache_max_scripts` 注入), 按原始 `Bytes` 保存源码;
-  - `get` 支持大小写不敏感 `SHA1` 查询, 读锁路径仅原子更新 `access_clock` 单调序号;
-  - `insert_bytes` 满容时淘汰 `last_used` 最小条目实现精确 LRU;
+  - `get` 支持大小写不敏感 `SHA1` 查询, 读路径仅原子更新访问序号;
+  - `insert_bytes` 满容时淘汰最久未用条目实现精确 LRU;
   - `flush` 清空全量缓存并原子递增全局 `cache_epoch`;
   - `SCRIPT LOAD` 先交由工作线程校验 Lua 语法合法性, 校验通过后再写入 `ScriptCache`.
 
@@ -24,7 +33,7 @@
   - 编码非有限浮点数 (`NaN`/`Inf`) 拒绝报错.
 - **`UTF-16` 代理对与 `cjson.null`**:
   - 解码 `\uD800..=\uDBFF` 高代理时必须配对读取后续 `\uDC00..=\uDFFF` 低代理合成合法 Unicode 标量值, 孤立代理立即报错;
-  - `cjson.null` 为不可变 `LightUserData(null)`, 全局唯一相等, 与 `nil` 区分且编码为 `null`.
+  - `cjson.null` 为全局唯一不可变空值标识, 与 `nil` 严格区分并编码为 `null`.
 - **`cjson.safe`**: 提供相同 `encode` / `decode` / `null`, 出错时返回 `(nil, err_msg)` 而非抛出异常.
 
 ## 3. `bit` 32 位位运算库

@@ -4,6 +4,15 @@
 
 ## 1. `ClusterBackend` 路由, 线性读与共识写入
 
+```mermaid
+flowchart LR
+    Cmd["Dispatcher 命令入口"] -->|"跨槽多键"| Cross["返回 CROSSSLOT"]
+    Cmd -->|"单槽"| Auth["authorize_slot 路由裁决"]
+    Auth -->|"非 Leader / 迁移 / 切主"| Redir["MOVED / ASK / TRYAGAIN + 记录重定向指标"]
+    Auth -->|"本节点可读"| Read["线性一致读 (LeaseRead 回退 ReadIndex)"]
+    Auth -->|"本节点可写"| Write["持写锁生成 StorageBatch -> DataGroup 共识提交"]
+```
+
 - **单一权威路由判定**:
   - 由 `ClusterNode::authorize_slot(slot, is_write, asking, readonly_conn)` 统一读取 `RouteSnapshot` 与实时 Leader 状态完成路由裁决; 若 `version == 0` 返回 `CLUSTERDOWN cluster is initializing`;
   - 跨槽多键请求在 `Dispatcher` 入口直接拦截并返回 `CROSSSLOT`;
@@ -13,15 +22,16 @@
 - **线性一致读与持锁写提交 (`ADR-0005`)**:
   - Leader 读请求执行前调用 `ensure_linearizable_read_for_slot` (基于 `LeaseRead`, 租约失效自动回退 `ReadIndex`), 防止切主后读取陈旧本地快照; 写命令先执行本地当前任期已应用状态快速校验, 仅在刚切主尚未应用当前任期日志时回退 `ensure_linearizable_read_for_slot`;
   - 写命令与 `EVAL`/`EVALSHA` 在 `SlotLock` / `KeyLock` 保护下生成 `StorageBatch` 并通过 `propose_data_batch_for_slot` 提交至所属 `DataGroup`, 共识落盘返回后才释放写锁;
-  - 若 `openraft` 在极短切主瞬间返回 `ForwardToLeader`, 统一映射为 `Error::Moved { slot, addr }` 或 `Error::TryAgain(...)` 供客户端自动刷新路由重试.
+  - 若 `openraft` 在极短切主瞬间返回 `ForwardToLeader`, 按 `ForwardReason` 映射: `LeadershipTransfer` 或 `LeaseExpired` 返回 `Error::TryAgain(...)` 防跨节点 `MOVED` 乒乓, 其余明确新主返回 `Error::Moved { slot, addr }` 供客户端刷新路由重试;
+  - `Dispatcher` 每次返回 `Error::Moved` 或 `Error::Ask` 时自动递增 `ServerMetrics` 对应重定向计数器.
 - **后台 Leader 同步与全节点 `Pub/Sub`**:
-  - `ClusterNode` 后台 `leader_sync_loop` 周期性检查各 `DataGroup` 真实 Leader, 并通过本地 `MetaRaft` 或 `RpcRequest::ProposeMeta` 转发自动更新 `RouteSnapshot` 内的 Leader 归属;
+  - `ClusterNode` 后台同步循环周期性检查各 `DataGroup` 真实 Leader, 并通过本地 `MetaRaft` 或 `RpcRequest::ProposeMeta` 转发自动更新 `RouteSnapshot` 内的 Leader 归属;
   - `publish_message` 委托 `ClusterNode::publish_cluster_pubsub`, 完成本机 `PubSubHub` 投递与 `RpcTransport` 集群广播.
 
 ## 2. `CLUSTER *` 协议命令与集群生命周期
 
-- **`CLUSTER INFO`**: 输出 `cluster_state:ok|fail`, `cluster_slots_assigned`, `cluster_slots_ok`, `cluster_slots_pfail`, `cluster_slots_fail`, `cluster_known_nodes`, `cluster_size`, `cluster_current_epoch`, `cluster_my_epoch`.
-- **`CLUSTER SLOTS`**: 按连续闭区间 `[start_slot, end_slot_inclusive]` 输出 `[start, end, [leader_host, leader_port, leader_id40], [replica_host, replica_port, replica_id40], ...]`, 优先结合本地实时已知 Leader 保证 `RedisCluster` 客户端拓扑解析准确.
+- **`CLUSTER INFO`**: 基于各 `DataGroup` 实时活跃 Leader 统计 `cluster_slots_ok` 与 `cluster_slots_fail`, 仅当全部分片存在活跃 Leader 时输出 `cluster_state:ok`, 并附带 `cluster_slots_assigned`, `cluster_slots_pfail`, `cluster_known_nodes`, `cluster_size`, `cluster_current_epoch`, `cluster_my_epoch`.
+- **`CLUSTER SLOTS`**: 按连续闭区间 `[start_slot, end_slot_inclusive]` 输出 `[start, end, [leader_host, leader_port, leader_id40], [replica_host, replica_port, replica_id40], ...]`, 优先结合本地实时活跃 Leader 并保留路由快照兜底, 保证全 `16384` 槽完整覆盖.
 - **`CLUSTER NODES` / `SHARDS` / `KEYSLOT` / `MYID` / `COUNTKEYSINSLOT` / `GETKEYSINSLOT` / `HELP`**: 输出标准 Redis Cluster 格式, 其中 `COUNTKEYSINSLOT` 与 `GETKEYSINSLOT` 在 `StorageWorkerPool` 上委托 `storage::scan_live_slot_keys` 扫描 `MetaCF` `[slot, slot+1)` 并过滤过期键.
 - **`CLUSTER MIGRATE` / `MIGRATION` / `SETSLOT`**:
   - `CLUSTER MIGRATE <slot> <target>` 与 `CLUSTER MIGRATE <start> <end> <target>` 触发 `SlotMigration` 在线迁移单槽或闭区间槽位 (目标支持 `DataGroup` 编号或 40 位十六进制 `NodeId`);

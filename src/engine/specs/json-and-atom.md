@@ -6,6 +6,15 @@
 
 ## 1. JSON 存储与 JSONPath 语义
 
+```mermaid
+flowchart LR
+    Atom["ATOM.EXEC 批请求"] --> Parse["extract_atom_exec_keys 校验并提键"]
+    Parse --> Child["基于父 TxOverlay 构造嵌套 TxOverlay"]
+    Child --> Loop["逐条 execute_in_overlay"]
+    Loop -->|"任一子命令失败"| Rollback["丢弃子 TxOverlay 零拷贝回滚"]
+    Loop -->|"全部成功"| Merge["子 StorageBatch 合入父 TxOverlay"]
+```
+
 - `JSON.*` 使用独立 `DataType::Json` (`InlineJson` <= `32 KiB`, `ChunkedJson` > `32 KiB` 复用 `SegmentCache` `4 KiB` 分块), 与 `String` 互操作返回 `Error::WrongType`;
 - `JSONPath` 支持 `$` / `.`, `$[*]` / `*`, 字段路径遍历, 非负数组索引 `[N]` (负数索引报错), 多字段扁平投影 `['f1','f2']` 以及过滤条件 `[?(...)]` (`||`, `&&`, `!`, `==`, `!=`, `>`, `<`, `>=`, `<=`, `=~`, 嵌套过滤与数值字符串宽松等价).
 

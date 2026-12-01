@@ -10,13 +10,13 @@ cargo test --lib script::
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 核心断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `SCR-SBX-01` | 危险全局禁用与只读表冻结 | 访问 `os`/`io`/`require`/`dofile`/`string.dump` 报错; 修改 `_G`/`cjson`/`bit`/`string`/`redis` 字段被拒绝 |
-| `SCR-SBX-02` | 跨请求环境零污染 | 同一 `SHA1` 连续两次调用在 `env` 中写入裸全局变量 `g_tmp`, 下次调用读取为 `nil` |
-| `SCR-SBX-03` | `EVAL_RO` 与 `NOSCRIPT` 防护 | `EVAL_RO` 允许 `TIME`/`PING`/`GET`, 拒绝 `SET` 返回 `READONLY`; 脚本内调用 `EVAL`/`SCRIPT`/`SUBSCRIBE` 被拒绝 |
-| `SCR-SBX-04` | 未捕获异常原子回滚 | 脚本先写入 `SET` 再触发 Lua 错误或 `redis.call` 错误, `TxOverlay` 被丢弃, 存储保持不变 |
-| `SCR-SBX-05` | `SCRIPT FLUSH` `cache_epoch` 清理 | `SCRIPT FLUSH` 后 `cache_epoch` 递增, 工作线程惰性清空已编译函数并重新编译 |
-| `SCR-SBX-06` | 超时, 内存限制与并发 `SCRIPT KILL` | 死循环触发超时或被 `SCRIPT KILL` 精确取消且并发正常脚本不受影响; 写脏脚本返回 `UNKILLABLE`; 空闲返回 `NOTBUSY`; 超内存后 VM GC 恢复可用 |
-| `SCR-BIZ-01` | 6 条 `BIZ-LUA` 与业务 Lua 剧本 | `BIZ-LUA-01..06`, `BIZ-TS-03`, `BIZ-CHAT-01/02`, `BIZ-BIT-02/03`, `BIZ-EXT-03` 全部通过 |
-| `SCR-E2E-01` | `DataDB` + `OwnedDataSnapshot` 端到端 | 多工作线程执行 Lua 状态机并通过 `DataDB::apply_batch` 持久化, 重读一致且指标计数准确 |
+| [W] 危险全局禁用与只读基表冻结 | 在沙箱内访问 `os`/`io`/`require`/`dofile`/`string.dump`, 并尝试改写 `_G`/`cjson`/`bit`/`string`/`redis` | 访问危险符号报错; 修改只读基表字段被拒绝 |
+| [W] 跨请求独立环境零污染 | 使用同一 `SHA1` 连续两次调用脚本, 首次写入裸全局变量 `g_tmp` 后再次读取 | 第二次调用读取 `g_tmp` 仍为 `nil`, 无跨调用状态残留 |
+| [W] `EVAL_RO` 只读限制与 `NOSCRIPT` 防护 | 在 `EVAL_RO` 内调用 `TIME`/`PING`/`GET`/`SET`, 并在普通脚本内调用 `EVAL`/`SCRIPT`/`SUBSCRIBE` | `EVAL_RO` 允许只读命令并拒绝 `SET` (`READONLY`); 禁用命令均被拦截拒绝 |
+| [W] 未捕获 Lua 与命令异常原子回滚 | 脚本先写入 `SET` 再触发未捕获 Lua 异常或 `redis.call` 错误 | 覆盖层被整批丢弃, 底层存储状态保持不变 |
+| [W] `SCRIPT FLUSH` 触发 `cache_epoch` 失效 | 预热编译缓存后执行 `SCRIPT FLUSH`, 再次执行相同 `SHA1` 或 `EVAL` | `cache_epoch` 递增, 工作线程惰性清空本地字节码缓存并重新编译 |
+| [W] 超时, 内存上限与并发 `SCRIPT KILL` | 触发死循环超时, 并发只读/写脏脚本执行 `SCRIPT KILL`, 以及触发内存上限后继续复用 VM | 仅取消最早只读脚本而不误杀并发请求; 写脏返回 `UNKILLABLE`; 空闲返回 `NOTBUSY`; 超内存后 GC 恢复可用 |
+| [W] 高保真业务 Lua 剧本与事务状态机 | 执行 `BIZ-LUA-01..06`, `BIZ-TS-03`, `BIZ-CHAT-01/02`, `BIZ-BIT-02/03`, `BIZ-EXT-03` 剧本 | 全部业务脚本执行结果与生成 `StorageBatch` 符合预期 |
+| [W] `DataDB` 与 `OwnedDataSnapshot` 端到端持久化 | 多工作线程并发执行 Lua 状态机并通过 `DataDB::apply_batch` 持久化后重读 | 重读数据与原子指标计数准确一致 |

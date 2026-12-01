@@ -6,6 +6,17 @@
 
 ## 1. 同步引擎与时钟契约
 
+```mermaid
+flowchart LR
+    Call["execute / execute_in_overlay"] --> Meta["校验命令元信息与参数"]
+    Meta --> View["StoreView + TxOverlay 读写"]
+    View -->|"expire_ms <= now_ms"| Expired["惰性过期视同不存在"]
+    View -->|"<= 32 KiB"| Inline["InlineString 写 MetaCF"]
+    View -->|"> 32 KiB"| Chunk["ChunkedString 经 SegmentCache 写 SubkeyCF"]
+    Inline --> Out["输出 RespValue 与 StorageBatch"]
+    Chunk --> Out
+```
+
 - `CommandEngine::execute_in_overlay(overlay, cmd, args)` 直接在调用方持有的 `TxOverlay` 上读写, 供 `LuaSandbox` 与 `ATOM.EXEC` 复用;
 - `CommandEngine::execute(view, cmd, args)` 创建临时 `TxOverlay`, 执行后返回 `(RespValue, StorageBatch)`;
 - `Clock` 提供 `now_ms()` 与 `now_sec_usec()`, 生产默认使用 `SystemClock`, 单测注入 `ManualClock` 控制时间推进与惰性过期;
