@@ -15,7 +15,7 @@
   - `HELLO 2|3 [AUTH user pass] [SETNAME name]` 原子切换 `ProtocolVersion` (`Resp2`/`Resp3`) 并返回标准服务端属性 `Map`.
 - **单库与运维命令**:
   - `SELECT 0` 返回 `+OK`, 非零库返回越界错误;
-  - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO`, `CONFIG GET <pattern>`, `COMMAND [COUNT|INFO|DOCS]`, `OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
+  - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO`, `CONFIG GET <pattern>`, `COMMAND [COUNT|INFO|DOCS]`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
   - 单机模式下 `CLUSTER *` 返回 `"ERR This instance has cluster support disabled"`.
 - **`PubSubHub` 实时推送**:
   - 首次 `SUBSCRIBE` 时在 `PubSubHub` 注册连接级有界 `mpsc` 信道; 订阅态下仅放行 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`QUIT`;

@@ -34,6 +34,7 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> 
         "TIME" => cmd_time(ctx),
         "DBSIZE" => cmd_dbsize(ctx),
         "FLUSHDB" | "FLUSHALL" => cmd_flush(ctx),
+        "OBJECT" => cmd_object(ctx, args),
         _ => Err(Error::UnknownCommand(cmd.to_string())),
     }
 }
@@ -310,6 +311,33 @@ fn cmd_flush(ctx: &mut ExecCtx<'_, '_>) -> Result<RespValue> {
     Ok(ok_resp())
 }
 
+fn cmd_object(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    if args.len() != 2 {
+        return Err(Error::WrongArity("object".into()));
+    }
+    let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    let is_known = matches!(sub.as_str(), "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ");
+    if !is_known {
+        return Err(Error::Command(format!("Unknown OBJECT subcommand '{sub}'")));
+    }
+    let mk = encode_meta_key(&args[1]);
+    let Some(raw) = ctx.overlay.get_pinned(CfKind::Meta, &mk)? else {
+        return Ok(RespValue::BulkString(None));
+    };
+    let hdr = decode_meta_header(&raw)?;
+    if is_expired(hdr.expire_ms, ctx.now_ms) {
+        return Ok(RespValue::BulkString(None));
+    }
+    match sub.as_str() {
+        "ENCODING" => Ok(RespValue::BulkString(Some(Bytes::from(format!(
+            "{:?}",
+            hdr.data_type
+        ))))),
+        "REFCOUNT" => Ok(RespValue::Integer(1)),
+        _ => Ok(RespValue::Integer(0)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -431,5 +459,42 @@ mod tests {
             exec(&engine, &base, "DBSIZE", &[]).expect("db0"),
             RespValue::Integer(0)
         );
+    }
+
+    #[test]
+    fn object_subcommands_and_lazy_expiry_with_manual_clock() {
+        let clock = Arc::new(ManualClock::new(20_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SET", &[b"ok", b"v", b"EX", b"5"]).expect("set");
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"ENCODING", b"ok"]).expect("enc"),
+            bulk_vec(b"String".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"REFCOUNT", b"ok"]).expect("ref"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"IDLETIME", b"ok"]).expect("idle"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"FREQ", b"ok"]).expect("freq"),
+            RespValue::Integer(0)
+        );
+
+        clock.advance_ms(5_001);
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"ENCODING", b"ok"]).expect("exp enc"),
+            RespValue::BulkString(None)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"REFCOUNT", b"ok"]).expect("exp ref"),
+            RespValue::BulkString(None)
+        );
+        assert!(exec(&engine, &base, "OBJECT", &[b"BOGUS", b"ok"]).is_err());
+        assert!(exec(&engine, &base, "OBJECT", &[b"ENCODING"]).is_err());
     }
 }

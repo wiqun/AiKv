@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use aidb::{PosixFs, SSTableBuilderOptions, SstFileWriter};
+use bytes::Bytes;
 
+use crate::codec::{decode_meta_header, decode_meta_key, slot_range_bounds, slot_span_bounds};
 use crate::common::Result;
 use crate::storage::batch::{CfKind, StorageBatch, StorageOp};
 use crate::storage::data_db::DataDB;
@@ -25,8 +27,7 @@ pub fn export_slot_range_to_ssts(
 ) -> Result<SlotExportResult> {
     std::fs::create_dir_all(out_dir)?;
     let snap = db.snapshot();
-    let start_key = slot_start.to_be_bytes();
-    let end_key = slot_end_exclusive.to_be_bytes();
+    let (start_key, end_key) = slot_span_bounds(slot_start, slot_end_exclusive);
     let meta_sst = export_cf_sst(
         &snap,
         CfKind::Meta,
@@ -90,10 +91,11 @@ pub fn install_slot_range_from_ssts(
     subkey_sst: Option<&Path>,
 ) -> Result<()> {
     let mut del_batch = StorageBatch::new();
+    let (start_key, end_key) = slot_span_bounds(slot_start, slot_end_exclusive);
     del_batch.push(StorageOp::DeleteRange {
         cf: CfKind::Meta,
-        start: slot_start.to_be_bytes().to_vec(),
-        end: slot_end_exclusive.to_be_bytes().to_vec(),
+        start: start_key.to_vec(),
+        end: end_key.to_vec(),
     });
     db.apply_batch(&del_batch, true)?;
     db.raw_db().flush_cf(db.cf_handle(CfKind::Meta))?;
@@ -105,6 +107,39 @@ pub fn install_slot_range_from_ssts(
         db.ingest_external_sst(CfKind::Meta, path)?;
     }
     Ok(())
+}
+
+/// 扫描指定 `Slot` 内的存活 `MetaKey`, 按 `now_ms` 过滤惰性过期键并在达到 `limit` 时早停.
+pub fn scan_live_slot_keys(
+    view: &dyn StoreView,
+    slot: u16,
+    now_ms: u64,
+    limit: usize,
+) -> Result<Vec<Bytes>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (start, end) = slot_range_bounds(slot);
+    let mut out = Vec::new();
+    view.scan_range(
+        CfKind::Meta,
+        &start,
+        end.as_ref().map(|e| e.as_slice()),
+        false,
+        &mut |k, v| {
+            if let Ok(hdr) = decode_meta_header(v)
+                && (hdr.expire_ms == 0 || hdr.expire_ms > now_ms)
+                && let Ok((_, user_key)) = decode_meta_key(k)
+            {
+                out.push(Bytes::copy_from_slice(user_key));
+                if out.len() >= limit {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -217,6 +252,84 @@ mod tests {
                 }
                 .encode()
             ))
+        );
+    }
+
+    #[test]
+    fn scan_live_slot_keys_filters_expired_isolates_slots_and_truncates() {
+        let dir = TempDir::new().expect("dir");
+        let cfg = AiKvConfig::for_testing().storage;
+        let db = DataDB::open(dir.path(), &cfg).expect("open");
+
+        let k_live1 = b"{scan_slot_1}:a";
+        let k_live2 = b"{scan_slot_1}:b";
+        let k_exp = b"{scan_slot_1}:exp";
+        let slot = key_slot(k_live1);
+        let k_other = (0..10_000)
+            .map(|i| format!("{{other_slot_{i}}}:x").into_bytes())
+            .find(|k| key_slot(k) != slot)
+            .expect("other slot");
+
+        let mut batch = StorageBatch::new();
+        for k in [k_live1.as_slice(), k_live2.as_slice(), k_other.as_slice()] {
+            batch.push(StorageOp::Put {
+                cf: CfKind::Meta,
+                key: encode_meta_key(k),
+                value: MetaValue::InlineString {
+                    expire_ms: 0,
+                    data: b"v".to_vec(),
+                }
+                .encode(),
+            });
+        }
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(k_exp),
+            value: MetaValue::InlineString {
+                expire_ms: 1_000,
+                data: b"v".to_vec(),
+            }
+            .encode(),
+        });
+        db.apply_batch(&batch, true).expect("apply");
+
+        let snap = db.snapshot();
+        assert!(
+            scan_live_slot_keys(&snap, slot, 2_000, 0)
+                .expect("limit 0")
+                .is_empty()
+        );
+        let got_all = scan_live_slot_keys(&snap, slot, 2_000, 10).expect("all");
+        assert_eq!(
+            got_all,
+            vec![
+                Bytes::copy_from_slice(k_live1),
+                Bytes::copy_from_slice(k_live2)
+            ]
+        );
+        let got_one = scan_live_slot_keys(&snap, slot, 2_000, 1).expect("limit 1");
+        assert_eq!(got_one, vec![Bytes::copy_from_slice(k_live1)]);
+
+        // 校验 16383 上界槽位边界隔离
+        let k_max = (0..100_000)
+            .map(|i| format!("{{max_slot_{i}}}:k").into_bytes())
+            .find(|k| key_slot(k) == 16_383)
+            .expect("slot 16383");
+        let mut b_max = StorageBatch::new();
+        b_max.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(&k_max),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"m".to_vec(),
+            }
+            .encode(),
+        });
+        db.apply_batch(&b_max, true).expect("apply max");
+        let snap2 = db.snapshot();
+        assert_eq!(
+            scan_live_slot_keys(&snap2, 16_383, 2_000, 10).expect("16383"),
+            vec![Bytes::copy_from_slice(&k_max)]
         );
     }
 }

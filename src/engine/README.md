@@ -7,7 +7,7 @@
 - **做什么**:
   - 暴露唯一同步执行入口 `CommandEngine` (`execute_in_overlay` 与 `execute`), 按 `common` 命令表校验元信息与参数个数;
   - 通过可注入 `Clock` 抽象执行惰性过期检查, `EXPIRE`/`TTL`/`TIME` 与确定性单测;
-  - 实现 `String`/`Bitmap` (`32 KiB` `InlineString`/`ChunkedString` 自适应晋升与 `SegmentCache` 局部读写), `Hash`/`Set`/`List`/`ZSet`/`Streams` (`MetaKey + CollectionVersion + Subkey` 模型), `Key`/`DUMP`/`RESTORE`/`SCAN`, `JSON.*` (`DataType::Json` 与 `JSONPath`) 以及 `ATOM.EXEC` 嵌套 `TxOverlay` 零拷贝回滚;
+  - 实现 `String`/`Bitmap` (`32 KiB` `InlineString`/`ChunkedString` 自适应晋升与 `SegmentCache` 局部读写), `Hash`/`Set`/`List`/`ZSet`/`Streams` (`MetaKey + CollectionVersion + Subkey` 模型), `Key`/`OBJECT`/`DUMP`/`RESTORE`/`SCAN`, `JSON.*` (`DataType::Json` 与 `JSONPath`) 以及 `ATOM.EXEC` 嵌套 `TxOverlay` 零拷贝回滚;
   - 提供 `extract_atom_exec_keys` 供编排层提取 `ATOM.EXEC` 动态目标键以执行路由与并发加锁.
 - **不做什么**:
   - 不管理网络连接, 异步运行时调度, `SlotLock`/`KeyLock` 或 `ExecutionBackend` 落盘/共识提交;

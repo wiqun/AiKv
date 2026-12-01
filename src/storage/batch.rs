@@ -1,5 +1,6 @@
 //! 跨列族原子写批 `StorageBatch` 与二进制序列化.
 
+use crate::codec::decode_slot_prefix;
 use crate::common::{Error, Result};
 
 #[repr(u8)]
@@ -37,6 +38,23 @@ pub enum StorageOp {
         start: Vec<u8>,
         end: Vec<u8>,
     },
+}
+
+impl StorageOp {
+    /// 提取单槽位操作所属的 `Slot`, 跨槽范围删除或 `RaftMeta` 操作返回 `None`.
+    pub fn single_slot(&self) -> Option<u16> {
+        match self {
+            Self::Put { cf, key, .. } | Self::Delete { cf, key } if *cf != CfKind::RaftMeta => {
+                decode_slot_prefix(key)
+            }
+            Self::DeleteRange { cf, start, end } if *cf != CfKind::RaftMeta => {
+                let s = decode_slot_prefix(start)?;
+                let e = decode_slot_prefix(end)?;
+                (e == s.saturating_add(1)).then_some(s)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,5 +220,42 @@ mod tests {
             StorageBatch::decode(&[0xff]),
             Err(Error::Codec(_))
         ));
+    }
+
+    #[test]
+    fn storage_op_single_slot_extraction() {
+        let put_meta = StorageOp::Put {
+            cf: CfKind::Meta,
+            key: vec![0x01, 0x02, b'k'],
+            value: vec![],
+        };
+        assert_eq!(put_meta.single_slot(), Some(0x0102));
+
+        let del_sub = StorageOp::Delete {
+            cf: CfKind::Subkey,
+            key: vec![0x00, 0x10, b's'],
+        };
+        assert_eq!(del_sub.single_slot(), Some(16));
+
+        let raft = StorageOp::Put {
+            cf: CfKind::RaftMeta,
+            key: vec![0x00, 0x10],
+            value: vec![],
+        };
+        assert_eq!(raft.single_slot(), None);
+
+        let single_range = StorageOp::DeleteRange {
+            cf: CfKind::Meta,
+            start: 42u16.to_be_bytes().to_vec(),
+            end: 43u16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(single_range.single_slot(), Some(42));
+
+        let multi_range = StorageOp::DeleteRange {
+            cf: CfKind::Meta,
+            start: 42u16.to_be_bytes().to_vec(),
+            end: 44u16.to_be_bytes().to_vec(),
+        };
+        assert_eq!(multi_range.single_slot(), None);
     }
 }

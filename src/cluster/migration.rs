@@ -16,7 +16,7 @@ use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::sync::propose_meta_via_leader;
 use crate::cluster::types::{GroupId, NodeId, RaftPayload, SlotRangeSstBytes};
 use crate::common::{Error, Result, SLOT_COUNT};
-use crate::storage::{CfKind, DataDB, StorageOp, export_slot_range_to_ssts};
+use crate::storage::{DataDB, StorageOp, export_slot_range_to_ssts};
 
 const MIGRATION_CHUNK_SLOTS: u16 = 64;
 const WRITE_GATE_STRIPES: usize = 64;
@@ -117,7 +117,7 @@ impl SlotOwnerFence {
     }
 
     pub(crate) fn should_apply_op(&self, group_id: GroupId, op: &StorageOp) -> bool {
-        let Some(slot) = op_single_slot(op) else {
+        let Some(slot) = op.single_slot() else {
             return true;
         };
         let guard = self.entries.read();
@@ -142,24 +142,6 @@ impl SlotOwnerFence {
             }
         }
         true
-    }
-}
-
-fn op_single_slot(op: &StorageOp) -> Option<u16> {
-    match op {
-        StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key }
-            if *cf != CfKind::RaftMeta && key.len() >= 2 =>
-        {
-            Some(u16::from_be_bytes([key[0], key[1]]))
-        }
-        StorageOp::DeleteRange { cf, start, end }
-            if *cf != CfKind::RaftMeta && start.len() >= 2 && end.len() >= 2 =>
-        {
-            let s = u16::from_be_bytes([start[0], start[1]]);
-            let e = u16::from_be_bytes([end[0], end[1]]);
-            (e == s.saturating_add(1)).then_some(s)
-        }
-        _ => None,
     }
 }
 

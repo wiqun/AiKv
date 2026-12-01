@@ -7,9 +7,10 @@ pub mod string;
 
 pub use dump::{DumpValue, crc64_jones, decode_dump, encode_dump};
 pub use key::{
-    DecodedSubkey, StreamId, SubkeyTag, decode_meta_key, decode_sortable_score, decode_subkey,
-    encode_meta_key, encode_sortable_score, encode_subkey, encode_subkey_prefix,
-    prefix_upper_bound, slot_range_bounds, validate_collection_element, validate_collection_key,
+    DecodedSubkey, StreamId, SubkeyTag, decode_meta_key, decode_slot_prefix, decode_sortable_score,
+    decode_subkey, encode_meta_key, encode_sortable_score, encode_subkey, encode_subkey_prefix,
+    prefix_upper_bound, slot_range_bounds, slot_span_bounds, validate_collection_element,
+    validate_collection_key,
 };
 pub use meta::{
     DataType, META_HEADER_SIZE, MetaHeader, MetaValue, VersionGenerator, decode_meta_header,

@@ -182,37 +182,40 @@ pub(crate) async fn propose_meta_via_leader(
 
 pub(crate) fn map_raft_write_err_for_slot(
     route_store: &RouteStore,
+    local_node: NodeId,
     slot: u16,
     err: RaftError<ClusterTypeConfig, ClientWriteError<ClusterTypeConfig>>,
 ) -> Error {
     if let RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) = err {
-        return forward_to_slot_err(route_store, slot, fwd.leader_id);
+        return forward_to_slot_err(route_store, local_node, slot, fwd.leader_id);
     }
     Error::Cluster(err.to_string())
 }
 
 pub(crate) fn map_raft_read_err_for_slot(
     route_store: &RouteStore,
+    local_node: NodeId,
     slot: u16,
     err: RaftError<ClusterTypeConfig, LinearizableReadError<ClusterTypeConfig>>,
 ) -> Error {
     if let RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) = err {
-        return forward_to_slot_err(route_store, slot, fwd.leader_id);
+        return forward_to_slot_err(route_store, local_node, slot, fwd.leader_id);
     }
     Error::Cluster(err.to_string())
 }
 
-fn forward_to_slot_err(route_store: &RouteStore, slot: u16, leader_id: Option<NodeId>) -> Error {
-    let snap = route_store.load();
-    if let Some(lid) = leader_id
-        && let Some(ep) = snap.nodes.get(&lid)
-    {
-        return Error::Moved {
-            slot,
-            addr: ep.client_addr.clone(),
-        };
-    }
-    Error::TryAgain("group leader election in progress".into())
+fn forward_to_slot_err(
+    route_store: &RouteStore,
+    local_node: NodeId,
+    slot: u16,
+    leader_id: Option<NodeId>,
+) -> Error {
+    route_store.load().moved_or_tryagain(
+        local_node,
+        slot,
+        leader_id,
+        "group leader election in progress",
+    )
 }
 
 async fn dispatch_append_batch(

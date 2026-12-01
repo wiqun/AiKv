@@ -12,6 +12,6 @@ pub use data_db::{DataDB, DataSnapshot, OwnedDataSnapshot};
 pub use filters::{MetaFilter, SubkeyFilter};
 pub use segment_cache::SegmentCache;
 pub use slot_snapshot::{
-    SlotExportResult, export_slot_range_to_ssts, install_slot_range_from_ssts,
+    SlotExportResult, export_slot_range_to_ssts, install_slot_range_from_ssts, scan_live_slot_keys,
 };
 pub use view::{StoreView, TxOverlay};

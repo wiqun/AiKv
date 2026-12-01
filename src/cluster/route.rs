@@ -122,81 +122,166 @@ impl RouteSnapshot {
         self.nodes.get(&leader_id)
     }
 
-    /// 校验本地节点对目标 `Slot` 的服务资格与重定向语义 (`MOVED`/`ASK`/`CLUSTERDOWN`).
-    pub fn route_slot(
+    /// 校验本地节点对目标 `Slot` 的服务资格与重定向语义 (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`).
+    pub(crate) fn authorize_slot_with<FLeader, FRole>(
+        &self,
+        local_node: NodeId,
+        query: SlotAccess,
+        live_leader: FLeader,
+        is_local_leader: FRole,
+    ) -> Result<GroupId>
+    where
+        FLeader: Fn(GroupId) -> Option<NodeId>,
+        FRole: Fn(GroupId) -> bool,
+    {
+        if self.version == 0 {
+            return Err(Error::ClusterDown("cluster is initializing".into()));
+        }
+        let entry = self
+            .slot_entry(query.slot)
+            .ok_or_else(|| Error::ClusterDown("slot out of range".into()))?;
+        if entry.group_id == 0 {
+            return Err(Error::ClusterDown("slot not assigned".into()));
+        }
+        let target_gid =
+            self.resolve_target_group(local_node, query, entry, &live_leader, &is_local_leader)?;
+        if is_local_leader(target_gid) {
+            return Ok(target_gid);
+        }
+        let topo = self
+            .groups
+            .get(&target_gid)
+            .ok_or_else(|| Error::ClusterDown("data group missing".into()))?;
+        if !query.is_write && query.readonly_conn && topo.members.contains(&local_node) {
+            return Ok(target_gid);
+        }
+        let lid = live_leader(target_gid).or(topo.leader);
+        Err(self.moved_or_tryagain(
+            local_node,
+            query.slot,
+            lid,
+            &format!("group {target_gid} leader election in progress"),
+        ))
+    }
+
+    fn resolve_target_group<FLeader, FRole>(
+        &self,
+        local_node: NodeId,
+        query: SlotAccess,
+        entry: &SlotEntry,
+        live_leader: &FLeader,
+        is_local_leader: &FRole,
+    ) -> Result<GroupId>
+    where
+        FLeader: Fn(GroupId) -> Option<NodeId>,
+        FRole: Fn(GroupId) -> bool,
+    {
+        let resolve_leader =
+            |gid| live_leader(gid).or_else(|| self.groups.get(&gid).and_then(|g| g.leader));
+        match entry.state {
+            SlotState::Stable => Ok(entry.group_id),
+            SlotState::Migrating { target_group } if query.asking => {
+                if is_local_leader(target_group) {
+                    return Err(Error::TryAgain(format!("slot {} migrating", query.slot)));
+                }
+                Err(self.ask_or_tryagain(
+                    local_node,
+                    query.slot,
+                    resolve_leader(target_group),
+                    &format!("slot {} migrating", query.slot),
+                ))
+            }
+            SlotState::Migrating { .. } => Ok(entry.group_id),
+            SlotState::CuttingOver { target_group } if query.is_write => {
+                if query.asking && is_local_leader(target_group) {
+                    return Err(Error::TryAgain(format!("slot {} cutting over", query.slot)));
+                }
+                Err(self.ask_or_tryagain(
+                    local_node,
+                    query.slot,
+                    resolve_leader(target_group),
+                    &format!("slot {} cutting over", query.slot),
+                ))
+            }
+            SlotState::CuttingOver { .. } => Ok(entry.group_id),
+            SlotState::Importing { .. } if !query.asking => Err(self.moved_or_tryagain(
+                local_node,
+                query.slot,
+                resolve_leader(entry.group_id),
+                &format!("group {} leader election in progress", entry.group_id),
+            )),
+            SlotState::Importing { .. } => Ok(entry.group_id),
+        }
+    }
+
+    pub fn moved_or_tryagain(
+        &self,
+        local_node: NodeId,
+        slot: u16,
+        leader_id: Option<NodeId>,
+        reason: &str,
+    ) -> Error {
+        if let Some(lid) = leader_id
+            && lid != local_node
+            && let Some(ep) = self.nodes.get(&lid)
+        {
+            return Error::Moved {
+                slot,
+                addr: ep.client_addr.clone(),
+            };
+        }
+        Error::TryAgain(reason.to_string())
+    }
+
+    pub fn ask_or_tryagain(
+        &self,
+        local_node: NodeId,
+        slot: u16,
+        leader_id: Option<NodeId>,
+        reason: &str,
+    ) -> Error {
+        if let Some(lid) = leader_id
+            && lid != local_node
+            && let Some(ep) = self.nodes.get(&lid)
+        {
+            return Error::Ask {
+                slot,
+                addr: ep.client_addr.clone(),
+            };
+        }
+        Error::TryAgain(reason.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_slot_for_test(
         &self,
         local_node: NodeId,
         slot: u16,
         is_write: bool,
         asking: bool,
+        readonly_conn: bool,
     ) -> Result<GroupId> {
-        let entry = self
-            .slot_entry(slot)
-            .ok_or_else(|| Error::ClusterDown("slot out of range".into()))?;
-        if entry.group_id == 0 {
-            return Err(Error::ClusterDown("slot not assigned".into()));
-        }
-        let target_gid = match entry.state {
-            SlotState::Stable => entry.group_id,
-            SlotState::Migrating { target_group } => {
-                if asking {
-                    if self.is_group_leader(target_group, local_node) {
-                        return Err(Error::TryAgain(format!("slot {slot} migrating")));
-                    }
-                    return Err(self.ask_err(slot, target_group));
-                }
-                entry.group_id
-            }
-            SlotState::CuttingOver { target_group } => {
-                if is_write {
-                    if asking && self.is_group_leader(target_group, local_node) {
-                        return Err(Error::TryAgain(format!("slot {slot} cutting over")));
-                    }
-                    return Err(self.ask_err(slot, target_group));
-                }
-                entry.group_id
-            }
-            SlotState::Importing { .. } => {
-                if !asking {
-                    return Err(self.moved_err(slot, entry.group_id));
-                }
-                entry.group_id
-            }
-        };
-
-        let topo = self
-            .groups
-            .get(&target_gid)
-            .ok_or_else(|| Error::ClusterDown("data group missing".into()))?;
-        if topo.leader == Some(local_node) {
-            return Ok(target_gid);
-        }
-        Err(self.moved_err(slot, target_gid))
-    }
-
-    fn is_group_leader(&self, group_id: GroupId, node_id: NodeId) -> bool {
-        self.groups.get(&group_id).and_then(|g| g.leader) == Some(node_id)
-    }
-
-    fn moved_err(&self, slot: u16, group_id: GroupId) -> Error {
-        match self.group_leader_endpoint(group_id) {
-            Some(ep) => Error::Moved {
+        self.authorize_slot_with(
+            local_node,
+            SlotAccess {
                 slot,
-                addr: ep.client_addr.clone(),
+                is_write,
+                asking,
+                readonly_conn,
             },
-            None => Error::ClusterDown(format!("group {group_id} has no leader")),
-        }
+            |_| None,
+            |gid| self.groups.get(&gid).and_then(|g| g.leader) == Some(local_node),
+        )
     }
+}
 
-    fn ask_err(&self, slot: u16, group_id: GroupId) -> Error {
-        match self.group_leader_endpoint(group_id) {
-            Some(ep) => Error::Ask {
-                slot,
-                addr: ep.client_addr.clone(),
-            },
-            None => Error::TryAgain(format!("slot {slot} cutting over")),
-        }
-    }
+/// 单次 `Slot` 路由访问上下文.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlotAccess {
+    pub(crate) slot: u16,
+    pub(crate) is_write: bool,
+    pub(crate) asking: bool,
+    pub(crate) readonly_conn: bool,
 }
 
 /// `MetaRaft` 受理的拓扑与槽位状态变更命令.
@@ -351,10 +436,28 @@ mod tests {
         assert_eq!(snap.slots.len(), SLOT_COUNT as usize);
         assert_eq!(snap.group_slot_ranges(1), vec![(0, 4096)]);
         assert_eq!(snap.group_slot_ranges(4), vec![(12288, 16384)]);
-        assert_eq!(snap.route_slot(1, 10, true, false).expect("local"), 1);
+        assert_eq!(
+            snap.route_slot_for_test(1, 10, true, false, false)
+                .expect("local"),
+            1
+        );
         assert!(matches!(
-            snap.route_slot(2, 10, true, false),
+            snap.route_slot_for_test(2, 10, true, false, false),
             Err(Error::Moved { slot: 10, ref addr }) if addr == "127.0.0.1:7001"
+        ));
+        // READONLY 副本读放行, 写拒绝, 非成员节点拒绝
+        assert_eq!(
+            snap.route_slot_for_test(2, 10, false, false, true)
+                .expect("readonly replica"),
+            1
+        );
+        assert!(matches!(
+            snap.route_slot_for_test(2, 10, true, false, true),
+            Err(Error::Moved { slot: 10, .. })
+        ));
+        assert!(matches!(
+            snap.route_slot_for_test(99, 10, false, false, true),
+            Err(Error::Moved { slot: 10, .. })
         ));
 
         apply_meta_command(
@@ -372,9 +475,25 @@ mod tests {
             },
         );
         assert!(matches!(
-            snap.route_slot(1, 10, true, false),
+            snap.route_slot_for_test(1, 10, true, false, false),
             Err(Error::Ask { slot: 10, ref addr }) if addr == "127.0.0.1:7002"
         ));
+        apply_meta_command(
+            &mut snap,
+            &MetaCommand::SetSlotState {
+                slot: 11,
+                state: SlotState::Importing { source_group: 2 },
+            },
+        );
+        assert!(matches!(
+            snap.route_slot_for_test(1, 11, false, false, false),
+            Err(Error::TryAgain(_))
+        ));
+        assert_eq!(
+            snap.route_slot_for_test(1, 11, false, true, false)
+                .expect("importing asking"),
+            1
+        );
         apply_meta_command(
             &mut snap,
             &MetaCommand::CommitSlotOwner {
@@ -382,6 +501,28 @@ mod tests {
                 new_group: 2,
             },
         );
-        assert_eq!(snap.route_slot(2, 10, true, false).expect("migrated"), 2);
+        assert_eq!(
+            snap.route_slot_for_test(2, 10, true, false, false)
+                .expect("migrated"),
+            2
+        );
+
+        // version == 0 返回 ClusterDown; 无 Leader 返回 TryAgain
+        let empty = RouteSnapshot::new_empty();
+        assert!(matches!(
+            empty.route_slot_for_test(1, 10, false, false, false),
+            Err(Error::ClusterDown(_))
+        ));
+        apply_meta_command(
+            &mut snap,
+            &MetaCommand::UpdateGroupLeader {
+                group_id: 2,
+                leader: None,
+            },
+        );
+        assert!(matches!(
+            snap.route_slot_for_test(1, 10, true, false, false),
+            Err(Error::TryAgain(_))
+        ));
     }
 }

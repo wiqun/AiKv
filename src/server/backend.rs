@@ -73,6 +73,7 @@ pub trait ExecutionBackend: Send + Sync + 'static {
     fn handle_cluster_command<'a>(
         &'a self,
         _args: &'a [Bytes],
+        _now_ms: u64,
     ) -> BoxFuture<'a, Result<RespValue>> {
         Box::pin(async {
             Err(Error::Command(

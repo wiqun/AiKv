@@ -131,6 +131,7 @@ impl Dispatcher {
                     io_pool: &self.io_pool,
                     metrics: &self.metrics,
                     shutdown_tx: &self.shutdown_tx,
+                    now_ms: self.engine.now_ms(),
                 };
                 let (resp, close) = dispatch_admin(&ctx, conn, meta.name, &args).await?;
                 self.record_metric(MetricOp::ClusterAdmin, started);
@@ -368,7 +369,7 @@ impl Dispatcher {
 fn is_engine_server_cmd(name: &str) -> bool {
     matches!(
         name,
-        "PING" | "ECHO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
+        "PING" | "ECHO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL" | "OBJECT"
     )
 }
 

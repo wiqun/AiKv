@@ -290,3 +290,36 @@ async fn srv_life_01_config_loader_and_restart_persistence() {
     );
     srv2.shutdown().await.expect("shutdown2");
 }
+
+#[tokio::test]
+async fn object_respects_lazy_expiry_over_tcp() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"obj_exp", b"v", b"EX", b"1"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"OBJECT", b"ENCODING", b"obj_exp"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"String")))
+    );
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"EXISTS", b"obj_exp"]).await,
+        RespValue::Integer(0)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"OBJECT", b"ENCODING", b"obj_exp"]).await,
+        RespValue::BulkString(None)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"OBJECT", b"REFCOUNT", b"obj_exp"]).await,
+        RespValue::BulkString(None)
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}

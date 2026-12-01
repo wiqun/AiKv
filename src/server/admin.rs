@@ -6,17 +6,14 @@ use bytes::Bytes;
 use rustc_hash::FxHashSet;
 use tokio::sync::watch;
 
-use crate::codec::decode_meta_header;
-use crate::codec::encode_meta_key;
 use crate::common::{
     AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, MetricOp, Result,
-    ServerMetrics, all_commands, command_count, is_bitfield_lsb_first, key_slot, lookup_bytes,
+    ServerMetrics, all_commands, command_count, is_bitfield_lsb_first, lookup_bytes,
 };
 use crate::protocol::{ProtocolVersion, RespValue};
 use crate::pubsub::{SubscriberId, glob_match};
 use crate::server::backend::ExecutionBackend;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{CfKind, StoreView};
 
 /// 单条 TCP 连接的会话元信息.
 pub(crate) struct ConnMeta {
@@ -51,6 +48,7 @@ pub(crate) struct AdminCtx<'a> {
     pub(crate) io_pool: &'a Arc<StorageWorkerPool>,
     pub(crate) metrics: &'a Arc<ServerMetrics>,
     pub(crate) shutdown_tx: &'a watch::Sender<bool>,
+    pub(crate) now_ms: u64,
 }
 
 pub(crate) async fn dispatch_admin(
@@ -68,10 +66,9 @@ pub(crate) async fn dispatch_admin(
         "INFO" => handle_info(ctx.config, ctx.backend, ctx.metrics),
         "CONFIG" => handle_config(ctx.config, args)?,
         "COMMAND" => handle_command(args)?,
-        "OBJECT" => handle_object(ctx.backend, ctx.io_pool, conn, args).await?,
         "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool).await?,
         "SHUTDOWN" => return handle_shutdown(ctx, args).await,
-        "CLUSTER" => ctx.backend.handle_cluster_command(args).await?,
+        "CLUSTER" => ctx.backend.handle_cluster_command(args, ctx.now_ms).await?,
         "READONLY" => {
             conn.readonly = true;
             RespValue::SimpleString("OK".into())
@@ -341,44 +338,6 @@ fn command_entry_resp(m: &CommandMeta) -> RespValue {
         RespValue::Integer(last),
         RespValue::Integer(step),
     ]))
-}
-
-async fn handle_object(
-    backend: &Arc<dyn ExecutionBackend>,
-    io_pool: &Arc<StorageWorkerPool>,
-    conn: &ConnMeta,
-    args: &[Bytes],
-) -> Result<RespValue> {
-    if args.len() != 2 {
-        return Err(Error::WrongArity("object".into()));
-    }
-    let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
-    let key = args[1].clone();
-    let slot = Some(key_slot(&key));
-    backend.check_route(slot, false, conn.asking, conn.readonly)?;
-    backend
-        .prepare_read(slot, conn.asking, conn.readonly)
-        .await?;
-    let db = Arc::clone(backend.data_db());
-    let exists = io_pool
-        .run(move || {
-            let mk = encode_meta_key(&key);
-            let Some(raw) = db.get_pinned(CfKind::Meta, &mk)? else {
-                return Ok(None);
-            };
-            let hdr = decode_meta_header(&raw)?;
-            Ok::<_, Error>(Some(hdr.data_type))
-        })
-        .await??;
-    let Some(dt) = exists else {
-        return Ok(RespValue::BulkString(None));
-    };
-    match sub.as_str() {
-        "ENCODING" => Ok(RespValue::BulkString(Some(Bytes::from(format!("{dt:?}"))))),
-        "REFCOUNT" => Ok(RespValue::Integer(1)),
-        "IDLETIME" | "FREQ" => Ok(RespValue::Integer(0)),
-        _ => Err(Error::Command(format!("Unknown OBJECT subcommand '{sub}'"))),
-    }
 }
 
 async fn handle_save(

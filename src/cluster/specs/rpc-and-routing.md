@@ -6,7 +6,7 @@
 
 - `RouteSnapshot` 覆盖全部 `16384` `Slot` 与 `SlotState` (`Stable`, `Migrating`, `Importing`, `CuttingOver`) 以及各组 `GroupTopology` (`members`, `leader`).
 - `RouteStore` 封装 `ArcSwap<RouteSnapshot>`, 仅由 `MetaRaft` 状态机原子发布, 读路径无锁 `load()`.
-- `route_slot(local_node, slot, is_write, asking)` 按 `SlotState` 与本地 Leader 归属精确返回 `Ok(group_id)`, `Error::Moved`, `Error::Ask` 或 `Error::ClusterDown`.
+- `ClusterNode::authorize_slot(slot, is_write, asking, readonly_conn)` 统一结合 `RouteSnapshot` 与实时 `DataGroup` Leader 状态裁决槽位归属, 按 `SlotState` 与 `READONLY`/`ASKING` 精确返回 `Ok(group_id)`, `Error::Moved`, `Error::Ask`, `Error::TryAgain` 或 `Error::ClusterDown`.
 
 ## 2. 通道隔离 `RpcTransport` 与 `AppendBatcher`
 
