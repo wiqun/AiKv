@@ -1,6 +1,6 @@
 # 专业术语
 
-本文件定义 `AiKv` 核心领域概念与统一语言. 所有文档, 代码命名, 注释与对话必须严格使用以下术语, 严禁自行发明同义词. 上游存储引擎术语沿用 `../aidb/GLOSSARY.md` 定义 (`ColumnFamily`, `WriteBatch`, `Snapshot`, `SuperVersion`, `BlockCache`, `WriteBufferManager`, `WriteStall`, `CompactionFilter`, `Checkpoint`, `ExternalSst`).
+本文件定义 `AiKv` 核心领域概念与统一语言. 所有文档, 代码命名, 注释与对话必须严格使用以下术语, 严禁自行发明同义词. 上游存储引擎术语沿用上游 `AiDb` `GLOSSARY.md` (本地联调路径 `../aidb/GLOSSARY.md`) 定义 (`ColumnFamily`, `WriteBatch`, `Snapshot`, `SuperVersion`, `BlockCache`, `WriteBufferManager`, `WriteStall`, `CompactionFilter`, `Checkpoint`, `ExternalSst`).
 
 > **边界约束**: 仅写「是什么」及契约边界, 严禁写入内部数据结构, 锁顺序或算法实现细节 (实现细节归 `src/<component>/specs/`).
 

@@ -5,16 +5,16 @@
 ## 运行命令
 
 ```sh
-rtk bypass cargo test --lib engine::
+cargo test --lib engine::
 ```
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 预期断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `ENG-COL-01` | 大集合 (`> 64`) `DEL` 后同名重建 | `Hash`/`Set`/`ZSet` 写入超 64 元素后 `DEL` 并重建, 旧 `Subkey` 不污染新集合; `DataDB::compact_all` 后物理回收 |
-| `ENG-COL-02` | `0x01` 键与 `65535 B` 元素守卫 | 含 `0x01` 集合键与超 `65535 B` 元素均返回错误且不破坏既有数据 |
-| `ENG-COL-03` | 空集合自动清理 `MetaKey` | `HDEL`/`SREM`/`ZREM`/`LPOP`/`LTRIM` 清空后 `EXISTS == 0` |
-| `ENG-LIST-01` | `List` 连续游标与 `LREM`/`LINSERT` | `LPUSH`/`RPUSH`/`LTRIM`/`LREM`/`LINSERT` 后 `LRANGE` 与 `LINDEX` 索引连续准确 |
-| `ENG-ZSET-01` | 53-bit 位打包 `score` 与开闭区间查询 | `(cnt << 32) \| ts` 无损往返, `(` 开区间, `WITHSCORES`, `LIMIT` 与 `ZRANGEBYLEX` 结果精确 |
-| `ENG-STRM-01` | `Streams` 单调 ID, `XDEL` 与重排 | `*` 自动生成递增 ID, 倒退 ID 报错, `XDEL` 清空后新 `XADD` 仍保持单调 |
+| [W] 大集合删除重建逻辑隔离与压实回收 | 对 `Hash`, `Set`, `ZSet` 写入超 `64` 个元素后执行 `DEL` 并重建同名集合, 随后压实 | 新集合完全不受旧 `Subkey` 污染, `DataDB::compact_all` 后旧子键物理回收 |
+| [W] 集合键 `0x01` 与元素 `65535 B` 守卫 | 传入含 `0x01` 字节的集合主名或超 `65535 B` 的成员/字段执行写命令 | 均明确返回错误并拒绝写入, 既有合法集合状态不被破坏 |
+| [W] 集合元素清空自动删除 `MetaKey` | 对 `Hash`/`Set`/`ZSet`/`List` 执行 `HDEL`/`SREM`/`ZREM`/`LPOP`/`LTRIM` 直至归零 | 归零后立即删除对应 `MetaKey`, 校验 `EXISTS == 0` |
+| [W] `List` 连续游标与 `LREM`/`LINSERT` 重排 | 组合执行 `LPUSH`, `RPUSH`, `LTRIM`, `LREM` 与 `LINSERT` 后按索引与范围读取 | `[head, tail)` 始终连续, `LRANGE` 与 `LINDEX` 索引语义与 Redis 一致 |
+| [W] `ZSet` 53-bit 位打包分值与开闭区间查询 | 写入 `(cnt << 32) \| ts` 分值, 执行带 `(`, `WITHSCORES`, `LIMIT` 的区间查询与 `ZRANGEBYLEX` | 53-bit 分值精度无损往返, 开闭区间, 字典序过滤与分页结果精确 |
+| [W] `Streams` 单调 ID 生成与 `XDEL` 清空延续 | 混合使用 `*` 自动生成, 倒退显式 ID 以及 `XDEL` 清空后再执行 `XADD` | 倒退 ID 报错拒绝, `XDEL` 清空后新 `XADD` 仍严格单调大于原 `last_id` |

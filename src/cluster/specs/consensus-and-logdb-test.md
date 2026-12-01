@@ -10,9 +10,10 @@ cargo test --lib cluster::
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 核心断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `CLU-LOG-01` | `RaftLogDB` 攒批刷盘与恢复 | 并发 `append` 正常触发 `IOFlushed`, `save_vote`/`truncate_after`/`purge` 无空洞, 关库重开状态一致 |
-| `CLU-LOG-02` | `RaftLogDB` 跨组合批写与热缓存读 | 多组并发 `append` 合并写盘后热缓存命中一致, 关库重开冷读恢复完整 |
-| `CLU-RAFT-01` | 三节点 MultiRaft 复制, `LeaseRead` 与故障切主 | 3 节点成功选举 `MetaRaft` 与 `DataGroup` Leader, 并发写入全节点落盘, Leader `LeaseRead` 成功且 Follower 拒绝, 停掉 Leader 后剩余节点重选主并继续写入 |
-| `CLU-SNAP-01` | 安全 `Slot` 区间 SST `Snapshot` | 多类型数据 (`String` + `Hash`) 快照导出并在目标节点安装, `MetaCF`/`SubkeyCF` 完整恢复且 `DataDB` 未关闭, 不干扰同库其他 `DataGroup` 数据 |
+| [W] `RaftLogDB` 攒批刷盘与恢复 | 并发执行 `append`, `save_vote`, `truncate_after` 与 `purge` 后关库重开 | `append` 正常触发 `IOFlushed`, 日志索引连续无空洞, 重开恢复状态完全一致 |
+| [W] `RaftLogDB` 跨组合批写与热缓存读 | 多组并发 `append` 合并写盘后分别执行热缓存读与关库冷读 | 热缓存命中数据与冷读恢复结果完全一致 |
+| [W] 三节点 MultiRaft 复制, `LeaseRead` 与故障切主 | 3 节点启动并选举 `MetaRaft` 与 `DataGroup` Leader, 校验写复制, 副本拒绝线性读与停主重选 | 并发写入全节点落盘, Leader 线性读成功而 Follower 拒绝, 切主后剩余节点重选主并继续可写 |
+| [W] 切主新 Leader 租约缺失自动回退 `ReadIndex` [Regression] | 主动切主后在新 Leader 尚未建立本地租约窗口时立即发起线性读 | 自动通过心跳确认并回退 `ReadIndex` 正常完成, 不返回 `not enough for a quorum` |
+| [W] 安全 `Slot` 区间 SST `Snapshot` 安装 | 构造含 `String` 与 `Hash` 数据的节点快照导出并在目标节点执行在线安装 | `MetaCF`/`SubkeyCF` 完整恢复且 `DataDB` 全程保持打开, 不干扰同库其他 `DataGroup` 数据 |

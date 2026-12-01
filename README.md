@@ -34,7 +34,7 @@ flowchart LR
 ### 环境依赖
 
 - Rust >= 1.100 (最新稳定版)
-- 本地 `AiDb` 引擎源码 (工作区默认路径 `../aidb`)
+- 上游 `AiDb` 引擎 (`Cargo.toml` 默认锁定 Git `rev`, 本地联调可通过 `.cargo/config.toml` patch 指向同级 `../aidb`)
 - Python >= 3.15 与 `uv` >= 0.13 (用于文档门禁, 工程看板与 `.agents/tests/` 黑盒验收)
 - 容器镜像构建另需 Docker Engine 23+ (BuildKit). 本机黑盒仍使用 `cargo build --release` 的二进制.
 

@@ -6,7 +6,7 @@
 
 - **做什么**:
   - 监听 TCP 端口并基于 `RespParser` / `encode` 执行流式增量解码与批量响应写回, 支持 `RESP2`/`RESP3` (`HELLO`) 与 `max_clients`/`read_timeout_ms`/`idle_timeout_ms` 护栏;
-  - 对纯只读命令与 `EVAL_RO`/`EVALSHA_RO` 零锁直读快照 (集群模式默认执行 `LeaseRead` 线性读校验, `READONLY` 连接可读取副本快照); 对普通/多键/`ATOM.EXEC` 写命令获取 `SlotLock::read` -> 去重升序 `KeyLock`, 对写型 `Lua` 脚本获取 `SlotLock::write`, 并持锁直至 `ExecutionBackend` 提交完成;
+  - 对纯只读命令与 `EVAL_RO`/`EVALSHA_RO` 零锁直读快照 (集群模式默认执行 `LeaseRead` 线性读校验并在租约失效或切主窗口自动回退 `ReadIndex`, `READONLY` 连接可读取副本快照); 对普通/多键/`ATOM.EXEC` 写命令获取 `SlotLock::read` -> 去重升序 `KeyLock`, 对写型 `Lua` 脚本获取 `SlotLock::write`, 并持锁直至 `ExecutionBackend` 提交完成;
   - 通过专用 OS `StorageWorkerPool` 隔离 `AiDb` 同步磁盘 I/O 与 `DataDB::apply_batch` / `DataGroup` 提案提交, 绝不阻塞 `tokio` 网络事件循环;
   - 实现 `AUTH`, `SELECT 0`, `CLIENT`, `INFO`, `CONFIG GET`, `COMMAND`, `SAVE`/`BGSAVE`, `SHUTDOWN`, `CLUSTER` (单机禁用提示, 集群输出拓扑与槽位) 与 `PubSubHub` 实时推送 (`OBJECT` 经 `Dispatcher` 路由至 `CommandEngine`);
   - 管理 `ServerState` (`Initializing` -> `Recovering` -> `Running` -> `Draining` -> `Closed`) 与配置文件加载 (`load_config_file`).

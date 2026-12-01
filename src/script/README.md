@@ -20,8 +20,7 @@
 
 ## 3. 核心对外抽象
 
-- 运行时与请求输出: `ScriptRuntime`, `EvalRequest`, `ScriptOutput`
-- 摘要计算: `sha1_hex`
+- 运行时与请求输出: `ScriptRuntime`, `EvalRequest`, `ScriptOutput`, `parse_eval_args`
 
 ## 4. 关联决策与详细契约导航
 

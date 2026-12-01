@@ -10,9 +10,10 @@ cargo test --lib cluster::
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 核心断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `CLU-ROUTE-01` | `RouteSnapshot` 分槽与状态重定向 | `16384` 槽均匀划分无遗漏无重叠, 连续槽段正确合并, `Migrating`/`CuttingOver`/`Importing` 准确返回 `MOVED`/`ASK`/`CLUSTERDOWN` |
-| `CLU-BATCH-01` | `AppendBatcher` 多组心跳合批 | 多组并发提交空 `AppendEntries`, 统计满足 `requests > batches` 且每条调用收到对应结果 |
-| `CLU-PUBSUB-01` | 集群 `PubSub` 跨节点广播 | 节点 1 发布消息后, 节点 2 本地 `PubSubHub` 订阅者通过 `RpcTransport` 实时收到载荷 |
-| `CLU-RPC-01` | `[Regression]` `RpcTransport` 并发大小帧混合多路复用 | 并发发送大帧与小帧请求无帧错位, 无 `RPC frame exceeds max size` 或超时错误 |
+| [W] `RouteSnapshot` 分槽与状态重定向 | 校验 `16384` 槽划分, 连续槽段合并以及 `Migrating`/`CuttingOver`/`Importing` 状态裁决 | 全槽无遗漏无重叠, 状态切换准确返回 `MOVED`, `ASK` 或 `CLUSTERDOWN` |
+| [W] `LeadershipTransfer` 与托管组选主防 `MOVED` 乒乓 [Regression] | 模拟 `DataGroup` 切主瞬间旧路由与 `ForwardReason::LeadershipTransfer` 并发请求 | 路由层返回 `TRYAGAIN` 退避而不将客户端来回重定向至非 Leader 节点 |
+| [W] `AppendBatcher` 多组心跳合批 | 多组并发提交空 `AppendEntries` 心跳请求 | 统计满足 `requests > batches`, 且每条调用均准确收到对应响应结果 |
+| [W] 集群 `PubSub` 跨节点广播 | 节点 1 调用 `publish_cluster_pubsub` 发布频道消息 | 节点 2 本地 `PubSubHub` 订阅者通过 `RpcTransport` 实时收到完整载荷 |
+| [W] `RpcTransport` 并发大小帧混合多路复用 [Regression] | 同一连接通道并发发送大帧与小帧请求 | 无帧错位, 无 `RPC frame exceeds max size` 或超时错误 |

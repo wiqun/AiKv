@@ -1,14 +1,14 @@
 # 重构装配顺序
 
-从零构建或重构 `AiKv` 时, 保持 `.agents/adr/` 与 `.agents/tests/` 不变, 先完成上游 `../aidb` 必备修补前置条件, 再沿以下 `9` 组件无环 DAG 分 `4` 个独立可验收阶段自底向上装配与验证, 严禁跳步或遗留未实现的半成品.
+从零构建或重构 `AiKv` 时, 保持 `.agents/adr/` 与 `.agents/tests/` 不变, 先确认上游 `AiDb` 必备修补前置条件 (本地可通过 `../aidb` 联调演进后锁定 Git `rev`), 再沿以下 `9` 组件无环 DAG 分 `4` 个独立可验收阶段自底向上装配与验证, 严禁跳步或遗留未实现的半成品.
 
-## 0. 上游前置条件 (`../aidb`)
+## 0. 上游前置条件 (`AiDb` / 本地联调 `../aidb`)
 
 - **P0 前置必做 (编写 `src/storage/` 前同批落地)**:
   1. 修复 `CompactionRemovalListener` 回调对长度 `>= 8` 字节 `UserKey` 的二次截断缺陷;
   2. 修复单次 `Subcompaction` 切分多 `SSTable` 时 `RangeTombstone` 全部落入最后一个文件导致 `L1+` 键范围重叠的隐患;
   3. 补齐 `CompactionPointReader::get_cf(&self, cf_id: u32, user_key: &[u8])` (支撑 `SubkeyFilter` 跨 CF 无锁点查 `MetaCF`);
-  4. 补齐 `DB::sync_wal(&self) -> Result<()>` (支撑 `RaftLogDB` 异步 `IOFlushed` 攒批刷盘).
+  4. 补齐 `WriteOptions { sync: true }` 同步刷盘与 `DB::sync_wal(&self) -> Result<()>` (支撑 `RaftLogDB` 异步 `IOFlushed` 攒批刷盘).
 - **P1 后续按需 (Phase 3 / 4 前落地)**:
   1. `DB::cf_level_stats` 与 `DB::approximate_size_cf` (支撑 `INFO` 运维指标与按 `Slot` 体积均衡);
   2. `DB::delete_files_in_range_cf` (支撑 `SlotMigration` 与快照后零墓碑物理卸载整文件 SST).

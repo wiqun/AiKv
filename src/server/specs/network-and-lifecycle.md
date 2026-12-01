@@ -4,8 +4,17 @@
 
 ## 1. 流式 TCP 连接与批量流水线
 
-- 每条连接配置 `tcp_nodelay`, 并按 `ServerConfig` 参数构造 `RespParser` (`proto_max_bulk_len`, `proto_max_buffer_size`, `proto_max_parse_depth`), 受 `max_clients` 信号量保护.
-- 每次 `stream.read` 后调用 `parser.feed`, 循环 `parser.parse_next()` 消费当前读缓冲内的全部完整帧, 依次执行并将响应编码写入同一 `BytesMut` 缓冲后一次性 `write_all` 刷出.
+```mermaid
+flowchart LR
+    Tcp["TCP 接入 (max_clients 护栏)"] --> Read["增量读入并喂入 RespParser"]
+    Read --> Loop["循环 parse_next 批量解析帧"]
+    Loop --> Dispatch["Dispatcher 分发执行并编码"]
+    Dispatch --> Flush["单次批量写出响应"]
+    Sub["SUBSCRIBE 订阅态"] -->|"tokio::select!"| Push["实时刷出 PubSubHub 推送"]
+```
+
+- 每条连接配置 `tcp_nodelay`, 并按 `ServerConfig` 参数构造 `RespParser` (`proto_max_bulk_len`, `proto_max_buffer_size`, `proto_max_parse_depth`), 受最大连接数信号量保护.
+- 每次 `stream.read` 后调用 `parser.feed`, 循环 `parser.parse_next()` 消费当前读缓冲内的全部完整帧, 依次执行并将响应编码写入同一发送缓冲后一次性 `write_all` 刷出.
 - 支持 `read_timeout_ms` / `idle_timeout_ms` 超时断开, 协议解析错误先回写 `-ERR protocol error: ...` 再关闭连接.
 
 ## 2. 会话状态, 运维命令与 `PubSubHub` 推送
@@ -18,7 +27,7 @@
   - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO`, `CONFIG GET <pattern>`, `COMMAND [COUNT|INFO|DOCS]`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
   - 单机模式下 `CLUSTER *` 返回 `"ERR This instance has cluster support disabled"`.
 - **`PubSubHub` 实时推送**:
-  - 首次 `SUBSCRIBE` 时在 `PubSubHub` 注册连接级有界 `mpsc` 信道; 订阅态下仅放行 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`QUIT`;
+  - 首次 `SUBSCRIBE` 时在 `PubSubHub` 注册连接级有界异步推送通道; 订阅态下仅放行 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`QUIT`;
   - 通过 `tokio::select!` 监听订阅推送通道并立即 `write_all` 刷出 `["message", ch, payload]`, 断连或 `SHUTDOWN` 时自动注销清理.
 
 ## 3. `ServerState` 生命周期与配置加载

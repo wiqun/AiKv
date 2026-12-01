@@ -4,11 +4,12 @@
 
 ## 测试用例清单
 
-| 用例编号 | 覆盖场景与校验点 | 所在测试函数 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `SRV-CLU-01` | 3 节点完整 `AiKvServer` 集群启动与自动选主建路由; `CLUSTER INFO`/`SLOTS`/`NODES`/`SHARDS`/`KEYSLOT`/`MYID`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT` 格式; 非 Leader 返回 `MOVED`, `READONLY` 允许副本读, 跨槽返回 `CROSSSLOT`, 同槽 `SET`/`MSET`/`EVAL`/`ATOM.EXEC` 复制一致 | `server::tests_cluster::srv_clu_01_three_node_cluster_commands_and_redirects` |
-| `SRV-CLU-02` | 跨节点 `PUBLISH`/`SUBSCRIBE` 实时推送; 强停 Leader 后剩余 2 节点自动重选并刷新 `CLUSTER SLOTS` 持续写入; 原节点重启后追平故障期间新数据 | `server::tests_cluster::srv_clu_02_failover_restart_and_cross_node_pubsub` |
-| `SRV-CLU-03` | 并发写入期通过 `CLUSTER MIGRATE` 在线迁移全类型数据 (含 `ChunkedString`, `Hash`, `ZSet`, `EVAL`), 验证 `ASK`/`MOVED` 重定向, 零丢写, `CLUSTER SETSLOT`/`MIGRATION STATUS` 与重启后状态保留 | `server::tests_cluster::srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart` |
+| [W] 三节点集群命令与路由重定向 | 3 节点启动并自动选主, 依次执行 `CLUSTER INFO`/`SLOTS`/`NODES`/`SHARDS`/`KEYSLOT`/`MYID`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT`, 非 Leader 读写, `READONLY` 副本读, 跨槽批与同槽写入 | 拓扑与槽位格式完整准确, 非 Leader 返回 `MOVED`, `READONLY` 允许副本读, 跨槽返回 `CROSSSLOT`, 同槽 `SET`/`MSET`/`EVAL`/`ATOM.EXEC` 多副本一致 |
+| [W] 重定向指标 `MOVED` 与 `ASK` 计数准确递增 [Regression] | 向非归属节点发请求触发 `MOVED`, 迁槽 `CuttingOver` 期间发写请求触发 `ASK` 后校验 `ServerMetrics` | `redirect_moved` 与 `redirect_ask` 计数按真实重定向次数准确递增 |
+| [W] 跨节点 `PubSub`, 故障切主与重启追平 | 节点间 `PUBLISH`/`SUBSCRIBE`, 强停 Leader 后写入新数据再重启原节点 | 跨节点订阅实时投递, 剩余 2 节点自动重选主并刷新 `CLUSTER SLOTS`, 切主/选主窗口防乒乓返回 `TRYAGAIN`, 原节点重启追平全部增量 |
+| [W] 并发写入期在线迁槽与状态持久化 | 并发写入下执行 `CLUSTER MIGRATE` 迁移含 `ChunkedString`/`Hash`/`ZSet`/`EVAL` 的槽区间并重启节点 | 全程零丢写, 迁移期间准确返回 `ASK`/`MOVED`, `CLUSTER SETSLOT`/`MIGRATION STATUS` 符合预期且重启后归属保持 |
 
 ## 运行命令
 

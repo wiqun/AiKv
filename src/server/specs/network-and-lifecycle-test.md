@@ -10,9 +10,9 @@ cargo test --lib server::
 
 ## 场景清单
 
-| 用例编号 | 覆盖目标 | 核心断言 |
+| 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| `SRV-NET-01` | `RESP2`/`RESP3` 与大帧流水线 | `HELLO 2`/`HELLO 3` 切换正确; 单包多命令流水线批量返回; `1.5 MiB` 分片包无损读写; 畸形帧回错断连 |
-| `SRV-AUTH-01` | 鉴权, `SELECT 0` 与运维命令 | `NOAUTH`/`WRONGPASS`/`AUTH` 正确; `SELECT 1` 被拒; `CLIENT SETINFO`/`INFO`/`CONFIG GET`/`CLUSTER INFO`/`QUIT` 符合契约 |
-| `SRV-PUBSUB-01` | 双连接 `PubSub` 实时推送 | 订阅连接实时收到 `message` 推送, 退订后恢复普通命令 |
-| `SRV-LIFE-01` | 配置加载与停服重启持久化 | `TOML`/`JSON` 配置加载校验通过; `shutdown()` 后同目录重启数据 100% 恢复 |
+| [W] `RESP2`/`RESP3` 协议协商与大帧流水线 | 执行 `HELLO 2`/`HELLO 3`, 单包粘连多命令流水线, `1.5 MiB` 分片包以及畸形协议帧 | 协议版本切换准确, 流水线批量按序返回, 大帧无损往返, 畸形帧先回错再断连 |
+| [W] 连接鉴权, 单库 `SELECT 0` 与运维命令 | 配置 `requirepass` 测试未鉴权拦截与 `AUTH`, 执行 `SELECT 0`/`1`, `CLIENT`, `INFO`, `CONFIG GET` 与 `CLUSTER INFO` | 鉴权与 `SELECT 1` 越界拒绝准确, 运维命令输出符合规范, 单机 `CLUSTER *` 返回禁用提示 |
+| [W] 双连接 `PubSub` 实时推送与退订恢复 | 建立订阅连接与发布连接, 订阅后发布消息并执行 `UNSUBSCRIBE` | 订阅连接实时收到 `message` 推送, 退订后恢复普通命令执行 |
+| [W] 配置文件加载与停服重启持久化 | 分别加载 `.toml` 与 `.json` 配置启动写入, 调用 `shutdown()` 后同目录重启 | 配置校验通过, 停服优雅排空落盘, 重启后已写数据 100% 恢复 |

@@ -21,7 +21,6 @@ flowchart TD
     storage --> codec
     protocol --> common
     codec --> common
-    pubsub --> common
 
     classDef orch fill:#e5dbff,stroke:#7950f2,color:#3b1f82
     classDef coord fill:#ffe8cc,stroke:#f76707,color:#7c2d00
