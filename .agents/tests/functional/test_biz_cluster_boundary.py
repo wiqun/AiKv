@@ -1,12 +1,11 @@
-"""BIZ-CLU: 集群同槽 Hash Tag 路由, 大集合 (>64) 淘汰重建与 Subkey 编码边界测试."""
+"""[FB] 集群同槽 Hash Tag 路由, 大集合删除重建与 Subkey 协议守卫契约."""
 
 from __future__ import annotations
 
 import pytest
 import redis
 
-from common.client import CaseNamespace, TargetContext, as_dict, crc16_slot
-from common.lua import eval_sha_with_fallback
+from common.target import CaseNamespace, TargetContext, as_dict, crc16_slot
 
 _TRIM_ZSET_LUA = """
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
@@ -19,16 +18,17 @@ return redis.call('ZCARD', KEYS[1])
 """
 
 
-def _populate_large_zset(client: redis.Redis, key: str, total: int, cap: int) -> None:
+def _populate_large_zset(target: TargetContext, key: str, total: int, cap: int) -> None:
     for idx in range(total):
-        eval_sha_with_fallback(client, _TRIM_ZSET_LUA, [key], [f"m-{idx:03d}", str(idx), str(cap)])
+        target.eval_sha(_TRIM_ZSET_LUA, [key], [f"m-{idx:03d}", str(idx), str(cap)])
 
 
+@pytest.mark.business
 @pytest.mark.biz_clu
-def test_biz_clu_01_hashtag_same_slot_multi_key_and_cross_slot_check(
+def test_cluster_hashtag_same_slot_multi_key_and_cross_slot_check(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CLU-01: Hash Tag 同槽多 Key MSET/MGET 路由与集群跨槽错误校验."""
+    """验证 Hash Tag 同槽多 Key MSET/MGET 路由与集群跨槽错误校验."""
     k1 = ns.k("k1")
     k2 = ns.k("k2")
     assert crc16_slot(k1) == crc16_slot(k2) == target.slot
@@ -37,21 +37,22 @@ def test_biz_clu_01_hashtag_same_slot_multi_key_and_cross_slot_check(
     assert target.client.mget([k1, k2]) == ["v1", "v2"]
 
     if target.is_cluster and target.cluster_client is not None:
-        a = "{bb_cross_slot_a}:1"
-        b = "{bb_cross_slot_b}:2"
+        a = f"{{{ns.prefix}:cross_a}}:1"
+        b = f"{{{ns.prefix}:cross_b}}:2"
         if crc16_slot(a) != crc16_slot(b):
             with pytest.raises(redis.ResponseError):
                 target.client.execute_command("MGET", a, b)
 
 
+@pytest.mark.business
 @pytest.mark.biz_clu
 @pytest.mark.regression
-def test_biz_clu_02_large_zset_over_64_trim_del_and_rebuild(
+def test_zset_large_collection_trim_del_and_rebuild(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CLU-02 [Regression]: 超过 64 阈值的大 ZSet DEL 后同名重建不被旧 subkey 截断."""
+    """[Regression] 验证百元素规模大 ZSet 淘汰, DEL 后同名重建完整性与零截断."""
     zkey = ns.k("big_zset")
-    _populate_large_zset(target.client, zkey, total=101, cap=100)
+    _populate_large_zset(target, zkey, total=101, cap=100)
     assert target.client.zcard(zkey) == 100
 
     assert target.client.delete(zkey) == 1
@@ -62,16 +63,17 @@ def test_biz_clu_02_large_zset_over_64_trim_del_and_rebuild(
     assert target.client.zcard(zkey) == 101
 
     assert target.client.delete(zkey) == 1
-    _populate_large_zset(target.client, zkey, total=101, cap=100)
+    _populate_large_zset(target, zkey, total=101, cap=100)
     assert target.client.zcard(zkey) == 100
 
 
+@pytest.mark.business
 @pytest.mark.biz_clu
 @pytest.mark.regression
-def test_biz_clu_03_large_hash_and_set_over_64_del_rebuild(
+def test_hash_and_set_large_collection_del_and_rebuild(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CLU-03 [Regression]: 超过 64 阈值的大 Hash 与大 Set DEL 后同名重建完整性."""
+    """[Regression] 验证大 Hash 与大 Set DEL 后同名重建完整性与零残留."""
     hkey = ns.k("big_hash")
     skey = ns.k("big_set")
 
@@ -96,11 +98,12 @@ def test_biz_clu_03_large_hash_and_set_over_64_del_rebuild(
     assert set(target.client.smembers(skey)) == s_rebuilt
 
 
+@pytest.mark.business
 @pytest.mark.biz_clu
-def test_biz_clu_04_unordered_hash_and_set_content_equivalence(
+def test_hash_and_set_unordered_content_equivalence(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CLU-04: 小规模与大规模 Hash/Set 均遵循无序集合内容等价契约."""
+    """验证 Hash/Set 遵循无序集合内容等价契约."""
     small_h = ns.k("small_h")
     small_s = ns.k("small_s")
     expected_h = {"k10": "a", "k2": "b", "k1": "c"}
@@ -113,11 +116,12 @@ def test_biz_clu_04_unordered_hash_and_set_content_equivalence(
     assert set(target.client.smembers(small_s)) == expected_s
 
 
+@pytest.mark.business
 @pytest.mark.biz_clu
-def test_biz_clu_05_subkey_length_u16_and_separator_0x01_boundaries(
+def test_collection_element_length_and_0x01_key_guard(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CLU-05: 集合超 65535B 元素名与含 0x01 集合 Key 拒绝, 且 String 二进制 Key 不误杀."""
+    """验证集合超 65535B 元素名与含 0x01 集合 Key 拒绝, 且 String 二进制 Key 不误杀."""
     hkey = ns.raw_k(b"len_guard_h")
     seed = {f"f{i:02d}".encode(): b"v" for i in range(65)}
     target.raw_client.hset(hkey, mapping=seed)

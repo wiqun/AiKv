@@ -1,4 +1,4 @@
-"""BIZ-PAGE: 分块游标分页, 多维索引惰性过期, 滑动窗口限额与并发计数测试."""
+"""[FB] 分块游标分页, 多维索引惰性过期, 滑动窗口限额与并发计数契约."""
 
 from __future__ import annotations
 
@@ -7,8 +7,7 @@ import time
 
 import pytest
 
-from common.client import CaseNamespace, TargetContext
-from common.lua import eval_sha_with_fallback
+from common.target import CaseNamespace, TargetContext
 
 _CHUNK_APPEND_LUA = """
 local ckey = KEYS[1]
@@ -128,11 +127,12 @@ return 1
 """
 
 
+@pytest.mark.business
 @pytest.mark.biz_page
-def test_biz_page_01_chunked_zset_hash_cursor_and_idempotency(
+def test_pagination_chunked_zset_hash_cursor_and_idempotency(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-PAGE-01: ZSet+Hash 分块游标 (-1 字段) 自动翻块, 幂等去重与倒序分页."""
+    """验证 ZSet+Hash 分块游标 (-1 字段) 自动翻块, 幂等去重与倒序分页."""
     ckey = ns.k("seq")
     mkey = ns.k("map")
     zp = ns.k("bz")
@@ -140,9 +140,7 @@ def test_biz_page_01_chunked_zset_hash_cursor_and_idempotency(
 
     items = [f"item{i}" for i in range(1, 9)] + ["item1", "item3"]
     added = [
-        eval_sha_with_fallback(
-            target.client, _CHUNK_APPEND_LUA, [ckey, mkey], [zp, hp, it, f"p-{it}", "3"]
-        )
+        target.eval_sha(_CHUNK_APPEND_LUA, [ckey, mkey], [zp, hp, it, f"p-{it}", "3"])
         for it in items
     ]
     assert sum(added) == 8
@@ -156,47 +154,41 @@ def test_biz_page_01_chunked_zset_hash_cursor_and_idempotency(
     assert target.client.hmget(f"{hp}:1", *page_ids) == ["p-item6", "p-item5", "p-item4"]
 
 
+@pytest.mark.business
 @pytest.mark.biz_page
-def test_biz_page_02_six_dim_zset_index_and_lazy_expiry(
+def test_pagination_six_dim_zset_index_and_lazy_expiry(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-PAGE-02: 6 维 ZSet 索引原子写入与按查询维度惰性过期清理 (-1 转无穷边界)."""
+    """验证 6 维 ZSet 索引原子写入与按查询维度惰性过期清理 (-1 转无穷边界)."""
     dims = [ns.k(f"d{i}") for i in range(6)]
     exp_z = ns.k("exp")
-    eval_sha_with_fallback(target.client, _SIX_DIM_ADD_LUA, [*dims, exp_z], ["r1", "10", "100"])
-    eval_sha_with_fallback(target.client, _SIX_DIM_ADD_LUA, [*dims, exp_z], ["r2", "20", "500"])
+    target.eval_sha(_SIX_DIM_ADD_LUA, [*dims, exp_z], ["r1", "10", "100"])
+    target.eval_sha(_SIX_DIM_ADD_LUA, [*dims, exp_z], ["r2", "20", "500"])
 
-    alive = eval_sha_with_fallback(
-        target.client, _SIX_DIM_QUERY_LUA, [dims[2], exp_z], ["200", "-1", "-1"]
-    )
+    alive = target.eval_sha(_SIX_DIM_QUERY_LUA, [dims[2], exp_z], ["200", "-1", "-1"])
     assert alive == ["r2"]
     assert target.client.zscore(dims[2], "r1") is None
 
 
+@pytest.mark.business
 @pytest.mark.biz_page
-def test_biz_page_03_sliding_window_prune_and_quota_limit(
+def test_quota_sliding_window_prune_and_limit(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-PAGE-03: 时间滑动窗口惰性清理与跨结构限额校验."""
+    """验证时间滑动窗口惰性清理与跨结构限额校验."""
     zkey = ns.k("win_z")
     hkey = ns.k("win_h")
-    assert eval_sha_with_fallback(
-        target.client, _SLIDING_QUOTA_LUA, [zkey, hkey], ["100", "60", "100", "req1", "60"]
-    ) == 60
-    assert eval_sha_with_fallback(
-        target.client, _SLIDING_QUOTA_LUA, [zkey, hkey], ["110", "60", "100", "req2", "50"]
-    ) == 0
-    # 到 t=170 时 req1 (t=100 <= 170-60) 被清理, req3 (amount=80) 允许通过.
-    assert eval_sha_with_fallback(
-        target.client, _SLIDING_QUOTA_LUA, [zkey, hkey], ["170", "60", "100", "req3", "80"]
-    ) == 80
+    assert target.eval_sha(_SLIDING_QUOTA_LUA, [zkey, hkey], ["100", "60", "100", "req1", "60"]) == 60
+    assert target.eval_sha(_SLIDING_QUOTA_LUA, [zkey, hkey], ["110", "60", "100", "req2", "50"]) == 0
+    assert target.eval_sha(_SLIDING_QUOTA_LUA, [zkey, hkey], ["170", "60", "100", "req3", "80"]) == 80
 
 
+@pytest.mark.business
 @pytest.mark.biz_page
-def test_biz_page_04_concurrent_counters_expireat_and_topn_trim(
+def test_counter_concurrent_incr_expireat_and_topn_trim(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-PAGE-04: 多线程并发 INCR/HINCRBY 计数零丢失与 EXPIREAT + TopN 截断."""
+    """验证多线程并发 INCR/HINCRBY 计数零丢失与 EXPIREAT + TopN 截断."""
     str_cnt = ns.k("scnt")
     hash_cnt = ns.k("hcnt")
 
@@ -215,31 +207,34 @@ def test_biz_page_04_concurrent_counters_expireat_and_topn_trim(
     zkey = ns.k("topn")
     exp_at = int(time.time()) + 120
     for idx in range(1, 6):
-        eval_sha_with_fallback(
-            target.client, _EXPIREAT_TOPN_LUA, [zkey], ["100", str(exp_at), "3", f"u{idx}", str(100 + idx)]
+        target.eval_sha(
+            _EXPIREAT_TOPN_LUA, [zkey], ["100", str(exp_at), "3", f"u{idx}", str(100 + idx)]
         )
     assert target.client.zrange(zkey, 0, -1) == ["u3", "u4", "u5"]
     assert target.client.ttl(zkey) > 0
 
 
+@pytest.mark.business
 @pytest.mark.biz_page
-def test_biz_page_05_daily_zset_negative_sentinel_and_cas_snapshot_del(
+def test_daily_zset_negative_sentinel_and_cas_snapshot_del(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-PAGE-05: ZSet 负 Score 哨兵计数与 CAS 条件快照删除."""
+    """验证 ZSet 负 Score 哨兵计数与 CAS 条件快照删除."""
     zkey = ns.k("daily_z")
     hkey = ns.k("daily_h")
     target.client.zadd(zkey, {"__count__": -100, "msg1": 500})
     target.client.zincrby(zkey, 1, "__count__")
     target.client.hset(hkey, "msg1", "snap_v1")
 
-    assert eval_sha_with_fallback(
-        target.client, _DAILY_SENTINEL_CAS_DEL_LUA, [zkey, hkey], ["msg1", "500", "wrong_snap"]
-    ) == 0
+    assert (
+        target.eval_sha(_DAILY_SENTINEL_CAS_DEL_LUA, [zkey, hkey], ["msg1", "500", "wrong_snap"])
+        == 0
+    )
     assert float(target.client.zscore(zkey, "msg1")) == 500.0
 
-    assert eval_sha_with_fallback(
-        target.client, _DAILY_SENTINEL_CAS_DEL_LUA, [zkey, hkey], ["msg1", "500", "snap_v1"]
-    ) == 1
+    assert (
+        target.eval_sha(_DAILY_SENTINEL_CAS_DEL_LUA, [zkey, hkey], ["msg1", "500", "snap_v1"])
+        == 1
+    )
     assert float(target.client.zscore(zkey, "__count__")) == -100.0
     assert target.client.hget(hkey, "msg1") is None

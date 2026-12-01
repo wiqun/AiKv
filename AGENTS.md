@@ -13,7 +13,7 @@ cargo build                                                                  # �
 cargo test <component>::                                                     # 白盒: 单元与组件内测试
 cargo test --test <suite>                                                    # 白盒: 跨组件集成测试
 uv run --project .agents/tests pytest .agents/tests/functional/           # 黑盒: 常规功能黑盒
-uv run --project .agents/tests pytest .agents/tests/functional/business/  # 黑盒: 高保真业务剧本
+uv run --project .agents/tests pytest .agents/tests/functional/ -m business # 黑盒: 高保真业务剧本
 uv run --project .agents/tests pytest .agents/tests/resilience/           # 黑盒: 容错稳定性黑盒 (隔离环境)
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
 docker build -t aikv:dev .                                                # 构建服务端容器镜像

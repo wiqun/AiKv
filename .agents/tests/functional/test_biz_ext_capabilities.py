@@ -1,4 +1,4 @@
-"""BIZ-EXT: 关系备份 (DUMP/RESTORE), TTL 保持, Streams 与轻量 Pub/Sub 能力测试."""
+"""[FB] 关系备份 (DUMP/RESTORE), TTL 保持, Streams 与轻量 Pub/Sub 能力契约."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import threading
 import pytest
 import redis
 
-from common.client import CaseNamespace, TargetContext, as_dict
-from common.lua import eval_sha_with_fallback
+from common.target import CaseNamespace, TargetContext, as_dict
 
 _STREAM_REORDER_LUA = """
 local skey = KEYS[1]
@@ -24,11 +23,12 @@ return redis.call('XADD', skey, '*', 'id', fields[2], 'ver', ARGV[1])
 """
 
 
+@pytest.mark.business
 @pytest.mark.biz_ext
-def test_biz_ext_01_dump_restore_roundtrip_with_ttl(
+def test_dump_restore_roundtrip_with_ttl(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-EXT-01: DUMP/RESTORE 二进制关系快照迁移往返与 BUSYKEY 防护."""
+    """验证 DUMP/RESTORE 二进制关系快照迁移往返与 BUSYKEY 防护."""
     src = ns.raw_k(b"dump_src")
     dst = ns.raw_k(b"dump_dst")
     target.raw_client.hset(src, mapping={b"f1": b"v1", b"f2": b"\x00\x01bin"})
@@ -45,11 +45,12 @@ def test_biz_ext_01_dump_restore_roundtrip_with_ttl(
         target.raw_client.restore(dst, 60_000, dumped)
 
 
+@pytest.mark.business
 @pytest.mark.biz_ext
-def test_biz_ext_02_set_overwrite_ttl_drop_vs_keepttl(
+def test_set_overwrite_ttl_drop_vs_keepttl(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-EXT-02: 裸 SET 覆写清除 TTL 与 SET KEEPTTL 保留剩余过期时间契约."""
+    """验证裸 SET 覆写清除 TTL 与 SET KEEPTTL 保留剩余过期时间契约."""
     key = ns.k("ttl_keep")
     assert target.client.set(key, "v1", ex=30, nx=True) is True
     assert target.client.ttl(key) > 0
@@ -64,12 +65,13 @@ def test_biz_ext_02_set_overwrite_ttl_drop_vs_keepttl(
     assert target.client.ttl(key) > 0
 
 
+@pytest.mark.business
 @pytest.mark.biz_ext
 @pytest.mark.streams
-def test_biz_ext_03_streams_xadd_xrange_xrevrange_xdel_lua_reorder(
+def test_streams_xadd_xrange_xrevrange_xdel_lua_reorder(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-EXT-03: Streams 写入, 区间分页, Lua XREVRANGE->XDEL->XADD 重排与删除."""
+    """验证 Streams 写入, 区间分页, Lua XREVRANGE->XDEL->XADD 重排与删除."""
     skey = ns.k("stream")
     id1 = target.client.xadd(skey, {"id": "101", "ver": "1"})
     id2 = target.client.xadd(skey, {"id": "102", "ver": "1"})
@@ -77,7 +79,7 @@ def test_biz_ext_03_streams_xadd_xrange_xrevrange_xdel_lua_reorder(
     entries = target.client.xrange(skey, "-", "+")
     assert [eid for eid, _ in entries] == [id1, id2]
 
-    new_id = eval_sha_with_fallback(target.client, _STREAM_REORDER_LUA, [skey], ["2"])
+    new_id = target.eval_sha(_STREAM_REORDER_LUA, [skey], ["2"])
     assert new_id != id2
 
     rev = target.client.xrevrange(skey, "+", "-")
@@ -87,12 +89,13 @@ def test_biz_ext_03_streams_xadd_xrange_xrevrange_xdel_lua_reorder(
     assert target.client.xrange(skey, "-", "+") == []
 
 
+@pytest.mark.business
 @pytest.mark.biz_ext
 @pytest.mark.pubsub
-def test_biz_ext_04_pubsub_cache_invalidation_broadcast(
+def test_pubsub_cache_invalidation_broadcast(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-EXT-04: 轻量非持久化 PUBLISH/SUBSCRIBE 缓存失效广播实时送达."""
+    """验证轻量非持久化 PUBLISH/SUBSCRIBE 缓存失效广播实时送达."""
     channel = ns.k("invalidate_ch")
     sub_conn = target.make_connection(decode_responses=True)
     pubsub = sub_conn.pubsub()
@@ -111,7 +114,6 @@ def test_biz_ext_04_pubsub_cache_invalidation_broadcast(
     worker.start()
     try:
         assert ready.wait(timeout=3.0)
-        # 轮询等待订阅生效后发布失效广播.
         count = 0
         for _ in range(10):
             count = int(target.client.publish(channel, "invalidate:key1"))

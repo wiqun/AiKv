@@ -1,11 +1,10 @@
-"""BIZ-CHAT: 聊天离线消息队列, 15 位 downId 53-bit 精度编码与多设备单调 ACK 测试."""
+"""[FB] 聊天离线消息队列, 15 位 downId 53-bit 精度编码与多设备单调 ACK 契约."""
 
 from __future__ import annotations
 
 import pytest
 
-from common.client import CaseNamespace, TargetContext
-from common.lua import eval_sha_with_fallback
+from common.target import CaseNamespace, TargetContext
 
 _EPOCH_2024 = 1704038400
 _DOWNID_BASE_OLD = 1_000_000
@@ -128,19 +127,20 @@ return alive
 """
 
 
+@pytest.mark.business
 @pytest.mark.biz_chat
-def test_biz_chat_01_downid_53bit_precision_and_threshold_migration(
+def test_chat_downid_53bit_precision_and_threshold_migration(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CHAT-01: 15 位 downId 53-bit 精度无损格式化与新旧乘数阈值自迁移."""
+    """验证 15 位 downId 53-bit 精度无损格式化与新旧乘数阈值自迁移."""
     dev_key = ns.k("dev", "m1")
     old_ts = _EPOCH_2024 + 1000
     old_val = (old_ts - _EPOCH_2024) * _DOWNID_BASE_OLD + 42
     assert old_val < _NEW_THRESHOLD
     target.client.set(dev_key, str(old_val))
 
-    res = eval_sha_with_fallback(
-        target.client, _MIGRATE_DOWNID_LUA, [dev_key], [str(_EPOCH_2024 + 90_000_000), "3", "5"]
+    res = target.eval_sha(
+        _MIGRATE_DOWNID_LUA, [dev_key], [str(_EPOCH_2024 + 90_000_000), "3", "5"]
     )
     assert res == [1, 47]
     stored = target.client.get(dev_key)
@@ -148,11 +148,12 @@ def test_biz_chat_01_downid_53bit_precision_and_threshold_migration(
     assert int(stored) == (90_000_003) * _DOWNID_BASE_NEW + 47
 
 
+@pytest.mark.business
 @pytest.mark.biz_chat
-def test_biz_chat_02_queue_overflow_ltrim_mset_and_monotonic_ack(
+def test_chat_queue_overflow_ltrim_mset_and_monotonic_ack(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CHAT-02: 队列溢出 LTRIM 强裁与 MSET 下调偏移, 以及单调 ACK 上界夹取."""
+    """验证队列溢出 LTRIM 强裁与 MSET 下调偏移, 以及单调 ACK 上界夹取."""
     main_k = ns.k("main")
     list_k = ns.k("downing")
     dev_prefix = ns.k("dev") + ":"
@@ -162,39 +163,30 @@ def test_biz_chat_02_queue_overflow_ltrim_mset_and_monotonic_ack(
     target.client.set(f"{dev_prefix}d1", str(base_t + 2))
     target.client.set(f"{dev_prefix}d2", str(base_t + 8))
 
+    trimmed = 0
     for idx in range(11):
-        trimmed = eval_sha_with_fallback(
-            target.client,
-            _SAVE_AND_TRIM_QUEUE_LUA,
-            [main_k, list_k, dev_prefix],
-            [f"msg-{idx}", "10", "3"],
+        trimmed = target.eval_sha(
+            _SAVE_AND_TRIM_QUEUE_LUA, [main_k, list_k, dev_prefix], [f"msg-{idx}", "10", "3"]
         )
     assert trimmed == 8
     assert target.client.llen(list_k) == 3
 
-    # d1 原 ack=2, 减去 8 后必须 clamp 到 0, 不得向时间戳借位.
     d1_val = int(target.client.get(f"{dev_prefix}d1"))
     d2_val = int(target.client.get(f"{dev_prefix}d2"))
     assert d1_val == base_t + 0
     assert d2_val == base_t + 0
 
-    assert eval_sha_with_fallback(
-        target.client, _ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["0", "2"]
-    ) == 2
-    # 迟到旧 ACK (old=0, cnt=1) 不得倒退; 越界 downCount (cnt=99) 被 clamp 到 LLEN=3.
-    assert eval_sha_with_fallback(
-        target.client, _ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["0", "1"]
-    ) == 2
-    assert eval_sha_with_fallback(
-        target.client, _ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["2", "99"]
-    ) == 3
+    assert target.eval_sha(_ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["0", "2"]) == 2
+    assert target.eval_sha(_ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["0", "1"]) == 2
+    assert target.eval_sha(_ACK_MONOTONIC_LUA, [f"{dev_prefix}d1", list_k], ["2", "99"]) == 3
 
 
+@pytest.mark.business
 @pytest.mark.biz_chat
-def test_biz_chat_03_device_ttl_zpopmin_eviction_and_roam_expire(
+def test_chat_device_ttl_zpopmin_eviction_and_roam_expire(
     target: TargetContext, ns: CaseNamespace
 ) -> None:
-    """BIZ-CHAT-03: 多设备 TTL 过期与 ZPOPMIN 上限淘汰, 及 DECRBY+LTRIM 漫游清理."""
+    """验证多设备 TTL 过期与 ZPOPMIN 上限淘汰, 及 DECRBY+LTRIM 漫游清理."""
     main_k = ns.k("main")
     login_k = ns.k("login")
     list_k = ns.k("downing")
@@ -207,8 +199,7 @@ def test_biz_chat_03_device_ttl_zpopmin_eviction_and_roam_expire(
         target.client.set(f"{dev_prefix}{did}", str(base_t + 10))
     target.client.rpush(list_k, *[f"m{i}" for i in range(10)])
 
-    alive = eval_sha_with_fallback(
-        target.client,
+    alive = target.eval_sha(
         _INIT_AND_ROAM_EXPIRE_LUA,
         [main_k, login_k, list_k, dev_prefix],
         ["d_new", str(now_ts), "500", "2", "4"],
