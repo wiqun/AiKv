@@ -232,12 +232,14 @@ impl Dispatcher {
         } else {
             Some(self.locks.lock_slots_exclusive(&key_refs).await)
         };
-        self.backend.prepare_read(slot, ro && conn.readonly).await?;
+        self.backend
+            .prepare_read(slot, asking, ro && conn.readonly)
+            .await?;
         let out = self
             .run_eval_async(meta.name, &args[0], keys, argv, ro)
             .await?;
         if !ro && !out.batch.is_empty() {
-            self.backend.commit_batch(slot, out.batch).await?;
+            self.backend.commit_batch(slot, asking, out.batch).await?;
         }
         self.record_metric(MetricOp::Script, started);
         Ok(DispatchOutcome::Reply(out.value))

@@ -4,6 +4,7 @@ pub(crate) mod append_worker;
 pub mod batcher;
 pub mod data_sm;
 pub mod meta_sm;
+pub mod migration;
 pub mod network;
 pub mod node;
 pub mod raft_log_db;
@@ -16,6 +17,7 @@ pub mod types;
 mod tests;
 
 pub use batcher::AppendBatcher;
+pub use migration::{MigrationStatus, MigrationSummary};
 pub use node::ClusterNode;
 pub use raft_log_db::RaftLogDB;
 pub use route::{GroupTopology, MetaCommand, RouteSnapshot, RouteStore, SlotEntry, SlotState};

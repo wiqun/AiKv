@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
-use crate::cluster::{ClusterNode, GroupId, NodeEndpoint, NodeId, RouteSnapshot};
+use crate::cluster::{
+    ClusterNode, GroupId, MetaCommand, NodeEndpoint, NodeId, RouteSnapshot, SlotState,
+};
 use crate::codec::{decode_meta_header, decode_meta_key};
 use crate::common::{Error, Result, SLOT_COUNT, key_slot};
 use crate::protocol::RespValue;
@@ -39,6 +41,17 @@ pub(crate) async fn dispatch_cluster_cmd(
                     .map(|k| RespValue::BulkString(Some(k)))
                     .collect(),
             )))
+        }
+        "MIGRATE" if args.len() == 3 || args.len() == 4 => {
+            handle_migrate(cluster, &args[1..]).await
+        }
+        "MIGRATION"
+            if args.len() == 1 || (args.len() == 2 && args[1].eq_ignore_ascii_case(b"STATUS")) =>
+        {
+            Ok(cluster_migration_status(cluster))
+        }
+        "SETSLOT" if args.len() == 3 || args.len() == 4 => {
+            handle_setslot(cluster, &args[1..]).await
         }
         "HELP" => Ok(cluster_help()),
         _ => Err(Error::Command(format!(
@@ -117,7 +130,9 @@ fn cluster_nodes(cluster: &ClusterNode) -> RespValue {
         for &gid in snap.groups.keys() {
             if effective_leader(cluster, &snap, gid) == Some(nid) {
                 for (s, e) in snap.group_slot_ranges(gid) {
-                    if e > s {
+                    if e == s + 1 {
+                        owned_ranges.push(s.to_string());
+                    } else if e > s {
                         owned_ranges.push(format!("{s}-{}", e - 1));
                     }
                 }
@@ -284,8 +299,123 @@ fn cluster_help() -> RespValue {
         "CLUSTER KEYSLOT <key>",
         "CLUSTER COUNTKEYSINSLOT <slot>",
         "CLUSTER GETKEYSINSLOT <slot> <count>",
+        "CLUSTER MIGRATE <slot> [<end_slot>] <group_id|node_id>",
+        "CLUSTER MIGRATION [STATUS]",
+        "CLUSTER SETSLOT <slot> <MIGRATING|IMPORTING|STABLE|NODE> [<group_id|node_id>]",
     ];
     RespValue::Array(Some(items.into_iter().map(bulk_str).collect()))
+}
+
+async fn handle_migrate(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespValue> {
+    let (slot_start, slot_end, target_arg) = if args.len() == 2 {
+        let s = parse_slot(&args[0])?;
+        (s, s + 1, &args[1])
+    } else {
+        let s = parse_slot(&args[0])?;
+        let e = parse_slot(&args[1])?;
+        if s > e {
+            return Err(Error::Command("Invalid slot range".into()));
+        }
+        (s, e + 1, &args[2])
+    };
+    let snap = cluster.route_snapshot();
+    let target_gid = parse_target_group(&snap, target_arg)?;
+    cluster
+        .migrate_slots(slot_start, slot_end, target_gid)
+        .await?;
+    Ok(RespValue::SimpleString("OK".into()))
+}
+
+fn cluster_migration_status(cluster: &ClusterNode) -> RespValue {
+    let st = cluster.migration_status();
+    let state = if st.active { "active" } else { "idle" };
+    let fmt_opt = |v: Option<u64>| v.map_or_else(|| "none".into(), |n| n.to_string());
+    let text = format!(
+        "migration_state:{state}\r\n\
+         migration_phase:{}\r\n\
+         migration_slot_start:{}\r\n\
+         migration_slot_end:{}\r\n\
+         migration_source_group:{}\r\n\
+         migration_target_group:{}\r\n\
+         migration_completed:{}\r\n\
+         migration_failed:{}\r\n",
+        st.phase,
+        fmt_opt(st.slot_start.map(u64::from)),
+        fmt_opt(st.slot_end.map(u64::from)),
+        fmt_opt(st.source_group),
+        fmt_opt(st.target_group),
+        st.completed_migrations,
+        st.failed_migrations,
+    );
+    bulk_str(&text)
+}
+
+async fn handle_setslot(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespValue> {
+    let slot = parse_slot(&args[0])?;
+    let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
+    let snap = cluster.route_snapshot();
+    let current_gid = snap
+        .slot_entry(slot)
+        .map(|e| e.group_id)
+        .filter(|&g| g > 0)
+        .ok_or_else(|| Error::ClusterDown("slot not assigned".into()))?;
+    let cmd = match (sub.as_str(), args.get(2)) {
+        ("STABLE", None) => MetaCommand::SetSlotState {
+            slot,
+            state: SlotState::Stable,
+        },
+        ("MIGRATING", Some(target)) => {
+            let gid = parse_target_group(&snap, target)?;
+            if gid == current_gid {
+                return Err(Error::Command("Target group equals current owner".into()));
+            }
+            MetaCommand::SetSlotState {
+                slot,
+                state: SlotState::Migrating { target_group: gid },
+            }
+        }
+        ("IMPORTING", Some(source)) => {
+            let gid = parse_target_group(&snap, source)?;
+            MetaCommand::SetSlotState {
+                slot,
+                state: SlotState::Importing { source_group: gid },
+            }
+        }
+        ("NODE", Some(target)) => {
+            let gid = parse_target_group(&snap, target)?;
+            MetaCommand::CommitSlotOwner {
+                slot,
+                new_group: gid,
+            }
+        }
+        _ => {
+            return Err(Error::Command(format!(
+                "Invalid CLUSTER SETSLOT subcommand '{sub}'"
+            )));
+        }
+    };
+    cluster.propose_meta(cmd).await?;
+    Ok(RespValue::SimpleString("OK".into()))
+}
+
+fn parse_target_group(snap: &RouteSnapshot, raw: &Bytes) -> Result<GroupId> {
+    let s = std::str::from_utf8(raw).map_err(|_| Error::Command("Invalid target id".into()))?;
+    if let Ok(gid) = s.parse::<GroupId>()
+        && snap.groups.contains_key(&gid)
+    {
+        return Ok(gid);
+    }
+    if s.len() == 40
+        && let Ok(nid) = u64::from_str_radix(s, 16)
+        && snap.nodes.contains_key(&nid)
+        && let Some((&gid, _)) = snap
+            .groups
+            .iter()
+            .find(|(_, g)| g.leader == Some(nid) || g.members.contains(&nid))
+    {
+        return Ok(gid);
+    }
+    Err(Error::Command(format!("Unknown cluster target '{s}'")))
 }
 
 fn format_node_id(node_id: NodeId) -> String {

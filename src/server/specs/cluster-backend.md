@@ -9,7 +9,7 @@
   - 跨槽多键请求在 `Dispatcher` 入口直接拦截并返回 `CROSSSLOT`;
   - 非 Leader 节点收到普通读写请求返回 `MOVED <slot> <leader_client_addr>`; 若当前正处于切主窗口尚无已知 Leader, 返回 `TRYAGAIN group leader election in progress`;
   - 连接执行 `READONLY` 后允许在目标 `DataGroup` 的存活副本节点读取本地 `DataDB` 一致快照; `READWRITE` 恢复仅 Leader 可读;
-  - `SlotState::Migrating` / `CuttingOver` / `Importing` 结合连接 `ASKING` 标志遵循 `ASK` 重定向语义.
+  - `SlotState::Migrating` / `CuttingOver` / `Importing` 结合连接 `ASKING` 标志遵循 `ASK` 重定向语义; 当目标 `DataGroup` Leader 在 `Migrating` 或 `CuttingOver` 期间收到带 `ASKING` 的请求时返回 `TRYAGAIN`, 防止自环 `ASK`; 脚本提交路径透传连接 `ASKING` 标志.
 - **线性一致读与持锁写提交 (`ADR-0005`)**:
   - Leader 读请求执行前调用 `ensure_linearizable_read_for_slot` (基于 `LeaseRead`, 租约失效自动回退 `ReadIndex`), 防止切主后读取陈旧本地快照; 写命令先执行本地当前任期已应用状态快速校验, 仅在刚切主尚未应用当前任期日志时回退 `ensure_linearizable_read_for_slot`;
   - 写命令与 `EVAL`/`EVALSHA` 在 `SlotLock` / `KeyLock` 保护下生成 `StorageBatch` 并通过 `propose_data_batch_for_slot` 提交至所属 `DataGroup`, 共识落盘返回后才释放写锁;
@@ -23,6 +23,10 @@
 - **`CLUSTER INFO`**: 输出 `cluster_state:ok|fail`, `cluster_slots_assigned`, `cluster_slots_ok`, `cluster_slots_pfail`, `cluster_slots_fail`, `cluster_known_nodes`, `cluster_size`, `cluster_current_epoch`, `cluster_my_epoch`.
 - **`CLUSTER SLOTS`**: 按连续闭区间 `[start_slot, end_slot_inclusive]` 输出 `[start, end, [leader_host, leader_port, leader_id40], [replica_host, replica_port, replica_id40], ...]`, 优先结合本地实时已知 Leader 保证 `RedisCluster` 客户端拓扑解析准确.
 - **`CLUSTER NODES` / `SHARDS` / `KEYSLOT` / `MYID` / `COUNTKEYSINSLOT` / `GETKEYSINSLOT` / `HELP`**: 输出标准 Redis Cluster 格式, 其中 `COUNTKEYSINSLOT` 与 `GETKEYSINSLOT` 在 `StorageWorkerPool` 上扫描 `MetaCF` `[slot, slot+1)` 并过滤过期键.
+- **`CLUSTER MIGRATE` / `MIGRATION` / `SETSLOT`**:
+  - `CLUSTER MIGRATE <slot> <target>` 与 `CLUSTER MIGRATE <start> <end> <target>` 触发 `SlotMigration` 在线迁移单槽或闭区间槽位 (目标支持 `DataGroup` 编号或 40 位十六进制 `NodeId`);
+  - `CLUSTER MIGRATION [STATUS]` 返回当前与历史迁槽状态摘要;
+  - `CLUSTER SETSLOT <slot> <MIGRATING|IMPORTING|STABLE|NODE> [<target>]` 通过 `MetaRaft` 原子推进或切换单槽迁移状态.
 - **集群启停**: `AiKvServer::start` 在 `cluster.enabled = true` 时先绑定客户端端口并启动 `ClusterNode`, `bootstrap = true` 节点调用 `bootstrap_members` 发起成员初始化; `shutdown()` 在排空 TCP 连接后依次停止 `ClusterNode` 与刷盘 `DataDB`.
 
 对应组件白盒测试见 [cluster-backend-test.md](./cluster-backend-test.md).

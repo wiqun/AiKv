@@ -42,8 +42,15 @@ impl ClusterBackend {
         if entry.group_id == 0 {
             return Err(Error::ClusterDown("slot not assigned".into()));
         }
-        let target_gid =
-            resolve_slot_state(&snap, slot, entry.group_id, entry.state, is_write, asking)?;
+        let target_gid = resolve_slot_state(
+            &self.cluster,
+            &snap,
+            slot,
+            entry.group_id,
+            entry.state,
+            is_write,
+            asking,
+        )?;
         self.authorize_node(&snap, slot, target_gid, is_write, readonly_conn)
     }
 
@@ -120,7 +127,12 @@ impl ExecutionBackend for ClusterBackend {
         Ok(())
     }
 
-    fn prepare_read(&self, slot: Option<u16>, readonly_conn: bool) -> BoxFuture<'_, Result<()>> {
+    fn prepare_read(
+        &self,
+        slot: Option<u16>,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let Some(s) = slot else {
                 return Ok(());
@@ -128,7 +140,7 @@ impl ExecutionBackend for ClusterBackend {
             if readonly_conn {
                 return Ok(());
             }
-            let gid = self.resolve_group(s, false, false, false)?;
+            let gid = self.resolve_group(s, false, asking, false)?;
             self.cluster.ensure_linearizable_read_for_slot(s, gid).await
         })
     }
@@ -180,7 +192,12 @@ impl ExecutionBackend for ClusterBackend {
         })
     }
 
-    fn commit_batch(&self, slot: Option<u16>, batch: StorageBatch) -> BoxFuture<'_, Result<()>> {
+    fn commit_batch(
+        &self,
+        slot: Option<u16>,
+        asking: bool,
+        batch: StorageBatch,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             if batch.is_empty() {
                 return Ok(());
@@ -188,7 +205,7 @@ impl ExecutionBackend for ClusterBackend {
             let Some(s) = slot.or_else(|| first_slot_in_batch(&batch)) else {
                 return self.commit_unslotted_batch(batch).await;
             };
-            let gid = self.resolve_group(s, true, true, false)?;
+            let gid = self.resolve_group(s, true, asking, false)?;
             self.cluster
                 .propose_data_batch_for_slot(s, gid, batch)
                 .await
@@ -213,6 +230,7 @@ impl ExecutionBackend for ClusterBackend {
 }
 
 fn resolve_slot_state(
+    cluster: &ClusterNode,
     snap: &RouteSnapshot,
     slot: u16,
     group_id: GroupId,
@@ -224,12 +242,18 @@ fn resolve_slot_state(
         SlotState::Stable => Ok(group_id),
         SlotState::Migrating { target_group } => {
             if asking {
+                if cluster.group_role(target_group) == GroupRole::Leader {
+                    return Err(Error::TryAgain(format!("slot {slot} migrating")));
+                }
                 return Err(ask_err(snap, slot, target_group));
             }
             Ok(group_id)
         }
         SlotState::CuttingOver { target_group } => {
             if is_write {
+                if asking && cluster.group_role(target_group) == GroupRole::Leader {
+                    return Err(Error::TryAgain(format!("slot {slot} cutting over")));
+                }
                 return Err(ask_err(snap, slot, target_group));
             }
             Ok(group_id)

@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::cluster::route::MetaCommand;
 use crate::cluster::types::{
     AppendReply, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId, NodeEndpoint,
-    NodeId, decode_bin, encode_bin,
+    NodeId, SlotRangeSstBytes, decode_bin, encode_bin,
 };
 use crate::common::{Error, Result};
 
@@ -67,6 +67,24 @@ pub(crate) enum RpcRequest {
         payload: Vec<u8>,
     },
     ProposeMeta(MetaCommand),
+    ExportSlotRange {
+        group_id: GroupId,
+        slot_start: u16,
+        slot_end: u16,
+        min_route_version: u64,
+    },
+    InstallMigratedSlot {
+        group_id: GroupId,
+        migration_version: u64,
+        sst: SlotRangeSstBytes,
+    },
+    CleanupMigratedSlot {
+        group_id: GroupId,
+        slot_start: u16,
+        slot_end: u16,
+        target_group: GroupId,
+        migration_version: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +98,9 @@ pub(crate) enum RpcResponse {
     TransferLeader(std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, String>),
     PubSubAck(usize),
     ProposeMeta(std::result::Result<u64, String>),
+    ExportSlotRange(std::result::Result<SlotRangeSstBytes, String>),
+    InstallMigratedSlot(std::result::Result<(), String>),
+    CleanupMigratedSlot(std::result::Result<(), String>),
     Err(String),
 }
 
@@ -148,7 +169,12 @@ impl RpcClientPool {
             .send(PeerCmd { payload, tx })
             .await
             .map_err(|_| Error::Cluster("RPC peer channel closed".into()))?;
-        let raw = tokio::time::timeout(self.request_timeout, rx)
+        let timeout = if channel == ChannelKind::Snapshot {
+            self.request_timeout.max(Duration::from_secs(15))
+        } else {
+            self.request_timeout
+        };
+        let raw = tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| Error::Cluster(format!("RPC timeout to node {target}")))?
             .map_err(|_| Error::Cluster("RPC response dropped".into()))??;

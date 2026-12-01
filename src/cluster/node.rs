@@ -1,7 +1,6 @@
 //! 集群节点编排器 (`ClusterNode`): 管理 `MetaRaft`, `DataGroup`, 心跳聚合与跨节点 `Pub/Sub`.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use std::time::Duration;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::raft::ReadPolicy;
 use openraft::vote::RaftLeaderId;
-use openraft::{BasicNode, Config, ServerState as RaftServerState, Snapshot, SnapshotPolicy};
+use openraft::{BasicNode, Config, ServerState as RaftServerState, SnapshotPolicy};
 use parking_lot::RwLock as SyncRwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -20,19 +19,22 @@ use crate::cluster::append_worker::AppendWorkerPool;
 use crate::cluster::batcher::AppendBatcher;
 use crate::cluster::data_sm::{DataStateMachine, GroupStateMachine};
 use crate::cluster::meta_sm::MetaStateMachine;
+use crate::cluster::migration::{
+    MigrationManager, MigrationStatus, MigrationSummary, SlotOwnerFence,
+};
 use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::raft_log_db::RaftLogDB;
-use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
+use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
 use crate::cluster::rpc::{
-    ChannelKind, RpcClientPool, RpcFuture, RpcHandler, RpcRequest, RpcResponse, RpcServer,
+    ChannelKind, RpcClientPool, RpcFuture, RpcHandler, RpcRequest, RpcServer,
 };
 use crate::cluster::sync::{
-    SyncCtx, leader_sync_loop, map_raft_read_err_for_slot, map_raft_write_err_for_slot,
-    propose_meta_via_leader,
+    SyncCtx, dispatch_rpc, leader_sync_loop, map_raft_read_err_for_slot,
+    map_raft_write_err_for_slot, propose_meta_via_leader,
 };
 use crate::cluster::types::{
-    AppendReply, ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId,
-    RaftPayload, RaftResponse, data_group_id,
+    ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
+    data_group_id,
 };
 use crate::common::{ClusterConfig, Error, Result};
 use crate::pubsub::PubSubHub;
@@ -61,6 +63,7 @@ pub struct ClusterNode {
     rpc_pool: Arc<RpcClientPool>,
     batcher: AppendBatcher,
     pubsub: Arc<PubSubHub>,
+    migration: Arc<MigrationManager>,
     initial_peers: Arc<SyncRwLock<Vec<NodeEndpoint>>>,
     runtime: AsyncMutex<Option<NodeRuntime>>,
 }
@@ -70,6 +73,7 @@ struct NodeRpcHandler {
     append_workers: Arc<AppendWorkerPool>,
     pubsub: Arc<PubSubHub>,
     route_store: RouteStore,
+    migration: Arc<MigrationManager>,
 }
 
 impl RpcHandler for NodeRpcHandler {
@@ -77,9 +81,16 @@ impl RpcHandler for NodeRpcHandler {
         if let RpcRequest::AppendEntries { group_id, rpc } = req {
             return self.append_workers.enqueue(group_id, rpc);
         }
-        Box::pin(
-            async move { dispatch_rpc(&self.groups, &self.pubsub, &self.route_store, req).await },
-        )
+        Box::pin(async move {
+            dispatch_rpc(
+                &self.groups,
+                &self.pubsub,
+                &self.route_store,
+                &self.migration,
+                req,
+            )
+            .await
+        })
     }
 }
 
@@ -132,6 +143,7 @@ impl ClusterNode {
         let node_id = u64::from(cfg.node_id);
         let (log_db, route_store, rpc_pool, batcher, snap_dir, raft_cfg) =
             init_cluster_infra(cfg, &data_db, snapshot_logs)?;
+        let slot_fence = Arc::new(SlotOwnerFence::new());
         let ctx = GroupSpawnCtx {
             node_id,
             data_group_count: cfg.data_group_count,
@@ -139,11 +151,20 @@ impl ClusterNode {
             data_db: &data_db,
             log_db: &log_db,
             route_store: &route_store,
+            slot_fence: &slot_fence,
             rpc_pool: &rpc_pool,
             batcher: &batcher,
             snap_dir: &snap_dir,
         };
         let groups = Arc::new(spawn_all_groups(ctx).await?);
+        let migration = Arc::new(MigrationManager::new(
+            node_id,
+            Arc::clone(&data_db),
+            snap_dir,
+            route_store.clone(),
+            Arc::clone(&groups),
+            Arc::clone(&rpc_pool),
+        ));
         let initial_peers = Arc::new(SyncRwLock::new(Vec::new()));
         let sync_ctx = SyncCtx {
             node_id,
@@ -154,8 +175,14 @@ impl ClusterNode {
             rpc_pool: Arc::clone(&rpc_pool),
             initial_peers: Arc::clone(&initial_peers),
         };
-        let rt =
-            start_runtime(raft_bind_addr, cfg.heartbeat_interval_ms, sync_ctx, &pubsub).await?;
+        let rt = start_runtime(
+            raft_bind_addr,
+            cfg.heartbeat_interval_ms,
+            sync_ctx,
+            &pubsub,
+            &migration,
+        )
+        .await?;
         Ok(Self {
             node_id,
             data_group_count: cfg.data_group_count,
@@ -168,6 +195,7 @@ impl ClusterNode {
             rpc_pool,
             batcher,
             pubsub,
+            migration,
             initial_peers,
             runtime: AsyncMutex::new(Some(rt)),
         })
@@ -264,6 +292,21 @@ impl ClusterNode {
         group_id: GroupId,
         batch: StorageBatch,
     ) -> Result<()> {
+        let _gate = self.migration.enter_slot_write(slot).await;
+        if let Some(entry) = self.route_store.load().slot_entry(slot) {
+            if let SlotState::CuttingOver { target_group } = entry.state {
+                return Err(self.ask_or_tryagain_for_slot(slot, target_group));
+            }
+            if entry.group_id != group_id {
+                let lid = self
+                    .route_store
+                    .load()
+                    .groups
+                    .get(&entry.group_id)
+                    .and_then(|g| g.leader);
+                return Err(self.not_leader_err_for_slot(slot, lid));
+            }
+        }
         let raft = self
             .groups
             .get(&group_id)
@@ -272,6 +315,35 @@ impl ClusterNode {
             .await
             .map_err(|err| map_raft_write_err_for_slot(&self.route_store, slot, err))?;
         Ok(())
+    }
+
+    pub async fn migrate_slots(
+        &self,
+        slot_start: u16,
+        slot_end: u16,
+        target_group: GroupId,
+    ) -> Result<MigrationSummary> {
+        self.migration
+            .migrate_slot_range(slot_start, slot_end, target_group)
+            .await
+    }
+
+    pub fn migration_status(&self) -> MigrationStatus {
+        self.migration.status()
+    }
+
+    fn ask_or_tryagain_for_slot(&self, slot: u16, target_group: GroupId) -> Error {
+        let snap = self.route_store.load();
+        if let Some(ep) = snap.group_leader_endpoint(target_group) {
+            if ep.node_id == self.node_id {
+                return Error::TryAgain(format!("slot {slot} cutting over"));
+            }
+            return Error::Ask {
+                slot,
+                addr: ep.client_addr.clone(),
+            };
+        }
+        Error::TryAgain(format!("slot {slot} cutting over"))
     }
 
     /// 写路径零跳转快速校验: 确认本地已作为已提交 Leader 应用本任期日志.
@@ -545,6 +617,7 @@ struct GroupSpawnCtx<'a> {
     data_db: &'a Arc<DataDB>,
     log_db: &'a Arc<RaftLogDB>,
     route_store: &'a RouteStore,
+    slot_fence: &'a Arc<SlotOwnerFence>,
     rpc_pool: &'a Arc<RpcClientPool>,
     batcher: &'a AppendBatcher,
     snap_dir: &'a Path,
@@ -555,6 +628,7 @@ async fn start_runtime(
     heartbeat_interval_ms: u64,
     sync_ctx: SyncCtx,
     pubsub: &Arc<PubSubHub>,
+    migration: &Arc<MigrationManager>,
 ) -> Result<NodeRuntime> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
@@ -563,6 +637,7 @@ async fn start_runtime(
         append_workers: Arc::clone(&append_workers),
         pubsub: Arc::clone(pubsub),
         route_store: sync_ctx.route_store.clone(),
+        migration: Arc::clone(migration),
     });
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
     let heartbeat_task = tokio::spawn(heartbeat_loop(
@@ -582,7 +657,11 @@ async fn start_runtime(
 
 async fn spawn_all_groups(ctx: GroupSpawnCtx<'_>) -> Result<FxHashMap<GroupId, ClusterRaft>> {
     let mut groups_map = FxHashMap::default();
-    let meta_sm = MetaStateMachine::open(Arc::clone(ctx.data_db), ctx.route_store.clone())?;
+    let meta_sm = MetaStateMachine::open(
+        Arc::clone(ctx.data_db),
+        ctx.route_store.clone(),
+        Arc::clone(ctx.slot_fence),
+    )?;
     let meta_raft = spawn_raft_group(
         ctx.node_id,
         META_GROUP_ID,
@@ -598,9 +677,11 @@ async fn spawn_all_groups(ctx: GroupSpawnCtx<'_>) -> Result<FxHashMap<GroupId, C
     for idx in 0..ctx.data_group_count {
         let gid = data_group_id(idx);
         let data_sm = DataStateMachine::open(
+            ctx.node_id,
             gid,
             Arc::clone(ctx.data_db),
             ctx.route_store.clone(),
+            Arc::clone(ctx.slot_fence),
             ctx.snap_dir.to_path_buf(),
         )?;
         let data_raft = spawn_raft_group(
@@ -616,115 +697,6 @@ async fn spawn_all_groups(ctx: GroupSpawnCtx<'_>) -> Result<FxHashMap<GroupId, C
         groups_map.insert(gid, data_raft);
     }
     Ok(groups_map)
-}
-
-async fn dispatch_append_batch(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
-    items: Vec<(
-        GroupId,
-        openraft::raft::AppendEntriesRequest<ClusterTypeConfig>,
-    )>,
-) -> RpcResponse {
-    let futs = items.into_iter().map(|(gid, rpc)| {
-        let raft = groups.get(&gid).cloned();
-        async move {
-            match raft {
-                Some(r) => r
-                    .append_entries(rpc)
-                    .await
-                    .map(AppendReply::from)
-                    .map_err(|e| e.to_string()),
-                None => Err(format!("unknown group {gid}")),
-            }
-        }
-    });
-    RpcResponse::AppendBatch(futures_util::future::join_all(futs).await)
-}
-
-async fn dispatch_snapshot(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
-    group_id: GroupId,
-    vote: openraft::type_config::alias::VoteOf<ClusterTypeConfig>,
-    meta: openraft::type_config::alias::SnapshotMetaOf<ClusterTypeConfig>,
-    data: Vec<u8>,
-) -> RpcResponse {
-    let Some(r) = groups.get(&group_id) else {
-        return RpcResponse::Err(format!("unknown group {group_id}"));
-    };
-    let snap = Snapshot {
-        meta,
-        snapshot: Cursor::new(data),
-    };
-    RpcResponse::InstallFullSnapshot(
-        r.install_full_snapshot(vote, snap)
-            .await
-            .map_err(|e| e.to_string()),
-    )
-}
-
-async fn dispatch_propose_meta(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
-    route_store: &RouteStore,
-    cmd: MetaCommand,
-) -> RpcResponse {
-    let Some(meta_raft) = groups.get(&META_GROUP_ID) else {
-        return RpcResponse::Err("MetaRaft missing".into());
-    };
-    let out = meta_raft
-        .client_write(RaftPayload::Meta(cmd))
-        .await
-        .map(|res| match res.data {
-            RaftResponse::TopologyVersion(v) => v,
-            RaftResponse::Ok => route_store.load().version,
-        })
-        .map_err(|e| e.to_string());
-    RpcResponse::ProposeMeta(out)
-}
-
-async fn dispatch_rpc(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
-    pubsub: &PubSubHub,
-    route_store: &RouteStore,
-    req: RpcRequest,
-) -> RpcResponse {
-    match req {
-        RpcRequest::AppendEntries { group_id, rpc } => match groups.get(&group_id) {
-            Some(r) => RpcResponse::AppendEntries(
-                r.append_entries(rpc)
-                    .await
-                    .map(AppendReply::from)
-                    .map_err(|e| e.to_string()),
-            ),
-            None => RpcResponse::Err(format!("unknown group {group_id}")),
-        },
-        RpcRequest::AppendBatch { items } => dispatch_append_batch(groups, items).await,
-        RpcRequest::Vote { group_id, rpc } => match groups.get(&group_id) {
-            Some(r) => RpcResponse::Vote(r.vote(rpc).await.map_err(|e| e.to_string())),
-            None => RpcResponse::Err(format!("unknown group {group_id}")),
-        },
-        RpcRequest::PreVote { group_id, rpc } => match groups.get(&group_id) {
-            Some(r) => RpcResponse::Vote(r.pre_vote(rpc).await.map_err(|e| e.to_string())),
-            None => RpcResponse::Err(format!("unknown group {group_id}")),
-        },
-        RpcRequest::InstallFullSnapshot {
-            group_id,
-            vote,
-            meta,
-            data,
-        } => dispatch_snapshot(groups, group_id, vote, meta, data).await,
-        RpcRequest::TransferLeader { group_id, req } => match groups.get(&group_id) {
-            Some(r) => RpcResponse::TransferLeader(
-                r.handle_transfer_leader(req)
-                    .await
-                    .map_err(|e| e.to_string()),
-            ),
-            None => RpcResponse::Err(format!("unknown group {group_id}")),
-        },
-        RpcRequest::PubSubBroadcast { channel, payload } => {
-            RpcResponse::PubSubAck(pubsub.publish(&channel, &payload))
-        }
-        RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(groups, route_store, cmd).await,
-    }
 }
 
 fn raft_err(err: impl std::fmt::Display) -> Error {

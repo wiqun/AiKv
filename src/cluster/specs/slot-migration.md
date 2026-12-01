@@ -1,0 +1,20 @@
+# 在线 `SlotMigration` 契约规约
+
+本规约定义 `MetaRaft` 驱动的在线 `SlotMigration` 状态机, 零重写 SST 迁移管线, 写门控排空与共享 `DataDB` 归属版本围栏契约.
+
+## 1. 状态机与分块迁移流程
+
+- **单活迁移与分块粒度**: 同一时刻仅允许执行一个 `SlotMigration` 任务 (`MigrationManager`), 并发发起返回 `TRYAGAIN`; 按每批最多 `64` 个连续 `Slot` 切分迁移区间 `[slot_start, slot_end)`.
+- **四阶段原子状态转移**:
+  1. **准备 (`Migrating`)**: 通过 `MetaRaft` 原子提交 `SetSlotRangeState`, 将目标区间标记为 `SlotState::Migrating`, 并等待路由版本同步;
+  2. **切主门控 (`CuttingOver`)**: 提交 `SetSlotRangeState` 将区间切为 `SlotState::CuttingOver`, 源端拒绝新写请求并返回 `ASK` (目标端 `ASKING` 期间若仍未见新归属则防自环返回 `TRYAGAIN`);
+  3. **导出与安装**: 源端 Leader 校验线性一致读并排空在途写提案后, 复用 `export_slot_range_to_ssts` 导出 `MetaCF` 与 `SubkeyCF` 外部 SST; 目标端 `DataGroup` 通过共识复制 `InstallSlotRange` 并在各副本 `apply()` 内调用 `install_slot_range_from_ssts` 零重写导入;
+  4. **原子提交与清理 (`Stable`)**: 通过 `MetaRaft` 提交 `CommitSlotRangeOwner` 将区间归属切换至目标 `DataGroup` 并恢复 `SlotState::Stable`; 若导出或安装失败, 自动回退区间状态为 `SlotState::Stable`.
+
+## 2. 零丢写与共享 `DataDB` 安全不变量
+
+- **写门控排空 (`SlotWriteGate`)**: 客户端写提案在进入 `DataGroup` 共识前先获取对应 `Slot` 的分条带读锁并复核 `RouteSnapshot` 状态; 源端导出前按升序获取区间写锁排空全部在途写提案, 随后再执行一次线性一致读确认已提交日志全部落盘.
+- **归属版本围栏**: 节点级共享 `DataDB` 场景下, 各 `DataGroup` 状态机共享同一 `MetaCF` 与 `SubkeyCF`; 归属版本围栏追踪每个 `Slot` 的最新权威归属组与版本号, 自动跳过延迟旧源组日志中已迁走 `Slot` 的过期 `MetaCF`/`SubkeyCF` 写入, 并拦截乱序旧版本 SST 安装.
+- **安全迁后清理**: 源端仅在**非目标 `DataGroup` 成员**的节点上范围删除已迁走 `Slot` 的旧 `MetaCF` 键 (旧 `Subkey` 交由 `SubkeyFilter` 异步回收); 若本节点同时属于目标 `DataGroup` 成员, 则安全跳过清理以保护共享 `DataDB` 内的已迁入数据.
+
+对应组件白盒测试见 [slot-migration-test.md](./slot-migration-test.md).

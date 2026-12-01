@@ -36,7 +36,12 @@ pub trait ExecutionBackend: Send + Sync + 'static {
         Ok(())
     }
 
-    fn prepare_read(&self, _slot: Option<u16>, _readonly_conn: bool) -> BoxFuture<'_, Result<()>> {
+    fn prepare_read(
+        &self,
+        _slot: Option<u16>,
+        _asking: bool,
+        _readonly_conn: bool,
+    ) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -50,7 +55,12 @@ pub trait ExecutionBackend: Send + Sync + 'static {
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>>;
 
-    fn commit_batch(&self, slot: Option<u16>, batch: StorageBatch) -> BoxFuture<'_, Result<()>>;
+    fn commit_batch(
+        &self,
+        slot: Option<u16>,
+        asking: bool,
+        batch: StorageBatch,
+    ) -> BoxFuture<'_, Result<()>>;
 
     fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize;
 
@@ -124,7 +134,12 @@ impl ExecutionBackend for StandaloneBackend {
         })
     }
 
-    fn commit_batch(&self, _slot: Option<u16>, batch: StorageBatch) -> BoxFuture<'_, Result<()>> {
+    fn commit_batch(
+        &self,
+        _slot: Option<u16>,
+        _asking: bool,
+        batch: StorageBatch,
+    ) -> BoxFuture<'_, Result<()>> {
         let db = Arc::clone(&self.db);
         let sync_wal = self.sync_wal;
         Box::pin(async move {

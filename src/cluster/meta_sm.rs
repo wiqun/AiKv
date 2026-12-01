@@ -9,6 +9,7 @@ use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
 use serde::{Deserialize, Serialize};
 
+use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::route::{RouteSnapshot, RouteStore, apply_meta_command};
 use crate::cluster::types::{
     ClusterLogId, ClusterMembership, ClusterSnapshot, ClusterSnapshotMeta, ClusterTypeConfig,
@@ -30,6 +31,7 @@ struct PersistedMetaState {
 pub(crate) struct MetaStateMachine {
     db: Arc<DataDB>,
     route_store: RouteStore,
+    slot_fence: Arc<SlotOwnerFence>,
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
     snapshot: RouteSnapshot,
@@ -37,7 +39,11 @@ pub(crate) struct MetaStateMachine {
 }
 
 impl MetaStateMachine {
-    pub(crate) fn open(db: Arc<DataDB>, route_store: RouteStore) -> Result<Self> {
+    pub(crate) fn open(
+        db: Arc<DataDB>,
+        route_store: RouteStore,
+        slot_fence: Arc<SlotOwnerFence>,
+    ) -> Result<Self> {
         let persisted = match db.get_pinned(CfKind::RaftMeta, META_SM_KEY)? {
             Some(raw) => Some(decode_bin::<PersistedMetaState>(&raw)?),
             None => None,
@@ -50,10 +56,12 @@ impl MetaStateMachine {
                 RouteSnapshot::new_empty(),
             ),
         };
+        slot_fence.sync_from_route(&snapshot);
         route_store.publish(snapshot.clone());
         Ok(Self {
             db,
             route_store,
+            slot_fence,
             last_applied,
             last_membership,
             snapshot,
@@ -123,7 +131,11 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
                 EntryPayload::Normal(RaftPayload::Meta(cmd)) => {
                     apply_meta_command(&mut self.snapshot, &cmd);
                 }
-                EntryPayload::Normal(RaftPayload::DataBatch(_)) => {}
+                EntryPayload::Normal(
+                    RaftPayload::DataBatch(_)
+                    | RaftPayload::InstallSlotRange { .. }
+                    | RaftPayload::PurgeMigratedSlot { .. },
+                ) => {}
                 EntryPayload::Membership(mem) => {
                     self.last_membership = StoredMembership::new(Some(entry.log_id), mem);
                 }
@@ -133,6 +145,7 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
             }
         }
         self.persist_sync()?;
+        self.slot_fence.sync_from_route(&self.snapshot);
         self.route_store.publish(self.snapshot.clone());
         for (r, resp) in responders {
             r.send(resp);
@@ -144,6 +157,7 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
         Self {
             db: Arc::clone(&self.db),
             route_store: self.route_store.clone(),
+            slot_fence: Arc::clone(&self.slot_fence),
             last_applied: self.last_applied,
             last_membership: self.last_membership.clone(),
             snapshot: self.snapshot.clone(),
@@ -172,6 +186,7 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
         self.snapshot = route;
         self.current_snap = Some((meta.clone(), bytes));
         self.persist_sync()?;
+        self.slot_fence.sync_from_route(&self.snapshot);
         self.route_store.publish(self.snapshot.clone());
         Ok(())
     }

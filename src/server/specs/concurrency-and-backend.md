@@ -16,9 +16,10 @@
 - **专用阻塞工作池**: `StorageWorkerPool` 启动 `ServerConfig::storage_worker_threads` 条专用 OS 线程 (`aikv-io-{idx}`), 通过 `Mutex<VecDeque>` + `Condvar` 调度任务并经 `oneshot` 通道异步唤醒 `tokio` 协程.
 - **统一后端契约 (`ExecutionBackend`)**:
   - `check_route(slot, is_write, asking, readonly_conn)`: 校验集群路由归属与跨槽约束 (`CROSSSLOT`);
+  - `prepare_read(slot, asking, readonly_conn)`: 读前校验节点路由与线性一致读状态 (透传 `asking` 标志);
   - `read_snapshot()`: 返回线程安全的 `Arc<dyn StoreView>` 只读快照;
   - `execute_and_commit(engine, slot, cmd, args)`: 执行单条同步命令并原子提交产出的 `StorageBatch`;
-  - `commit_batch(slot, batch)`: 将脚本产出的 `StorageBatch` 原子提交至持久化后端;
+  - `commit_batch(slot, asking, batch)`: 将脚本产出的 `StorageBatch` 原子提交至持久化后端 (透传 `asking` 标志);
   - `publish_message(channel, payload)`: 投递内存 `PubSubHub` (集群模式下扩展全节点广播).
 - **`StandaloneBackend` 单跳优化**: 在 `StorageWorkerPool` 同一次线程调度内完成 `db.snapshot()` -> `CommandEngine::execute()` -> `DataDB::apply_batch()`, 避免两次跨线程上下文切换.
 
