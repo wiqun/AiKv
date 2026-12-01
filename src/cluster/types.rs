@@ -4,8 +4,10 @@ use std::fmt;
 use std::io::Cursor;
 
 use openraft::raft::{AppendError, AppendResult, ConflictHint};
+#[cfg(test)]
+use openraft::type_config::alias::LeaderIdOf;
 use openraft::type_config::alias::{
-    EntryOf, LeaderIdOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -119,6 +121,7 @@ openraft::declare_raft_types!(
 );
 
 pub type ClusterLogId = LogIdOf<ClusterTypeConfig>;
+#[cfg(test)]
 pub type ClusterLeaderId = LeaderIdOf<ClusterTypeConfig>;
 pub type ClusterVote = VoteOf<ClusterTypeConfig>;
 pub type ClusterEntry = EntryOf<ClusterTypeConfig>;

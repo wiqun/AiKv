@@ -77,6 +77,7 @@ impl ActiveRegistry {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn kill_by_id(&self, id: u64) -> Result<()> {
         let guard = self.running.lock();
         let Some(entry) = guard.iter().find(|e| e.id == id) else {
@@ -175,10 +176,6 @@ impl WorkerPool {
         guard.tasks.push_back(task);
         cvar.notify_one();
         Ok(())
-    }
-
-    pub(crate) fn worker_count(&self) -> usize {
-        self.handles.len()
     }
 }
 

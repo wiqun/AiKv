@@ -8,7 +8,7 @@
 flowchart LR
     Str["String/Json 长度或写入偏移"] -->|"<= 32 KiB"| Inline["InlineString 单 KV"]
     Str -->|"> 32 KiB"| Chunk["ChunkedString 4 KiB 稀疏分块"]
-    Chunk -->|"normalize_slice_bounds + chunk_range"| Seg["仅定位受影响分块下标"]
+    Chunk -->|"normalize_slice_bounds"| Seg["仅定位受影响分块下标"]
     Obj["DumpValue 逻辑对象"] -->|"encode_dump"| RDB["RDB版本 + 类型载荷 + 0x0B + CRC64"]
     RDB -->|"decode_dump 验版本号与 CRC64"| Obj
 ```
@@ -21,7 +21,6 @@ flowchart LR
 ```rust
 pub fn should_promote_chunked(total_len: usize) -> bool;
 pub fn chunk_index_and_offset(byte_offset: usize) -> (u64, usize);
-pub fn chunk_range_for_slice(start: usize, end_exclusive: usize) -> std::ops::RangeInclusive<u64>;
 pub fn normalize_slice_bounds(total_len: usize, start: isize, end: isize) -> Option<(usize, usize)>;
 
 #[derive(Debug, Clone, PartialEq)]

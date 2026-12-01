@@ -20,24 +20,24 @@ use crate::server::connection::serve_connection;
 use crate::server::dispatcher::Dispatcher;
 use crate::storage::DataDB;
 
-pub mod admin;
-pub mod backend;
-pub mod cluster_backend;
-pub mod cluster_cmd;
-pub mod connection;
-pub mod dispatcher;
-pub mod locks;
-pub mod worker;
+mod admin;
+mod backend;
+mod cluster_backend;
+mod cluster_cmd;
+mod connection;
+mod dispatcher;
+mod locks;
+mod worker;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_cluster;
 
-pub use backend::{BoxFuture, ExecRoute, ExecutionBackend, StandaloneBackend};
-pub use cluster_backend::ClusterBackend;
-pub use locks::{LockManager, WriteLockGuard};
-pub use worker::StorageWorkerPool;
+use backend::{ExecutionBackend, StandaloneBackend};
+use cluster_backend::ClusterBackend;
+use locks::LockManager;
+use worker::StorageWorkerPool;
 
 /// 服务端运行生命周期状态 (`Initializing` -> `Recovering` -> `Running` -> `Draining` -> `Closed`).
 #[repr(u8)]
@@ -122,19 +122,6 @@ impl AiKvServer {
         Self::start_with_listener(cfg, state, db, io_pool, pubsub, backend, listener, None).await
     }
 
-    /// 使用自定义 `ExecutionBackend` (单机或后续集群后端) 启动服务端监听循环.
-    pub async fn start_with_backend(
-        cfg: AiKvConfig,
-        state: Arc<AtomicU8>,
-        db: Arc<DataDB>,
-        io_pool: Arc<StorageWorkerPool>,
-        pubsub: Arc<PubSubHub>,
-        backend: Arc<dyn ExecutionBackend>,
-    ) -> Result<Self> {
-        let listener = TcpListener::bind(&cfg.server.bind).await?;
-        Self::start_with_listener(cfg, state, db, io_pool, pubsub, backend, listener, None).await
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn start_with_listener(
         cfg: AiKvConfig,
@@ -147,29 +134,16 @@ impl AiKvServer {
         cluster: Option<Arc<ClusterNode>>,
     ) -> Result<Self> {
         let metrics = Arc::new(ServerMetrics::new());
-        let engine = Arc::new(CommandEngine::new(cfg.cluster.node_id)?);
-        let scripts = Arc::new(ScriptRuntime::with_metrics(
-            Arc::clone(&engine),
-            &cfg.script,
-            cfg.server.script_worker_threads,
-            Some(Arc::clone(&metrics)),
-        )?);
-        let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
-        let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let dispatcher = Arc::new(Dispatcher {
-            config: Arc::new(cfg.clone()),
-            engine,
-            scripts,
+        let dispatcher = build_dispatcher(
+            &cfg,
             backend,
-            io_pool: Arc::clone(&io_pool),
-            locks,
+            &io_pool,
             pubsub,
-            metrics: Arc::clone(&metrics),
-            shutdown_tx: shutdown_tx.clone(),
-        });
-
+            &metrics,
+            shutdown_tx.clone(),
+        )?;
+        let local_addr = listener.local_addr()?;
         state.store(ServerState::Running as u8, Ordering::Release);
         info!(addr = %local_addr, "AiKv server listening");
         let accept_task = tokio::spawn(accept_loop(
@@ -228,14 +202,64 @@ impl AiKvServer {
     }
 }
 
-async fn start_cluster_server(
-    cfg: AiKvConfig,
-    state: Arc<AtomicU8>,
-    db: Arc<DataDB>,
-    io_pool: Arc<StorageWorkerPool>,
+fn build_dispatcher(
+    cfg: &AiKvConfig,
+    backend: Arc<dyn ExecutionBackend>,
+    io_pool: &Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
-) -> Result<AiKvServer> {
-    let listener = TcpListener::bind(&cfg.server.bind).await?;
+    metrics: &Arc<ServerMetrics>,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<Arc<Dispatcher>> {
+    let engine = Arc::new(CommandEngine::new(cfg.cluster.node_id)?);
+    let scripts = Arc::new(ScriptRuntime::with_metrics(
+        Arc::clone(&engine),
+        &cfg.script,
+        cfg.server.script_worker_threads,
+        Some(Arc::clone(metrics)),
+    )?);
+    let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
+    Ok(Arc::new(Dispatcher {
+        config: Arc::new(cfg.clone()),
+        engine,
+        scripts,
+        backend,
+        io_pool: Arc::clone(io_pool),
+        locks,
+        pubsub,
+        metrics: Arc::clone(metrics),
+        shutdown_tx,
+    }))
+}
+
+fn build_cluster_peers(
+    cfg: &AiKvConfig,
+    client_addr: String,
+    raft_addr: String,
+) -> Vec<NodeEndpoint> {
+    if cfg.cluster.peers.is_empty() {
+        return vec![NodeEndpoint {
+            node_id: u64::from(cfg.cluster.node_id),
+            client_addr,
+            raft_addr,
+        }];
+    }
+    cfg.cluster
+        .peers
+        .iter()
+        .map(|p| NodeEndpoint {
+            node_id: u64::from(p.node_id),
+            client_addr: p.client_addr.clone(),
+            raft_addr: p.raft_addr.clone(),
+        })
+        .collect()
+}
+
+async fn init_cluster_node(
+    cfg: &AiKvConfig,
+    listener: &TcpListener,
+    db: &Arc<DataDB>,
+    pubsub: &Arc<PubSubHub>,
+) -> Result<Arc<ClusterNode>> {
     let client_addr = cfg
         .cluster
         .advertise_client_addr
@@ -249,8 +273,8 @@ async fn start_cluster_server(
     let cluster = Arc::new(
         ClusterNode::start(
             &cfg.cluster,
-            Arc::clone(&db),
-            Arc::clone(&pubsub),
+            Arc::clone(db),
+            Arc::clone(pubsub),
             client_addr.clone(),
             &cfg.cluster.raft_bind,
         )
@@ -261,27 +285,23 @@ async fn start_cluster_server(
         .advertise_raft_addr
         .clone()
         .unwrap_or_else(|| cluster.raft_addr().to_string());
-    let peers: Vec<NodeEndpoint> = if cfg.cluster.peers.is_empty() {
-        vec![NodeEndpoint {
-            node_id: u64::from(cfg.cluster.node_id),
-            client_addr,
-            raft_addr,
-        }]
-    } else {
-        cfg.cluster
-            .peers
-            .iter()
-            .map(|p| NodeEndpoint {
-                node_id: u64::from(p.node_id),
-                client_addr: p.client_addr.clone(),
-                raft_addr: p.raft_addr.clone(),
-            })
-            .collect()
-    };
+    let peers = build_cluster_peers(cfg, client_addr, raft_addr);
     cluster.register_peers(&peers);
     if cfg.cluster.bootstrap {
         cluster.bootstrap_members(peers).await?;
     }
+    Ok(cluster)
+}
+
+async fn start_cluster_server(
+    cfg: AiKvConfig,
+    state: Arc<AtomicU8>,
+    db: Arc<DataDB>,
+    io_pool: Arc<StorageWorkerPool>,
+    pubsub: Arc<PubSubHub>,
+) -> Result<AiKvServer> {
+    let listener = TcpListener::bind(&cfg.server.bind).await?;
+    let cluster = init_cluster_node(&cfg, &listener, &db, &pubsub).await?;
     let backend: Arc<dyn ExecutionBackend> = Arc::new(ClusterBackend::new(
         Arc::clone(&cluster),
         Arc::clone(&io_pool),

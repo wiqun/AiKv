@@ -105,10 +105,7 @@ pub(crate) enum RpcResponse {
 }
 
 pub(crate) type RpcFuture = Pin<Box<dyn Future<Output = RpcResponse> + Send>>;
-
-pub(crate) trait RpcHandler: Send + Sync + 'static {
-    fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture;
-}
+pub(crate) type RpcDispatchFn = Arc<dyn Fn(RpcRequest) -> RpcFuture + Send + Sync>;
 
 struct PeerCmd {
     payload: Vec<u8>,
@@ -294,18 +291,7 @@ async fn peer_io_loop(
                     None => break,
                 },
             };
-            match establish_conn(target, &peers, connect_timeout, &pending).await {
-                Ok(mut c) => {
-                    if write_cmd_on_conn(&mut c, cmd, &next_id, &pending).await {
-                        conn = Some(c);
-                    } else {
-                        c.reader_task.abort();
-                    }
-                }
-                Err(err) => {
-                    let _ = cmd.tx.send(Err(err));
-                }
-            }
+            conn = open_peer_conn(target, &peers, connect_timeout, &pending, cmd, &next_id).await;
             continue;
         };
 
@@ -325,6 +311,30 @@ async fn peer_io_loop(
         old.reader_task.abort();
     }
     fail_all_pending(&pending, "RPC peer shutting down");
+}
+
+async fn open_peer_conn(
+    target: NodeId,
+    peers: &Arc<RwLock<FxHashMap<NodeId, String>>>,
+    connect_timeout: Duration,
+    pending: &PendingMap,
+    cmd: PeerCmd,
+    next_id: &AtomicU64,
+) -> Option<ActiveConn> {
+    match establish_conn(target, peers, connect_timeout, pending).await {
+        Ok(mut c) => {
+            if write_cmd_on_conn(&mut c, cmd, next_id, pending).await {
+                Some(c)
+            } else {
+                c.reader_task.abort();
+                None
+            }
+        }
+        Err(err) => {
+            let _ = cmd.tx.send(Err(err));
+            None
+        }
+    }
 }
 
 async fn connect_peer(
@@ -359,7 +369,7 @@ pub(crate) struct RpcServer {
 }
 
 impl RpcServer {
-    pub(crate) async fn start(bind_addr: &str, handler: Arc<dyn RpcHandler>) -> Result<Self> {
+    pub(crate) async fn start(bind_addr: &str, handler: RpcDispatchFn) -> Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -396,7 +406,7 @@ impl RpcServer {
 
 async fn serve_rpc_conn(
     stream: TcpStream,
-    handler: Arc<dyn RpcHandler>,
+    handler: RpcDispatchFn,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
@@ -418,7 +428,7 @@ async fn serve_rpc_conn(
                 let h = Arc::clone(&handler);
                 let tx = resp_tx.clone();
                 let fut_opt = match decode_bin::<RpcRequest>(&body) {
-                    Ok(req) => Ok(h.handle(req)),
+                    Ok(req) => Ok(h(req)),
                     Err(e) => Err(RpcResponse::Err(e.to_string())),
                 };
                 tokio::spawn(async move {
@@ -471,10 +481,8 @@ async fn read_frame_with_header<R: AsyncReadExt + Unpin>(
 mod tests {
     use super::*;
 
-    struct EchoPubSubHandler;
-
-    impl RpcHandler for EchoPubSubHandler {
-        fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture {
+    fn echo_handler() -> RpcDispatchFn {
+        Arc::new(|req| {
             Box::pin(async move {
                 match req {
                     RpcRequest::PubSubBroadcast { payload, .. } => {
@@ -490,13 +498,12 @@ mod tests {
                     _ => RpcResponse::Err("unexpected".into()),
                 }
             })
-        }
+        })
     }
 
     #[tokio::test]
     async fn clu_rpc_01_concurrent_large_and_small_frames_no_framing_corruption() {
-        let handler: Arc<dyn RpcHandler> = Arc::new(EchoPubSubHandler);
-        let server = RpcServer::start("127.0.0.1:0", handler)
+        let server = RpcServer::start("127.0.0.1:0", echo_handler())
             .await
             .expect("start rpc server");
         let addr = server.local_addr().to_string();

@@ -23,7 +23,9 @@ pub const COLLECTION_KEY_FORBIDDEN_BYTE: u8 = 0x01;
 /// `BITFIELD` 字节内位序枚举.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitfieldBitOrder {
+    #[cfg_attr(feature = "bitfield-lsb", allow(dead_code))]
     MsbFirst,
+    #[cfg_attr(not(feature = "bitfield-lsb"), allow(dead_code))]
     LsbFirst,
 }
 

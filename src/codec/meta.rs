@@ -1,11 +1,9 @@
 //! `9 B` 定长 `MetaValue` 头编解码, 原地 TTL 改写与 Snowflake `VersionGenerator`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use parking_lot::Mutex;
 
 use crate::codec::key::StreamId;
-use crate::common::{Error, Result};
+use crate::common::{CHUNKED_STRING_SEGMENT_BYTES, Error, INLINE_STRING_THRESHOLD_BYTES, Result};
 
 pub const META_HEADER_SIZE: usize = 9;
 const FLAG_CHUNKED: u8 = 0x10;
@@ -169,71 +167,61 @@ fn encode_inline(out: &mut Vec<u8>, dt: DataType, expire_ms: u64, data: &[u8]) {
 }
 
 fn encode_fixed_words_meta(out: &mut Vec<u8>, meta: &MetaValue) {
-    match meta {
+    let mut b = [0u64; 4];
+    let (dt, chunked, exp, n) = match meta {
         MetaValue::ChunkedString {
             expire_ms,
             version,
             byte_len,
-        } => {
-            encode_words(
-                out,
-                DataType::String,
-                true,
-                *expire_ms,
-                &[*version, *byte_len],
-            );
-        }
+        } => (DataType::String, true, *expire_ms, {
+            b[..2].copy_from_slice(&[*version, *byte_len]);
+            2
+        }),
         MetaValue::ChunkedJson {
             expire_ms,
             version,
             byte_len,
-        } => {
-            encode_words(
-                out,
-                DataType::Json,
-                true,
-                *expire_ms,
-                &[*version, *byte_len],
-            );
-        }
+        } => (DataType::Json, true, *expire_ms, {
+            b[..2].copy_from_slice(&[*version, *byte_len]);
+            2
+        }),
         MetaValue::Hash {
             expire_ms,
             version,
             size,
-        } => {
-            encode_words(out, DataType::Hash, false, *expire_ms, &[*version, *size]);
-        }
+        } => (DataType::Hash, false, *expire_ms, {
+            b[..2].copy_from_slice(&[*version, *size]);
+            2
+        }),
         MetaValue::Set {
             expire_ms,
             version,
             size,
-        } => {
-            encode_words(out, DataType::Set, false, *expire_ms, &[*version, *size]);
-        }
+        } => (DataType::Set, false, *expire_ms, {
+            b[..2].copy_from_slice(&[*version, *size]);
+            2
+        }),
         MetaValue::ZSet {
             expire_ms,
             version,
             size,
-        } => {
-            encode_words(out, DataType::ZSet, false, *expire_ms, &[*version, *size]);
-        }
+        } => (DataType::ZSet, false, *expire_ms, {
+            b[..2].copy_from_slice(&[*version, *size]);
+            2
+        }),
         MetaValue::List {
             expire_ms,
             version,
             size,
             head,
             tail,
-        } => {
-            encode_words(
-                out,
-                DataType::List,
-                false,
-                *expire_ms,
-                &[*version, *size, *head, *tail],
-            );
-        }
-        _ => {}
-    }
+        } => (DataType::List, false, *expire_ms, {
+            b.copy_from_slice(&[*version, *size, *head, *tail]);
+            4
+        }),
+        _ => return,
+    };
+    encode_words(out, dt, chunked, exp, &b[..n]);
 }
 
 fn encode_words(out: &mut Vec<u8>, dt: DataType, chunked: bool, expire_ms: u64, words: &[u64]) {
@@ -352,13 +340,6 @@ impl VersionGenerator {
         })
     }
 
-    pub fn next_version(&self) -> u64 {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        self.next_version_at(now_ms)
-    }
-
     pub fn next_version_at(&self, now_ms: u64) -> u64 {
         const TS_MASK: u64 = (1u64 << 42) - 1;
         let mut guard = self.state.lock();
@@ -377,6 +358,39 @@ impl VersionGenerator {
         let packed = ts_bits | node_bits | seq_bits;
         if packed == 0 { 1 } else { packed }
     }
+}
+
+pub const fn should_promote_chunked(total_len: usize) -> bool {
+    total_len > INLINE_STRING_THRESHOLD_BYTES
+}
+
+pub const fn chunk_index_and_offset(byte_offset: usize) -> (u64, usize) {
+    let idx = (byte_offset / CHUNKED_STRING_SEGMENT_BYTES) as u64;
+    let off = byte_offset % CHUNKED_STRING_SEGMENT_BYTES;
+    (idx, off)
+}
+
+pub fn normalize_slice_bounds(
+    total_len: usize,
+    start: isize,
+    end: isize,
+) -> Option<(usize, usize)> {
+    if total_len == 0 {
+        return None;
+    }
+    let len = total_len as isize;
+    let mut s = if start < 0 { len + start } else { start };
+    let mut e = if end < 0 { len + end } else { end };
+    if s < 0 {
+        s = 0;
+    }
+    if e < 0 || s >= len || s > e {
+        return None;
+    }
+    if e >= len {
+        e = len - 1;
+    }
+    Some((s as usize, e as usize))
 }
 
 #[cfg(test)]
@@ -474,5 +488,23 @@ mod tests {
 
         let v2 = g2.next_version_at(1_700_000_000_100);
         assert!(!seen.contains(&v2));
+    }
+
+    #[test]
+    fn chunk_thresholds_and_slice_bounds() {
+        assert!(!should_promote_chunked(INLINE_STRING_THRESHOLD_BYTES));
+        assert!(should_promote_chunked(INLINE_STRING_THRESHOLD_BYTES + 1));
+
+        assert_eq!(chunk_index_and_offset(0), (0, 0));
+        assert_eq!(
+            chunk_index_and_offset(CHUNKED_STRING_SEGMENT_BYTES + 12),
+            (1, 12)
+        );
+
+        assert_eq!(normalize_slice_bounds(0, 0, -1), None);
+        assert_eq!(normalize_slice_bounds(10, -3, -1), Some((7, 9)));
+        assert_eq!(normalize_slice_bounds(10, -100, 2), Some((0, 2)));
+        assert_eq!(normalize_slice_bounds(10, 5, 3), None);
+        assert_eq!(normalize_slice_bounds(10, 0, 99), Some((0, 9)));
     }
 }

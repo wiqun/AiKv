@@ -120,6 +120,7 @@ impl ScriptCache {
         self.cache_epoch.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.read().len()
     }

@@ -71,12 +71,14 @@ impl SegmentCache {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get_byte(&mut self, view: &dyn StoreView, offset: usize) -> Result<u8> {
         let (seg_idx, seg_off) = chunk_index_and_offset(offset);
         let seg = self.load_segment(view, seg_idx)?;
         Ok(seg[seg_off])
     }
 
+    #[cfg(test)]
     pub fn set_byte(&mut self, view: &dyn StoreView, offset: usize, val: u8) -> Result<()> {
         self.write_range(view, offset, &[val])
     }

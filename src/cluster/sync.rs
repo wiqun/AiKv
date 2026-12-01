@@ -306,10 +306,6 @@ pub(crate) async fn dispatch_rpc(
     migration: &MigrationManager,
     req: RpcRequest,
 ) -> RpcResponse {
-    let req = match migration.dispatch_rpc(req).await {
-        Ok(resp) => return resp,
-        Err(remaining) => *remaining,
-    };
     match req {
         RpcRequest::AppendEntries { group_id, rpc } => match groups.get(&group_id) {
             Some(r) => RpcResponse::AppendEntries(
@@ -347,11 +343,52 @@ pub(crate) async fn dispatch_rpc(
             RpcResponse::PubSubAck(pubsub.publish(&channel, &payload))
         }
         RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(groups, route_store, cmd).await,
-        RpcRequest::ExportSlotRange { .. }
-        | RpcRequest::InstallMigratedSlot { .. }
-        | RpcRequest::CleanupMigratedSlot { .. } => {
-            RpcResponse::Err("unhandled migration RPC".into())
-        }
+        other => dispatch_migration_rpc(migration, other).await,
+    }
+}
+
+async fn dispatch_migration_rpc(migration: &MigrationManager, req: RpcRequest) -> RpcResponse {
+    match req {
+        RpcRequest::ExportSlotRange {
+            group_id,
+            slot_start,
+            slot_end,
+            min_route_version,
+        } => RpcResponse::ExportSlotRange(
+            migration
+                .handle_export_slot_range(group_id, slot_start, slot_end, min_route_version)
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        RpcRequest::InstallMigratedSlot {
+            group_id,
+            migration_version,
+            sst,
+        } => RpcResponse::InstallMigratedSlot(
+            migration
+                .handle_install_migrated_slot(group_id, migration_version, sst)
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        RpcRequest::CleanupMigratedSlot {
+            group_id,
+            slot_start,
+            slot_end,
+            target_group,
+            migration_version,
+        } => RpcResponse::CleanupMigratedSlot(
+            migration
+                .handle_cleanup_migrated_slot(
+                    group_id,
+                    slot_start,
+                    slot_end,
+                    target_group,
+                    migration_version,
+                )
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        _ => RpcResponse::Err("unexpected non-migration RPC".into()),
     }
 }
 

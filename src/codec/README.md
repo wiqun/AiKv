@@ -19,7 +19,7 @@
 
 - 物理键与辅助编码: `SubkeyTag`, `DecodedSubkey`, `StreamId`, `encode_meta_key`, `decode_meta_key`, `encode_subkey_prefix`, `encode_subkey`, `decode_subkey`, `slot_range_bounds`, `prefix_upper_bound`, `encode_sortable_score`, `decode_sortable_score`, `validate_collection_key`, `validate_collection_element`
 - 元数据头与版本: `DataType`, `MetaHeader`, `MetaValue`, `VersionGenerator`, `decode_meta_header`, `patch_expire_ms`, `decode_meta_version`
-- 分块与快照: `should_promote_chunked`, `chunk_index_and_offset`, `chunk_range_for_slice`, `normalize_slice_bounds`, `DumpValue`, `crc64_jones`, `encode_dump`, `decode_dump`
+- 分块与快照: `should_promote_chunked`, `chunk_index_and_offset`, `normalize_slice_bounds`, `DumpValue`, `crc64_jones`, `encode_dump`, `decode_dump`
 
 ## 4. 关联决策与详细契约导航
 

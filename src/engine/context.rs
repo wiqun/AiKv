@@ -1,5 +1,6 @@
 //! 命令执行上下文, 时钟抽象, 惰性过期检查, 自适应 Blob 读写与数字格式化辅助.
 
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,11 +46,13 @@ impl Clock for SystemClock {
 }
 
 /// 可手动推进的确定性测试时钟.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct ManualClock {
     now_ms: AtomicU64,
 }
 
+#[cfg(test)]
 impl ManualClock {
     pub fn new(now_ms: u64) -> Self {
         Self {
@@ -57,15 +60,12 @@ impl ManualClock {
         }
     }
 
-    pub fn set_ms(&self, ms: u64) {
-        self.now_ms.store(ms, Ordering::Relaxed);
-    }
-
     pub fn advance_ms(&self, delta: u64) {
         self.now_ms.fetch_add(delta, Ordering::Relaxed);
     }
 }
 
+#[cfg(test)]
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
         self.now_ms.load(Ordering::Relaxed)

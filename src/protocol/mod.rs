@@ -1,9 +1,11 @@
 //! RESP2 / RESP3 流式增量协议解析与编码组件.
 
-pub mod encoder;
-pub mod parser;
-pub mod types;
+mod encoder;
+mod parser;
+mod types;
 
-pub use encoder::{encode, encode_bytes};
-pub use parser::{ParseLimits, RespParser};
-pub use types::{ProtocolVersion, RespValue};
+pub(crate) use encoder::encode;
+#[cfg(test)]
+pub(crate) use encoder::encode_bytes;
+pub(crate) use parser::{ParseLimits, RespParser};
+pub(crate) use types::{ProtocolVersion, RespValue};

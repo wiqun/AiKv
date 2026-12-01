@@ -325,23 +325,8 @@ impl MigrationManager {
             })
             .await?;
 
-        self.set_phase("exporting");
-        let sst = match self
-            .export_from_source(source_group, c_start, c_end, cutover_ver)
-            .await
-        {
-            Ok(sst) => sst,
-            Err(err) => {
-                self.rollback_stable(c_start, c_end).await;
-                return Err(err);
-            }
-        };
-
-        self.set_phase("installing");
-        if let Err(err) = self.install_to_target(target_group, cutover_ver, sst).await {
-            self.rollback_stable(c_start, c_end).await;
-            return Err(err);
-        }
+        self.export_and_install_chunk(c_start, c_end, source_group, target_group, cutover_ver)
+            .await?;
 
         self.set_phase("committing");
         let commit_ver = self
@@ -357,6 +342,33 @@ impl MigrationManager {
         self.cleanup_source_best_effort(source_group, c_start, c_end, target_group, commit_ver)
             .await;
         Ok(commit_ver)
+    }
+
+    async fn export_and_install_chunk(
+        &self,
+        c_start: u16,
+        c_end: u16,
+        source_group: GroupId,
+        target_group: GroupId,
+        cutover_ver: u64,
+    ) -> Result<()> {
+        self.set_phase("exporting");
+        let sst = match self
+            .export_from_source(source_group, c_start, c_end, cutover_ver)
+            .await
+        {
+            Ok(sst) => sst,
+            Err(err) => {
+                self.rollback_stable(c_start, c_end).await;
+                return Err(err);
+            }
+        };
+        self.set_phase("installing");
+        if let Err(err) = self.install_to_target(target_group, cutover_ver, sst).await {
+            self.rollback_stable(c_start, c_end).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn rollback_stable(&self, slot_start: u16, slot_end: u16) {
@@ -592,51 +604,6 @@ impl MigrationManager {
         .await
         .map_err(|e| Error::Cluster(e.to_string()))?;
         Ok(())
-    }
-
-    pub(crate) async fn dispatch_rpc(
-        &self,
-        req: RpcRequest,
-    ) -> std::result::Result<RpcResponse, Box<RpcRequest>> {
-        match req {
-            RpcRequest::ExportSlotRange {
-                group_id,
-                slot_start,
-                slot_end,
-                min_route_version,
-            } => Ok(RpcResponse::ExportSlotRange(
-                self.handle_export_slot_range(group_id, slot_start, slot_end, min_route_version)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )),
-            RpcRequest::InstallMigratedSlot {
-                group_id,
-                migration_version,
-                sst,
-            } => Ok(RpcResponse::InstallMigratedSlot(
-                self.handle_install_migrated_slot(group_id, migration_version, sst)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )),
-            RpcRequest::CleanupMigratedSlot {
-                group_id,
-                slot_start,
-                slot_end,
-                target_group,
-                migration_version,
-            } => Ok(RpcResponse::CleanupMigratedSlot(
-                self.handle_cleanup_migrated_slot(
-                    group_id,
-                    slot_start,
-                    slot_end,
-                    target_group,
-                    migration_version,
-                )
-                .await
-                .map_err(|e| e.to_string()),
-            )),
-            other => Err(Box::new(other)),
-        }
     }
 
     fn begin_status(&self, s: u16, e: u16, src: GroupId, dst: GroupId) {

@@ -286,28 +286,9 @@ mod tests {
     use super::*;
     use crate::common::{CHUNKED_STRING_SEGMENT_BYTES, is_bitfield_lsb_first};
     use crate::engine::CommandEngine;
-    use crate::storage::StorageOp;
-    use crate::storage::view::tests::MemStoreView;
+    use crate::storage::MemStoreView;
 
-    fn exec(
-        engine: &CommandEngine,
-        base: &MemStoreView,
-        cmd: &str,
-        args: &[&[u8]],
-    ) -> Result<RespValue> {
-        let b_args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
-        let (resp, batch) = engine.execute(base, cmd, &b_args)?;
-        for op in batch.ops() {
-            match op {
-                StorageOp::Put { cf, key, value } => base.insert(*cf, key, value),
-                StorageOp::Delete { cf, key } => {
-                    base.cfs[*cf as usize].write().remove(key);
-                }
-                StorageOp::DeleteRange { .. } => {}
-            }
-        }
-        Ok(resp)
-    }
+    use crate::engine::tests::exec_mem as exec;
 
     #[test]
     fn eng_bit_01_spacetime_bitmap_and_msb_lsb_switch() {

@@ -7,7 +7,7 @@
 - **关闭 `send` feature**: `mlua` 仅启用 `lua51` 与 `vendored`, 确保单个 VM 内采用无锁 `Rc`, 严禁跨线程发送 `Lua` 实例.
 - **专用工作线程**: `ScriptRuntime` 按 `ServerConfig::script_worker_threads` 启动固定数量 OS 线程 (`aikv-lua-{idx}`), 每线程在启动阶段独立初始化 `1` 个 `LuaSandbox` 并通过 `Mutex<VecDeque<WorkerTask>>` + `Condvar` 接收任务.
 - **优雅退出**: `ScriptRuntime` 析构时置位关闭标志, 唤醒全部工作线程并 `join` 回收资源.
-- **同步与异步双入口**: 提供阻塞等待的 `eval` / `evalsha` / `eval_ro` / `evalsha_ro` 及非阻塞回调接口 `submit_eval` / `submit_evalsha`, 便于编排层对接异步运行时而不阻塞网络事件循环.
+- **非阻塞提交入口**: 提供非阻塞回调接口 `submit_eval` / `submit_evalsha` 与 `dispatch_script_command`, 便于编排层对接异步运行时而不阻塞网络事件循环.
 
 ## 2. `LuaSandbox` 强隔离模型
 
