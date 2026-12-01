@@ -44,7 +44,7 @@ struct BfPlan {
     highest_write_bit: u64,
 }
 
-pub(crate) fn cmd_bitfield(
+pub(super) fn cmd_bitfield(
     ctx: &mut ExecCtx<'_, '_>,
     args: &[Bytes],
     readonly: bool,

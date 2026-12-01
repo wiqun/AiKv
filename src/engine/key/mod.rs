@@ -1,0 +1,177 @@
+//! Key 生命周期, `KEYS`/`SCAN` 与通用服务器信息命令实现 (`DUMP`/`RESTORE` 委托至 `dump.rs`).
+
+use bytes::Bytes;
+
+use crate::common::{Error, Result};
+use crate::engine::context::{ExecCtx, bulk_vec};
+use crate::protocol::RespValue;
+
+mod basic;
+mod dump;
+mod scan;
+mod ttl;
+
+pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
+    match cmd {
+        "DEL" | "UNLINK" => basic::cmd_del(ctx, args),
+        "EXISTS" => basic::cmd_exists(ctx, args),
+        "TYPE" => basic::cmd_type(ctx, args),
+        "EXPIRE" => ttl::cmd_expire(ctx, args, false),
+        "EXPIREAT" => ttl::cmd_expire(ctx, args, true),
+        "TTL" => ttl::cmd_ttl(ctx, args, false),
+        "PTTL" => ttl::cmd_ttl(ctx, args, true),
+        "PERSIST" => ttl::cmd_persist(ctx, args),
+        "KEYS" => scan::cmd_keys(ctx, args),
+        "SCAN" => scan::cmd_scan(ctx, args),
+        "DUMP" => dump::cmd_dump(ctx, args),
+        "RESTORE" => dump::cmd_restore(ctx, args),
+        "PING" => basic::cmd_ping(args),
+        "ECHO" => Ok(bulk_vec(args[0].to_vec())),
+        "TIME" => basic::cmd_time(ctx),
+        "DBSIZE" => basic::cmd_dbsize(ctx),
+        "FLUSHDB" | "FLUSHALL" => basic::cmd_flush(ctx),
+        "OBJECT" => basic::cmd_object(ctx, args),
+        _ => Err(Error::UnknownCommand(cmd.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::engine::tests::exec_mem as exec;
+    use crate::engine::{CommandEngine, ManualClock};
+    use crate::storage::MemStoreView;
+
+    #[test]
+    fn eng_key_01_expire_flags_and_manual_clock() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SET", &[b"k", b"v"]).expect("set");
+        assert_eq!(
+            exec(&engine, &base, "EXPIRE", &[b"k", b"10", b"XX"]).expect("xx0"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "EXPIRE", &[b"k", b"10", b"NX"]).expect("nx1"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "EXPIRE", &[b"k", b"5", b"GT"]).expect("gt0"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "EXPIRE", &[b"k", b"20", b"GT"]).expect("gt1"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "PERSIST", &[b"k"]).expect("persist"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "TTL", &[b"k"]).expect("ttl-1"),
+            RespValue::Integer(-1)
+        );
+
+        exec(&engine, &base, "EXPIRE", &[b"k", b"5"]).expect("exp5");
+        clock.advance_ms(5_001);
+        assert_eq!(
+            exec(&engine, &base, "EXISTS", &[b"k"]).expect("ex0"),
+            RespValue::Integer(0)
+        );
+    }
+
+    #[test]
+    fn eng_key_02_dump_restore_and_scan_time_flush() {
+        let clock = Arc::new(ManualClock::new(50_000));
+        let engine = CommandEngine::with_clock(1, clock).expect("engine");
+        let base = MemStoreView::default();
+
+        exec(
+            &engine,
+            &base,
+            "HSET",
+            &[b"src", b"f1", b"v1", b"f2", b"\x00\x01"],
+        )
+        .expect("hset");
+        exec(&engine, &base, "EXPIRE", &[b"src", b"60"]).expect("exp");
+        let RespValue::BulkString(Some(dumped)) =
+            exec(&engine, &base, "DUMP", &[b"src"]).expect("dump")
+        else {
+            panic!("dump bulk");
+        };
+
+        exec(&engine, &base, "RESTORE", &[b"dst", b"60000", &dumped]).expect("restore");
+        assert!(matches!(
+            exec(&engine, &base, "RESTORE", &[b"dst", b"60000", &dumped]),
+            Err(Error::BusyKey)
+        ));
+        assert_eq!(
+            exec(&engine, &base, "HGET", &[b"dst", b"f2"]).expect("hget"),
+            bulk_vec(b"\x00\x01".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "DBSIZE", &[]).expect("dbsize"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "TIME", &[]).expect("time"),
+            RespValue::Array(Some(vec![
+                bulk_vec(b"50".to_vec()),
+                bulk_vec(b"0".to_vec())
+            ]))
+        );
+        let _ = exec(
+            &engine,
+            &base,
+            "SCAN",
+            &[b"0", b"MATCH", b"d*", b"COUNT", b"10"],
+        )
+        .expect("scan");
+        exec(&engine, &base, "FLUSHDB", &[]).expect("flush");
+        assert_eq!(
+            exec(&engine, &base, "DBSIZE", &[]).expect("db0"),
+            RespValue::Integer(0)
+        );
+    }
+
+    #[test]
+    fn object_subcommands_and_lazy_expiry_with_manual_clock() {
+        let clock = Arc::new(ManualClock::new(20_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SET", &[b"ok", b"v", b"EX", b"5"]).expect("set");
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"ENCODING", b"ok"]).expect("enc"),
+            bulk_vec(b"String".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"REFCOUNT", b"ok"]).expect("ref"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"IDLETIME", b"ok"]).expect("idle"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"FREQ", b"ok"]).expect("freq"),
+            RespValue::Integer(0)
+        );
+
+        clock.advance_ms(5_001);
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"ENCODING", b"ok"]).expect("exp enc"),
+            RespValue::BulkString(None)
+        );
+        assert_eq!(
+            exec(&engine, &base, "OBJECT", &[b"REFCOUNT", b"ok"]).expect("exp ref"),
+            RespValue::BulkString(None)
+        );
+        assert!(exec(&engine, &base, "OBJECT", &[b"BOGUS", b"ok"]).is_err());
+        assert!(exec(&engine, &base, "OBJECT", &[b"ENCODING"]).is_err());
+    }
+}

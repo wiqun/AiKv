@@ -1,10 +1,9 @@
-//! Bitmap 类命令实现 (`SETBIT`/`GETBIT`/`BITCOUNT`/`BITPOS`/`BITOP`, `BITFIELD` 委托至 `bitfield.rs`).
+//! Bitmap 位操作命令 (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`).
 
 use bytes::Bytes;
 
 use crate::codec::{DataType, encode_meta_key};
 use crate::common::{Error, Result};
-use crate::engine::bitfield;
 use crate::engine::context::{
     ExecCtx, MAX_PROTO_BULK_LEN, blob_byte_len, load_typed_meta, mutate_string_region, parse_i64,
     read_blob, read_string_slice, write_blob,
@@ -14,19 +13,6 @@ use crate::storage::CfKind;
 
 const ERR_OFFSET: &str = "bit offset is not an integer or out of range";
 
-pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
-    match cmd {
-        "SETBIT" => cmd_setbit(ctx, args),
-        "GETBIT" => cmd_getbit(ctx, args),
-        "BITCOUNT" => cmd_bitcount(ctx, args),
-        "BITPOS" => cmd_bitpos(ctx, args),
-        "BITOP" => cmd_bitop(ctx, args),
-        "BITFIELD" => bitfield::cmd_bitfield(ctx, args, false),
-        "BITFIELD_RO" => bitfield::cmd_bitfield(ctx, args, true),
-        _ => Err(Error::UnknownCommand(cmd.to_string())),
-    }
-}
-
 fn parse_bit_offset(raw: &[u8]) -> Result<u64> {
     let val = parse_i64(raw).map_err(|_| Error::Command(ERR_OFFSET.into()))?;
     if val < 0 || ((val as u64) >> 3) >= MAX_PROTO_BULK_LEN as u64 {
@@ -35,7 +21,7 @@ fn parse_bit_offset(raw: &[u8]) -> Result<u64> {
     Ok(val as u64)
 }
 
-fn cmd_getbit(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+pub(super) fn cmd_getbit(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let offset = parse_bit_offset(&args[1])?;
     let Some(meta) = load_typed_meta(ctx.overlay, &args[0], ctx.now_ms, DataType::String)? else {
         return Ok(RespValue::Integer(0));
@@ -50,7 +36,7 @@ fn cmd_getbit(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     Ok(RespValue::Integer(i64::from(bit)))
 }
 
-fn cmd_setbit(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+pub(super) fn cmd_setbit(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let offset = parse_bit_offset(&args[1])?;
     let bit_val = parse_i64(&args[2])
         .map_err(|_| Error::Command("bit is not an integer or out of range".into()))?;
@@ -86,7 +72,7 @@ fn parse_unit(raw: &[u8]) -> Result<bool> {
     }
 }
 
-fn cmd_bitcount(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+pub(super) fn cmd_bitcount(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let rest = &args[1..];
     if !rest.is_empty() && rest.len() != 2 && rest.len() != 3 {
         return Err(Error::Syntax("syntax error".into()));
@@ -152,7 +138,7 @@ fn count_bits_range(data: &[u8], start_raw: i64, end_raw: i64, is_bit: bool) -> 
     cnt
 }
 
-fn cmd_bitpos(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+pub(super) fn cmd_bitpos(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let target = parse_i64(&args[1])?;
     if target != 0 && target != 1 {
         return Err(Error::Command("The bit argument must be 1 or 0.".into()));
@@ -244,7 +230,7 @@ fn compute_bitop_bytes(op: &str, bufs: &[Vec<u8>], max_len: usize) -> Vec<u8> {
     out
 }
 
-fn cmd_bitop(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+pub(super) fn cmd_bitop(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let op = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     if op == "NOT" && args[2..].len() != 1 {
         return Err(Error::Command(
@@ -279,184 +265,4 @@ fn cmd_bitop(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
         &out,
     )?;
     Ok(RespValue::Integer(max_len as i64))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::common::{CHUNKED_STRING_SEGMENT_BYTES, is_bitfield_lsb_first};
-    use crate::engine::CommandEngine;
-    use crate::storage::MemStoreView;
-
-    use crate::engine::tests::exec_mem as exec;
-
-    #[test]
-    fn eng_bit_01_spacetime_bitmap_and_msb_lsb_switch() {
-        let engine = CommandEngine::new(1).expect("engine");
-        let base = MemStoreView::default();
-
-        let l2_bit = 5u64;
-        let l1_bit = 32 * 8 + l2_bit * (768 * 8) + 17;
-        exec(
-            &engine,
-            &base,
-            "SETBIT",
-            &[b"sp", l2_bit.to_string().as_bytes(), b"1"],
-        )
-        .expect("l2");
-        exec(
-            &engine,
-            &base,
-            "SETBIT",
-            &[b"sp", l1_bit.to_string().as_bytes(), b"1"],
-        )
-        .expect("l1");
-
-        let RespValue::Array(Some(got)) =
-            exec(&engine, &base, "BITFIELD", &[b"sp", b"GET", b"u8", b"0"]).expect("bf")
-        else {
-            panic!("expected array");
-        };
-        let RespValue::Integer(byte0) = got[0] else {
-            panic!("expected int");
-        };
-        if is_bitfield_lsb_first() {
-            assert_eq!((byte0 as u8).reverse_bits(), 0x04);
-        } else {
-            assert_eq!(byte0, 0x04);
-        }
-
-        let seg_start = (32 * 8 + l2_bit * (768 * 8)).to_string();
-        let seg_end = (32 * 8 + l2_bit * (768 * 8) + 768 * 8 - 1).to_string();
-        assert_eq!(
-            exec(
-                &engine,
-                &base,
-                "BITPOS",
-                &[
-                    b"sp",
-                    b"1",
-                    seg_start.as_bytes(),
-                    seg_end.as_bytes(),
-                    b"BIT"
-                ]
-            )
-            .expect("bitpos"),
-            RespValue::Integer(l1_bit as i64)
-        );
-        exec(
-            &engine,
-            &base,
-            "SETBIT",
-            &[b"sp", l1_bit.to_string().as_bytes(), b"0"],
-        )
-        .expect("clear");
-        assert_eq!(
-            exec(
-                &engine,
-                &base,
-                "BITPOS",
-                &[
-                    b"sp",
-                    b"1",
-                    seg_start.as_bytes(),
-                    seg_end.as_bytes(),
-                    b"BIT"
-                ]
-            )
-            .expect("bitpos -1"),
-            RespValue::Integer(-1)
-        );
-    }
-
-    #[test]
-    fn eng_bit_02_overflow_modes_ro_and_ttl_preserve() {
-        let engine = CommandEngine::new(1).expect("engine");
-        let base = MemStoreView::default();
-
-        exec(&engine, &base, "SET", &[b"bf", b"\x00\x00", b"EX", b"60"]).expect("set");
-        let res = exec(
-            &engine,
-            &base,
-            "BITFIELD",
-            &[
-                b"bf",
-                b"OVERFLOW",
-                b"SAT",
-                b"SET",
-                b"u8",
-                b"0",
-                b"300",
-                b"OVERFLOW",
-                b"FAIL",
-                b"INCRBY",
-                b"u8",
-                b"0",
-                b"1",
-                b"OVERFLOW",
-                b"WRAP",
-                b"INCRBY",
-                b"u8",
-                b"0",
-                b"1",
-            ],
-        )
-        .expect("bf ops");
-        assert_eq!(
-            res,
-            RespValue::Array(Some(vec![
-                RespValue::Integer(0),
-                RespValue::BulkString(None),
-                RespValue::Integer(0),
-            ]))
-        );
-        assert!(matches!(
-            exec(
-                &engine,
-                &base,
-                "BITFIELD_RO",
-                &[b"bf", b"SET", b"u8", b"0", b"1"]
-            ),
-            Err(Error::Command(_))
-        ));
-        assert!(matches!(
-            exec(&engine, &base, "TTL", &[b"bf"]).expect("ttl"),
-            RespValue::Integer(t) if t > 0
-        ));
-    }
-
-    #[test]
-    fn eng_bit_03_chunked_bitfield_and_bitop() {
-        let engine = CommandEngine::new(1).expect("engine");
-        let base = MemStoreView::default();
-        let big_bit = ((CHUNKED_STRING_SEGMENT_BYTES * 10) * 8).to_string();
-        exec(
-            &engine,
-            &base,
-            "BITFIELD",
-            &[b"bigbf", b"SET", b"u32", big_bit.as_bytes(), b"987654321"],
-        )
-        .expect("big set");
-        assert_eq!(
-            exec(
-                &engine,
-                &base,
-                "BITFIELD_RO",
-                &[b"bigbf", b"GET", b"u32", big_bit.as_bytes()]
-            )
-            .expect("big get"),
-            RespValue::Array(Some(vec![RespValue::Integer(987654321)]))
-        );
-
-        exec(&engine, &base, "SET", &[b"a", b"\xf0"]).expect("a");
-        exec(&engine, &base, "SET", &[b"b", b"\x0f"]).expect("b");
-        assert_eq!(
-            exec(&engine, &base, "BITOP", &[b"OR", b"c", b"a", b"b"]).expect("or"),
-            RespValue::Integer(1)
-        );
-        assert_eq!(
-            exec(&engine, &base, "GET", &[b"c"]).expect("getc"),
-            RespValue::BulkString(Some(Bytes::from_static(b"\xff")))
-        );
-    }
 }

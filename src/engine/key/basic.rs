@@ -1,0 +1,116 @@
+//! Key 基础命令与通用服务器命令 (`DEL`, `UNLINK`, `EXISTS`, `TYPE`, `PING`, `TIME`, `DBSIZE`, `FLUSH*`, `OBJECT`).
+
+use bytes::Bytes;
+
+use crate::codec::{DataType, decode_meta_header, encode_meta_key};
+use crate::common::{Error, Result};
+use crate::engine::context::{
+    ExecCtx, bulk_vec, is_expired, load_live_meta, meta_data_type, ok_resp,
+};
+use crate::engine::key::scan::collect_live_keys;
+use crate::protocol::RespValue;
+use crate::storage::{CfKind, StoreView};
+
+pub(super) fn cmd_del(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    let mut deleted = 0i64;
+    for key in args {
+        if load_live_meta(ctx.overlay, key, ctx.now_ms)?.is_some() {
+            ctx.overlay.delete(CfKind::Meta, encode_meta_key(key));
+            deleted += 1;
+        }
+    }
+    Ok(RespValue::Integer(deleted))
+}
+
+pub(super) fn cmd_exists(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    let mut count = 0i64;
+    for key in args {
+        if load_live_meta(ctx.overlay, key, ctx.now_ms)?.is_some() {
+            count += 1;
+        }
+    }
+    Ok(RespValue::Integer(count))
+}
+
+pub(super) fn type_str(dt: DataType) -> &'static str {
+    match dt {
+        DataType::String => "string",
+        DataType::Hash => "hash",
+        DataType::Set => "set",
+        DataType::ZSet => "zset",
+        DataType::List => "list",
+        DataType::Stream => "stream",
+        DataType::Json => "ReJSON-RL",
+    }
+}
+
+pub(super) fn cmd_type(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    let label = match load_live_meta(ctx.overlay, &args[0], ctx.now_ms)? {
+        Some(m) => type_str(meta_data_type(&m)),
+        None => "none",
+    };
+    Ok(RespValue::SimpleString(label.into()))
+}
+
+pub(super) fn cmd_ping(args: &[Bytes]) -> Result<RespValue> {
+    if args.is_empty() {
+        Ok(RespValue::SimpleString("PONG".into()))
+    } else if args.len() == 1 {
+        Ok(bulk_vec(args[0].to_vec()))
+    } else {
+        Err(Error::WrongArity("ping".into()))
+    }
+}
+
+pub(super) fn cmd_time(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
+    let (sec, usec) = ctx.engine.clock().now_sec_usec();
+    Ok(RespValue::Array(Some(vec![
+        bulk_vec(sec.to_string().into_bytes()),
+        bulk_vec(usec.to_string().into_bytes()),
+    ])))
+}
+
+pub(super) fn cmd_dbsize(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
+    let keys = collect_live_keys(ctx.overlay, ctx.now_ms, None, None)?;
+    Ok(RespValue::Integer(keys.len() as i64))
+}
+
+pub(super) fn cmd_flush(ctx: &mut ExecCtx<'_, '_>) -> Result<RespValue> {
+    let mut keys = Vec::new();
+    ctx.overlay
+        .scan_range(CfKind::Meta, &[], None, false, &mut |k, _| {
+            keys.push(k.to_vec());
+            Ok(true)
+        })?;
+    for mk in keys {
+        ctx.overlay.delete(CfKind::Meta, mk);
+    }
+    Ok(ok_resp())
+}
+
+pub(super) fn cmd_object(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    if args.len() != 2 {
+        return Err(Error::WrongArity("object".into()));
+    }
+    let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    let is_known = matches!(sub.as_str(), "ENCODING" | "REFCOUNT" | "IDLETIME" | "FREQ");
+    if !is_known {
+        return Err(Error::Command(format!("Unknown OBJECT subcommand '{sub}'")));
+    }
+    let mk = encode_meta_key(&args[1]);
+    let Some(raw) = ctx.overlay.get_pinned(CfKind::Meta, &mk)? else {
+        return Ok(RespValue::BulkString(None));
+    };
+    let hdr = decode_meta_header(&raw)?;
+    if is_expired(hdr.expire_ms, ctx.now_ms) {
+        return Ok(RespValue::BulkString(None));
+    }
+    match sub.as_str() {
+        "ENCODING" => Ok(RespValue::BulkString(Some(Bytes::from(format!(
+            "{:?}",
+            hdr.data_type
+        ))))),
+        "REFCOUNT" => Ok(RespValue::Integer(1)),
+        _ => Ok(RespValue::Integer(0)),
+    }
+}
