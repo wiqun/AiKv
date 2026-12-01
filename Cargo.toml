@@ -1,10 +1,12 @@
 [package]
 name = "aikv"
-version = "0.1.0"
+version = "2.0.0-rc.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Redis RESP2/RESP3 compatible persistent KV server powered by AiDb"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/wiqun/AiKv"
+readme = "README.md"
 
 [features]
 default = []

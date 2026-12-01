@@ -1,9 +1,9 @@
 [project]
 name = "aikv-blackbox"
-version = "0.1.0"
+version = "2.0.0-rc.1"
 description = "Independent external blackbox test suite for AiKv / Redis-compatible KV servers"
 readme = "README.md"
-requires-python = ">=3.15"
+requires-python = ">=3.12"
 dependencies = [
     "redis>=5.0.3",
     "pytest>=8.1.1",
@@ -28,4 +28,8 @@ markers = [
     "cluster_only: 仅在集群模式下执行的场景",
     "streams: Redis Streams 协议契约场景",
     "pubsub: 轻量 Pub/Sub 广播场景",
+    "core: 基础 RESP2/RESP3 协议与数据类型核心契约场景",
+    "resilience: 独占隔离容错与稳定性黑盒场景",
+    "fault: 外部物理故障注入场景",
+    "sim: 高并发随机状态机模拟场景",
 ]
