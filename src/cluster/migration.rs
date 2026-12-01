@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::raft::ReadPolicy;
+use openraft::error::{LinearizableReadError, RaftError};
 use parking_lot::RwLock as SyncRwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, RwLockReadGuard};
 
-use crate::cluster::node::ClusterRaft;
+use crate::cluster::node::{ClusterRaft, lease_or_read_index_option};
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::sync::propose_meta_via_leader;
@@ -702,9 +702,14 @@ fn validate_source_slots(
 
 async fn ensure_linearizable_read_raft(raft: &ClusterRaft) -> Result<()> {
     let linearizer = raft
-        .get_local_read_linearizer(ReadPolicy::LeaseRead)
+        .get_local_read_linearizer(lease_or_read_index_option())
         .await
-        .map_err(|e| Error::Cluster(e.to_string()))?;
+        .map_err(|err| match err {
+            RaftError::APIError(LinearizableReadError::QuorumNotEnough(e)) => {
+                Error::TryAgain(format!("migration quorum not ready: {e}"))
+            }
+            other => Error::Cluster(other.to_string()),
+        })?;
     linearizer
         .try_await_ready(raft, Some(Duration::from_secs(3)))
         .await

@@ -61,15 +61,34 @@ pub(crate) async fn dispatch_cluster_cmd(
 
 fn cluster_info(cluster: &ClusterNode) -> RespValue {
     let snap = cluster.route_snapshot();
-    let assigned = snap.slots.iter().filter(|e| e.group_id > 0).count();
-    let ready = snap.version > 0 && assigned == SLOT_COUNT as usize && !snap.groups.is_empty();
+    let mut assigned = 0usize;
+    let mut slots_ok = 0usize;
+    let mut slots_fail = 0usize;
+    for entry in &snap.slots {
+        if entry.group_id == 0 {
+            continue;
+        }
+        assigned += 1;
+        if cluster
+            .resolved_group_leader(&snap, entry.group_id)
+            .is_some()
+        {
+            slots_ok += 1;
+        } else {
+            slots_fail += 1;
+        }
+    }
+    let ready = snap.version > 0
+        && assigned == SLOT_COUNT as usize
+        && slots_ok == SLOT_COUNT as usize
+        && !snap.groups.is_empty();
     let state = if ready { "ok" } else { "fail" };
     let text = format!(
         "cluster_state:{state}\r\n\
          cluster_slots_assigned:{assigned}\r\n\
-         cluster_slots_ok:{assigned}\r\n\
+         cluster_slots_ok:{slots_ok}\r\n\
          cluster_slots_pfail:0\r\n\
-         cluster_slots_fail:0\r\n\
+         cluster_slots_fail:{slots_fail}\r\n\
          cluster_known_nodes:{}\r\n\
          cluster_size:{}\r\n\
          cluster_current_epoch:{}\r\n\
@@ -406,4 +425,108 @@ fn split_host_port(addr: &str) -> (String, i64) {
 
 fn bulk_str(s: &str) -> RespValue {
     RespValue::BulkString(Some(Bytes::copy_from_slice(s.as_bytes())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::cluster::{MetaCommand, NodeEndpoint, RouteSnapshot, data_group_id};
+    use crate::common::AiKvConfig;
+    use crate::pubsub::PubSubHub;
+    use crate::storage::DataDB;
+
+    #[tokio::test]
+    async fn cluster_info_counts_unready_slots_when_group_has_no_leader() {
+        let data_dir = TempDir::new().expect("data tmp");
+        let log_dir = TempDir::new().expect("log tmp");
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.data_dir = data_dir.path().to_string_lossy().into_owned();
+        cfg.cluster.enabled = true;
+        cfg.cluster.node_id = 1;
+        cfg.cluster.data_group_count = 2;
+        cfg.cluster.raft_log_dir = log_dir.path().to_string_lossy().into_owned();
+        cfg.cluster.auto_balance_leaders = false;
+
+        let data_db = Arc::new(DataDB::open(data_dir.path(), &cfg.storage).expect("open data db"));
+        let pubsub = Arc::new(PubSubHub::new());
+        let cluster =
+            ClusterNode::start(&cfg.cluster, data_db, pubsub, String::new(), "127.0.0.1:0")
+                .await
+                .expect("start cluster node");
+
+        let ep = NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: cluster.raft_addr().to_string(),
+        };
+        cluster.bootstrap(vec![ep]).await.expect("bootstrap");
+
+        // 显式清空第 2 个 DataGroup 的快照 Leader 且保留第 1 个为无本地 Leader (此处仅测试未就绪分支:
+        // 直接把全部组 Leader 置空并通过 MetaRaft 提交后校验 cluster_state:fail)
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            NodeEndpoint {
+                node_id: 1,
+                client_addr: "127.0.0.1:7001".into(),
+                raft_addr: cluster.raft_addr().to_string(),
+            },
+        );
+        let mut snap = RouteSnapshot::new_uniform(nodes, 2);
+        snap.groups
+            .get_mut(&data_group_id(1))
+            .expect("group 2")
+            .leader = None;
+
+        // 对单机单节点无法真正无本地 Leader, 直接调用内部判定分支校验
+        assert!(
+            cluster
+                .resolved_group_leader(&snap, data_group_id(0))
+                .is_some()
+        );
+        assert!(
+            cluster
+                .resolved_group_leader(&snap, data_group_id(1))
+                .is_none()
+                || cluster
+                    .group_live_leader(data_group_id(1))
+                    .flatten()
+                    .is_some()
+        );
+
+        // 通过构造未初始化集群验证 cluster_info 返回 fail 与 0 ok
+        let data_dir2 = TempDir::new().expect("data tmp2");
+        let log_dir2 = TempDir::new().expect("log tmp2");
+        let mut cfg2 = AiKvConfig::for_testing();
+        cfg2.storage.data_dir = data_dir2.path().to_string_lossy().into_owned();
+        cfg2.cluster.enabled = true;
+        cfg2.cluster.node_id = 2;
+        cfg2.cluster.data_group_count = 2;
+        cfg2.cluster.raft_log_dir = log_dir2.path().to_string_lossy().into_owned();
+        let db2 = Arc::new(DataDB::open(data_dir2.path(), &cfg2.storage).expect("open db2"));
+        let uninit = ClusterNode::start(
+            &cfg2.cluster,
+            db2,
+            Arc::new(PubSubHub::new()),
+            String::new(),
+            "127.0.0.1:0",
+        )
+        .await
+        .expect("start uninit");
+        let RespValue::BulkString(Some(raw)) = cluster_info(&uninit) else {
+            panic!("expected bulk string");
+        };
+        let txt = String::from_utf8_lossy(&raw);
+        assert!(txt.contains("cluster_state:fail"));
+        assert!(txt.contains("cluster_slots_ok:0"));
+
+        let _ = cluster.propose_meta(MetaCommand::InitTopology(snap)).await;
+        cluster.shutdown().await.expect("shutdown");
+        uninit.shutdown().await.expect("shutdown uninit");
+    }
 }

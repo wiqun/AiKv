@@ -15,7 +15,7 @@
 - **`ClusterTypeConfig`**: 关闭 `openraft` `runtime-stats` 与 `clap` feature, 仅保留 `tokio-rt` + `serde`; `RaftPayload` 承载 `Meta(MetaCommand)` 与单次编码 `DataBatch(Vec<u8>)`.
 - **`MetaStateMachine` (`group_id = 0`)**: 将权威 `RouteSnapshot` 持久化至 `DataDB` `RaftMetaCF` (`b"meta:0:state"`), 每批提交同步更新 `RouteStore`.
 - **`DataStateMachine` (`group_id = 1..=N`)**: 流式消费 `apply()` 全部在途条目, 合并全部 `StorageBatch` 并附加 `RaftMetaCF` 位点键后执行单次跨 CF `DataDB::apply_batch`, 随后唤醒全部 `EntryResponder`.
-- **并发与线性读**: 直接利用 `OpenRaft` 原生批处理与流式消费 (零 `in-flight = 1` 瓶颈); 启用 `enable_local_lease_read = Some(true)`, 通过 `get_local_read_linearizer(ReadPolicy::LeaseRead)` 实现快速本地线性读.
+- **并发与线性读**: 直接利用 `OpenRaft` 原生批处理与流式消费 (零 `in-flight = 1` 瓶颈); 启用 `enable_local_lease_read = Some(true)`, 通过 `get_local_read_linearizer` 配置 `LeaseRead` 优先并在租约缺失或过期时自动广播心跳回退 `ReadIndex` (`LinearizerOption::new(None, true)`).
 
 ## 3. 在线安全 `Slot` 区间 `Snapshot`
 

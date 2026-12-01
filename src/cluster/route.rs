@@ -122,6 +122,16 @@ impl RouteSnapshot {
         self.nodes.get(&leader_id)
     }
 
+    fn resolve_group_leader<FLeader>(&self, gid: GroupId, live_leader: &FLeader) -> Option<NodeId>
+    where
+        FLeader: Fn(GroupId) -> Option<Option<NodeId>>,
+    {
+        match live_leader(gid) {
+            Some(live) => live,
+            None => self.groups.get(&gid).and_then(|g| g.leader),
+        }
+    }
+
     /// 校验本地节点对目标 `Slot` 的服务资格与重定向语义 (`MOVED`/`ASK`/`TRYAGAIN`/`CLUSTERDOWN`).
     pub(crate) fn authorize_slot_with<FLeader, FRole>(
         &self,
@@ -131,7 +141,7 @@ impl RouteSnapshot {
         is_local_leader: FRole,
     ) -> Result<GroupId>
     where
-        FLeader: Fn(GroupId) -> Option<NodeId>,
+        FLeader: Fn(GroupId) -> Option<Option<NodeId>>,
         FRole: Fn(GroupId) -> bool,
     {
         if self.version == 0 {
@@ -155,7 +165,7 @@ impl RouteSnapshot {
         if !query.is_write && query.readonly_conn && topo.members.contains(&local_node) {
             return Ok(target_gid);
         }
-        let lid = live_leader(target_gid).or(topo.leader);
+        let lid = self.resolve_group_leader(target_gid, &live_leader);
         Err(self.moved_or_tryagain(
             local_node,
             query.slot,
@@ -173,11 +183,10 @@ impl RouteSnapshot {
         is_local_leader: &FRole,
     ) -> Result<GroupId>
     where
-        FLeader: Fn(GroupId) -> Option<NodeId>,
+        FLeader: Fn(GroupId) -> Option<Option<NodeId>>,
         FRole: Fn(GroupId) -> bool,
     {
-        let resolve_leader =
-            |gid| live_leader(gid).or_else(|| self.groups.get(&gid).and_then(|g| g.leader));
+        let resolve_leader = |gid| self.resolve_group_leader(gid, live_leader);
         match entry.state {
             SlotState::Stable => Ok(entry.group_id),
             SlotState::Migrating { target_group } if query.asking => {
@@ -523,6 +532,38 @@ mod tests {
         assert!(matches!(
             snap.route_slot_for_test(1, 10, true, false, false),
             Err(Error::TryAgain(_))
+        ));
+    }
+
+    #[test]
+    fn hosted_group_mid_election_returns_tryagain_instead_of_stale_moved() {
+        let mut nodes = BTreeMap::new();
+        for id in 1..=3 {
+            nodes.insert(
+                id,
+                NodeEndpoint {
+                    node_id: id,
+                    client_addr: format!("127.0.0.1:{}", 7000 + id),
+                    raft_addr: format!("127.0.0.1:{}", 17000 + id),
+                },
+            );
+        }
+        let snap = RouteSnapshot::new_uniform(nodes, 1);
+        let query = SlotAccess {
+            slot: 0,
+            is_write: true,
+            asking: false,
+            readonly_conn: false,
+        };
+        // 本地节点 2 承载该组且正处于选主中 (Some(None)), 不得回退快照中的旧 Leader 1
+        assert!(matches!(
+            snap.authorize_slot_with(2, query, |_| Some(None), |_| false),
+            Err(Error::TryAgain(_))
+        ));
+        // 本地节点 2 未承载该组 (None) 时, 按快照返回指向节点 1 的 MOVED
+        assert!(matches!(
+            snap.authorize_slot_with(2, query, |_| None, |_| false),
+            Err(Error::Moved { slot: 0, ref addr }) if addr == "127.0.0.1:7001"
         ));
     }
 }

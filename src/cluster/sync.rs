@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use openraft::Snapshot;
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::error::{
+    ClientWriteError, ForwardReason, ForwardToLeader, LinearizableReadError, RaftError,
+};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::watch;
@@ -157,6 +159,11 @@ pub(crate) async fn propose_meta_via_leader(
             RaftResponse::Ok => Ok(route_store.load().version),
         },
         Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
+            if fwd.reason != ForwardReason::NotLeader {
+                return Err(Error::TryAgain(
+                    "MetaRaft leadership transfer in progress".into(),
+                ));
+            }
             let Some(leader_id) = fwd.leader_id.filter(|&id| id != node_id) else {
                 return Err(Error::TryAgain(
                     "MetaRaft leader election in progress".into(),
@@ -187,7 +194,7 @@ pub(crate) fn map_raft_write_err_for_slot(
     err: RaftError<ClusterTypeConfig, ClientWriteError<ClusterTypeConfig>>,
 ) -> Error {
     if let RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)) = err {
-        return forward_to_slot_err(route_store, local_node, slot, fwd.leader_id);
+        return forward_to_slot_err(route_store, local_node, slot, &fwd);
     }
     Error::Cluster(err.to_string())
 }
@@ -198,24 +205,35 @@ pub(crate) fn map_raft_read_err_for_slot(
     slot: u16,
     err: RaftError<ClusterTypeConfig, LinearizableReadError<ClusterTypeConfig>>,
 ) -> Error {
-    if let RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) = err {
-        return forward_to_slot_err(route_store, local_node, slot, fwd.leader_id);
+    match err {
+        RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) => {
+            forward_to_slot_err(route_store, local_node, slot, &fwd)
+        }
+        RaftError::APIError(LinearizableReadError::QuorumNotEnough(e)) => {
+            Error::TryAgain(format!("slot {slot} quorum not ready: {e}"))
+        }
+        other => Error::Cluster(other.to_string()),
     }
-    Error::Cluster(err.to_string())
 }
 
 fn forward_to_slot_err(
     route_store: &RouteStore,
     local_node: NodeId,
     slot: u16,
-    leader_id: Option<NodeId>,
+    fwd: &ForwardToLeader<ClusterTypeConfig>,
 ) -> Error {
-    route_store.load().moved_or_tryagain(
-        local_node,
-        slot,
-        leader_id,
-        "group leader election in progress",
-    )
+    match fwd.reason {
+        ForwardReason::LeadershipTransfer => {
+            Error::TryAgain(format!("slot {slot} leadership transfer in progress"))
+        }
+        ForwardReason::LeaseExpired => Error::TryAgain(format!("slot {slot} leader lease expired")),
+        ForwardReason::NotLeader => route_store.load().moved_or_tryagain(
+            local_node,
+            slot,
+            fwd.leader_id,
+            "group leader election in progress",
+        ),
+    }
 }
 
 async fn dispatch_append_batch(
@@ -334,5 +352,95 @@ pub(crate) async fn dispatch_rpc(
         | RpcRequest::CleanupMigratedSlot { .. } => {
             RpcResponse::Err("unhandled migration RPC".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use openraft::errors::QuorumNotEnough;
+
+    use super::*;
+
+    #[test]
+    fn map_raft_read_err_maps_quorum_not_enough_to_try_again() {
+        let store = RouteStore::new(RouteSnapshot::new_empty());
+        let err = RaftError::APIError(LinearizableReadError::QuorumNotEnough(QuorumNotEnough {
+            cluster: "[{1, 2, 3}]".into(),
+            got: BTreeSet::from([2]),
+        }));
+        let mapped = map_raft_read_err_for_slot(&store, 2, 42, err);
+        assert!(matches!(mapped, Error::TryAgain(_)));
+    }
+
+    #[test]
+    fn map_raft_forward_reason_distinguishes_transfer_and_not_leader() {
+        let mut nodes = BTreeMap::new();
+        for id in 1..=2 {
+            nodes.insert(
+                id,
+                NodeEndpoint {
+                    node_id: id,
+                    client_addr: format!("127.0.0.1:{}", 7000 + id),
+                    raft_addr: format!("127.0.0.1:{}", 17000 + id),
+                },
+            );
+        }
+        let store = RouteStore::new(RouteSnapshot::new_uniform(nodes, 1));
+
+        let transfer_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::LeadershipTransfer,
+        };
+        assert!(matches!(
+            map_raft_write_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(ClientWriteError::ForwardToLeader(transfer_fwd.clone())),
+            ),
+            Error::TryAgain(_)
+        ));
+        assert!(matches!(
+            map_raft_read_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(transfer_fwd)),
+            ),
+            Error::TryAgain(_)
+        ));
+
+        let lease_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::LeaseExpired,
+        };
+        assert!(matches!(
+            map_raft_read_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(lease_fwd)),
+            ),
+            Error::TryAgain(_)
+        ));
+
+        let not_leader_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::NotLeader,
+        };
+        assert!(matches!(
+            map_raft_write_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(ClientWriteError::ForwardToLeader(not_leader_fwd)),
+            ),
+            Error::Moved { slot: 42, ref addr } if addr == "127.0.0.1:7002"
+        ));
     }
 }

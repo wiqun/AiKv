@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::raft::ReadPolicy;
 use openraft::vote::RaftLeaderId;
-use openraft::{BasicNode, Config, ServerState as RaftServerState, SnapshotPolicy};
+use openraft::{
+    BasicNode, Config, LinearizerOption, ServerState as RaftServerState, SnapshotPolicy,
+};
 use parking_lot::RwLock as SyncRwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -302,7 +303,7 @@ impl ClusterNode {
         self.route_store.load().authorize_slot_with(
             self.node_id,
             query,
-            |gid| self.group_current_leader(gid),
+            |gid| self.group_live_leader(gid),
             |gid| self.group_role(gid) == GroupRole::Leader,
         )
     }
@@ -321,7 +322,7 @@ impl ClusterNode {
                 return Err(self.ask_or_tryagain_for_slot(slot, target_group));
             }
             if entry.group_id != group_id {
-                let lid = snap.groups.get(&entry.group_id).and_then(|g| g.leader);
+                let lid = self.resolved_group_leader(&snap, entry.group_id);
                 return Err(self.not_leader_err_for_slot(slot, lid));
             }
         }
@@ -354,9 +355,7 @@ impl ClusterNode {
 
     fn ask_or_tryagain_for_slot(&self, slot: u16, target_group: GroupId) -> Error {
         let snap = self.route_store.load();
-        let lid = self
-            .group_current_leader(target_group)
-            .or_else(|| snap.groups.get(&target_group).and_then(|g| g.leader));
+        let lid = self.resolved_group_leader(&snap, target_group);
         snap.ask_or_tryagain(
             self.node_id,
             slot,
@@ -390,14 +389,14 @@ impl ClusterNode {
         )
     }
 
-    /// 基于 `OpenRaft 0.10.2` `LeaseRead` 确保本地线性一致读.
+    /// 基于 `OpenRaft 0.10.2` `LeaseRead` 优先并允许在租约缺失/过期时回退 `ReadIndex` 广播心跳.
     pub async fn ensure_linearizable_read(&self, group_id: GroupId) -> Result<()> {
         let raft = self
             .groups
             .get(&group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let linearizer = raft
-            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .get_local_read_linearizer(lease_or_read_index_option())
             .await
             .map_err(raft_err)?;
         linearizer
@@ -408,7 +407,7 @@ impl ClusterNode {
         Ok(())
     }
 
-    /// 面向客户端 `Slot` 的线性一致读校验, 自动映射 `ForwardToLeader` 为 `MOVED`/`TRYAGAIN`.
+    /// 面向客户端 `Slot` 的线性一致读校验, 自动映射 `ForwardToLeader` 与 `QuorumNotEnough` 为 `MOVED`/`TRYAGAIN`.
     pub async fn ensure_linearizable_read_for_slot(
         &self,
         slot: u16,
@@ -419,7 +418,7 @@ impl ClusterNode {
             .get(&group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let linearizer = raft
-            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .get_local_read_linearizer(lease_or_read_index_option())
             .await
             .map_err(|err| {
                 map_raft_read_err_for_slot(&self.route_store, self.node_id, slot, err)
@@ -484,6 +483,21 @@ impl ClusterNode {
         raft.metrics().borrow_watched().current_leader
     }
 
+    /// 查询本地是否承载指定共识组及其当前实时 Leader (`None` = 未承载该组).
+    pub fn group_live_leader(&self, group_id: GroupId) -> Option<Option<NodeId>> {
+        let raft = self.groups.get(&group_id)?;
+        Some(raft.metrics().borrow_watched().current_leader)
+    }
+
+    /// 优先采用本节点承载组的实时已提交 Leader (`Some(None)` 表示选主中, 不回退过期快照),
+    /// 仅当本节点未承载该组时回退 `RouteSnapshot`.
+    pub fn resolved_group_leader(&self, snap: &RouteSnapshot, group_id: GroupId) -> Option<NodeId> {
+        match self.group_live_leader(group_id) {
+            Some(live) => live,
+            None => snap.groups.get(&group_id).and_then(|g| g.leader),
+        }
+    }
+
     pub fn data_db(&self) -> &Arc<DataDB> {
         &self.data_db
     }
@@ -523,6 +537,22 @@ impl ClusterNode {
         res.current_leader
     }
 
+    #[cfg(test)]
+    pub(crate) async fn transfer_group_leader(
+        &self,
+        group_id: GroupId,
+        target: NodeId,
+    ) -> Result<()> {
+        let raft = self
+            .groups
+            .get(&group_id)
+            .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
+        raft.trigger()
+            .transfer_leader(target)
+            .await
+            .map_err(raft_err)
+    }
+
     pub async fn stop(&self) -> Result<()> {
         let Some(rt) = self.runtime.lock().await.take() else {
             return Ok(());
@@ -546,6 +576,10 @@ impl ClusterNode {
     pub async fn shutdown(self) -> Result<()> {
         self.stop().await
     }
+}
+
+pub(crate) fn lease_or_read_index_option() -> LinearizerOption {
+    LinearizerOption::new(None, true).with_wait_timeout(Duration::from_secs(2))
 }
 
 fn build_raft_config(cfg: &ClusterConfig, snapshot_logs: u64) -> Result<Arc<Config>> {
