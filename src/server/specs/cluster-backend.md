@@ -11,7 +11,7 @@
   - 连接执行 `READONLY` 后允许在目标 `DataGroup` 的存活副本节点读取本地 `DataDB` 一致快照; `READWRITE` 恢复仅 Leader 可读;
   - `SlotState::Migrating` / `CuttingOver` / `Importing` 结合连接 `ASKING` 标志遵循 `ASK` 重定向语义.
 - **线性一致读与持锁写提交 (`ADR-0005`)**:
-  - Leader 读请求与写命令执行前均调用 `ensure_linearizable_read_for_slot` (基于 `LeaseRead`, 租约失效自动回退 `ReadIndex`), 防止切主后读取陈旧本地快照;
+  - Leader 读请求执行前调用 `ensure_linearizable_read_for_slot` (基于 `LeaseRead`, 租约失效自动回退 `ReadIndex`), 防止切主后读取陈旧本地快照; 写命令先执行本地当前任期已应用状态快速校验, 仅在刚切主尚未应用当前任期日志时回退 `ensure_linearizable_read_for_slot`;
   - 写命令与 `EVAL`/`EVALSHA` 在 `SlotLock` / `KeyLock` 保护下生成 `StorageBatch` 并通过 `propose_data_batch_for_slot` 提交至所属 `DataGroup`, 共识落盘返回后才释放写锁;
   - 若 `openraft` 在极短切主瞬间返回 `ForwardToLeader`, 统一映射为 `Error::Moved { slot, addr }` 或 `Error::TryAgain(...)` 供客户端自动刷新路由重试.
 - **后台 Leader 同步与全节点 `Pub/Sub`**:

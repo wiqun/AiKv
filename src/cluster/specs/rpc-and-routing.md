@@ -10,9 +10,9 @@
 
 ## 2. 通道隔离 `RpcTransport` 与 `AppendBatcher`
 
-- **轻量二进制帧**: `[len:4B BE][req_id:8B BE][postcard_body]` 运行在原生 `tokio` TCP 长连接之上, 单帧上限 `64 MiB`, 支持并发请求多路复用与断连自动重连.
-- **三通道防队头阻塞**: 按 `(NodeId, ChannelKind)` 隔离 `Replication`, `Heartbeat` 与 `Snapshot` 连接, 分别对应 `RaftNetworkFactory::new_client`, `new_heartbeat_client` 与 `new_snapshot_client`.
-- **心跳合批 (`AppendBatcher`)**: 关闭组内独立定时心跳 (`enable_heartbeat = false`), 节点级统一定时器触发全组心跳并经 `AppendBatcher` 按 `1 ms` 窗口合并为单条 `RpcRequest::AppendBatch`, 消除 MultiRaft 心跳风暴.
+- **全双工轻量二进制帧**: `[len:4B BE][req_id:8B BE][postcard_body]` 运行在原生 `tokio` TCP 全双工分离读写连接之上, 单帧整包写入, 上限 `64 MiB`, 避免并发取消导致帧错位并支持断连自动重连.
+- **三通道防队头阻塞与流水线复制**: 按 `(NodeId, ChannelKind)` 隔离 `Replication`, `Heartbeat` 与 `Snapshot` 连接; 复制通道通过 `stream_append` 支持有界并发流水线 (`16` in-flight), 服务端按 `DataGroup` 保序消费.
+- **心跳合批 (`AppendBatcher`)**: 关闭组内独立定时心跳 (`enable_heartbeat = false`), 节点级统一定时器触发全组心跳并经 `AppendBatcher` 按 `1 ms` 窗口合并为单条 `RpcRequest::AppendBatch`, 服务端并发分发各组心跳请求, 消除 MultiRaft 心跳风暴.
 - **集群 `Pub/Sub` 广播**: `ClusterNode::publish_cluster_pubsub` 先本地投递 `PubSubHub`, 并通过 `RpcTransport` 并发广播 `RpcRequest::PubSubBroadcast` 至集群其余节点.
 
 对应组件白盒测试见 [rpc-and-routing-test.md](./rpc-and-routing-test.md).

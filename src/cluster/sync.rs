@@ -7,7 +7,7 @@ use std::time::Duration;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::watch;
 
 use crate::cluster::node::ClusterRaft;
@@ -22,6 +22,7 @@ use crate::common::{Error, Result};
 pub(crate) struct SyncCtx {
     pub(crate) node_id: NodeId,
     pub(crate) data_group_count: u16,
+    pub(crate) auto_balance_leaders: bool,
     pub(crate) groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
     pub(crate) route_store: RouteStore,
     pub(crate) rpc_pool: Arc<RpcClientPool>,
@@ -30,17 +31,21 @@ pub(crate) struct SyncCtx {
 
 pub(crate) async fn leader_sync_loop(ctx: SyncCtx, mut shutdown_rx: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let mut balanced: FxHashSet<GroupId> = FxHashSet::default();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            _ = ticker.tick() => sync_once(&ctx).await,
+            _ = ticker.tick() => sync_once(&ctx, &mut balanced).await,
         }
     }
 }
 
-async fn sync_once(ctx: &SyncCtx) {
+async fn sync_once(ctx: &SyncCtx, balanced: &mut FxHashSet<GroupId>) {
     maybe_init_topology(ctx).await;
     sync_group_leaders(ctx).await;
+    if ctx.auto_balance_leaders {
+        maybe_balance_group_leaders(ctx, balanced).await;
+    }
 }
 
 async fn maybe_init_topology(ctx: &SyncCtx) {
@@ -98,6 +103,37 @@ async fn sync_group_leaders(ctx: &SyncCtx) {
             },
         )
         .await;
+    }
+}
+
+async fn maybe_balance_group_leaders(ctx: &SyncCtx, balanced: &mut FxHashSet<GroupId>) {
+    let snap = ctx.route_store.load();
+    if snap.version == 0 || snap.nodes.len() <= 1 {
+        return;
+    }
+    let node_ids: Vec<NodeId> = snap.nodes.keys().copied().collect();
+    for idx in 0..ctx.data_group_count {
+        let gid = data_group_id(idx);
+        if balanced.contains(&gid) {
+            continue;
+        }
+        let Some(raft) = ctx.groups.get(&gid) else {
+            continue;
+        };
+        let m = raft.metrics().borrow_watched().clone();
+        if m.state != openraft::ServerState::Leader || m.last_applied.is_none() {
+            continue;
+        }
+        let target = node_ids[(idx as usize) % node_ids.len()];
+        balanced.insert(gid);
+        if target != ctx.node_id
+            && snap
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.members.contains(&target))
+        {
+            let _ = raft.trigger().transfer_leader(target).await;
+        }
     }
 }
 

@@ -6,7 +6,8 @@
 
 - **物理资源隔离**: `RaftLogDB::open` 独立分配小配额 `BlockCache` (`ClusterConfig::raft_block_cache_bytes`) 与 `WriteBufferManager` (`ClusterConfig::raft_write_buffer_bytes`), 仅按需共享 `DataDB` 的 `TableCache`, 彻底防止业务 `WriteStall` 传导至共识日志刷盘.
 - **单默认列族与键值布局**: 采用 `[group_id: 8B BE][tag: 1B][opt index: 8B BE]` 划分全部共识组元数据与日志 (`TAG_VOTE = 0x01`, `TAG_PURGED = 0x02`, `TAG_COMMITTED = 0x03`, `TAG_ENTRY = 0x10`).
-- **异步攒批刷盘**: `GroupLogStore::append` 以 `sync = false` 写入内存表并将 `IOFlushed` 回调入队至专用 OS 线程 `LogSyncWriter`; `LogSyncWriter` 批量拉取回调后执行单次 `DB::sync_wal()` 统一回传 `io_completed(Ok(()))`, 合并跨组 `fdatasync` 且不阻塞共识循环.
+- **单线程合批落盘与热尾缓存**: `RaftLogDB` 为每个 `DataGroup` 维护有界内存热尾缓存, 并由专用 OS 线程顺序消费写队列, 将并发跨组 `append` 与 `save_committed` 合并为单次 `WriteBatch` 落盘后再统一触发 `IOFlushed` 回调; `save_vote`, `truncate_after` 与 `purge` 作为严格 FIFO 屏障执行.
+- **快照阈值与初始均衡**: 通过 `ClusterConfig` 配置 `snapshot_logs_threshold` (默认 `10_000`) 与 `auto_balance_leaders`, 支持按节点均匀迁移初始 `DataGroup` Leader.
 - **连续性不变量**: `save_vote`, `truncate_after` (逆序删尾部) 与 `purge` (先落盘 `last_purged_log_id` 再删旧区间) 均保证日志严禁出现空洞.
 
 ## 2. `MetaRaft` 与 `DataGroup` 状态机

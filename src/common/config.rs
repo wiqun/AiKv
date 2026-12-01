@@ -113,6 +113,8 @@ pub struct ClusterConfig {
     pub raft_bind: String,
     pub advertise_client_addr: Option<String>,
     pub advertise_raft_addr: Option<String>,
+    pub snapshot_logs_threshold: u64,
+    pub auto_balance_leaders: bool,
     pub bootstrap: bool,
     pub peers: Vec<ClusterPeerConfig>,
 }
@@ -181,6 +183,8 @@ impl Default for ClusterConfig {
             raft_bind: "127.0.0.1:16379".into(),
             advertise_client_addr: None,
             advertise_raft_addr: None,
+            snapshot_logs_threshold: 10_000,
+            auto_balance_leaders: true,
             bootstrap: false,
             peers: Vec::new(),
         }
@@ -202,6 +206,8 @@ impl AiKvConfig {
         cfg.script.cache_max_scripts = 64;
         cfg.cluster.raft_write_buffer_bytes = 2 * 1024 * 1024;
         cfg.cluster.raft_block_cache_bytes = 2 * 1024 * 1024;
+        cfg.cluster.snapshot_logs_threshold = 500;
+        cfg.cluster.auto_balance_leaders = false;
         cfg
     }
 
@@ -307,6 +313,9 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     }
     if cl.rpc_connect_timeout_ms == 0 || cl.rpc_request_timeout_ms == 0 {
         return Err(cfg_err("cluster rpc timeouts must be >= 1"));
+    }
+    if cl.snapshot_logs_threshold == 0 {
+        return Err(cfg_err("cluster.snapshot_logs_threshold must be >= 1"));
     }
     if cl.raft_bind.trim().is_empty() {
         return Err(cfg_err("cluster.raft_bind must not be empty"));

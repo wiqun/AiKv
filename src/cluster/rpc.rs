@@ -14,6 +14,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -82,10 +83,10 @@ pub(crate) enum RpcResponse {
     Err(String),
 }
 
-pub(crate) type RpcFuture<'a> = Pin<Box<dyn Future<Output = RpcResponse> + Send + 'a>>;
+pub(crate) type RpcFuture = Pin<Box<dyn Future<Output = RpcResponse> + Send>>;
 
 pub(crate) trait RpcHandler: Send + Sync + 'static {
-    fn handle(&self, req: RpcRequest) -> RpcFuture<'_>;
+    fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture;
 }
 
 struct PeerCmd {
@@ -178,70 +179,73 @@ impl RpcClientPool {
     }
 }
 
-async fn dial_and_send_first(
+type PendingMap = Arc<Mutex<FxHashMap<u64, oneshot::Sender<Result<Vec<u8>>>>>>;
+
+struct ActiveConn {
+    writer: OwnedWriteHalf,
+    reader_task: JoinHandle<()>,
+    err_rx: oneshot::Receiver<String>,
+}
+
+async fn establish_conn(
     target: NodeId,
     peers: &Arc<RwLock<FxHashMap<NodeId, String>>>,
     connect_timeout: Duration,
-    rx: &mut mpsc::Receiver<PeerCmd>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    next_id: &AtomicU64,
-    pending: &mut FxHashMap<u64, oneshot::Sender<Result<Vec<u8>>>>,
-) -> Option<Option<TcpStream>> {
-    let cmd = tokio::select! {
-        _ = shutdown_rx.changed() => return None,
-        c = rx.recv() => c?,
-    };
-    let mut s = match connect_peer(target, peers, connect_timeout).await {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = cmd.tx.send(Err(err));
-            return Some(None);
-        }
-    };
-    let id = next_id.fetch_add(1, Ordering::Relaxed);
-    if let Err(err) = write_frame(&mut s, id, &cmd.payload).await {
-        let _ = cmd.tx.send(Err(err));
-        return Some(None);
-    }
-    pending.insert(id, cmd.tx);
-    Some(Some(s))
+    pending: &PendingMap,
+) -> Result<ActiveConn> {
+    let stream = connect_peer(target, peers, connect_timeout).await?;
+    let (reader, writer) = stream.into_split();
+    let (err_tx, err_rx) = oneshot::channel();
+    let p = Arc::clone(pending);
+    let reader_task = tokio::spawn(async move {
+        reader_loop(reader, p, err_tx).await;
+    });
+    Ok(ActiveConn {
+        writer,
+        reader_task,
+        err_rx,
+    })
 }
 
-async fn handle_connected_step(
-    s: &mut TcpStream,
-    rx: &mut mpsc::Receiver<PeerCmd>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    next_id: &AtomicU64,
-    pending: &mut FxHashMap<u64, oneshot::Sender<Result<Vec<u8>>>>,
-    len_buf: &mut [u8; 12],
-) -> Option<bool> {
-    tokio::select! {
-        _ = shutdown_rx.changed() => None,
-        maybe_cmd = rx.recv() => {
-            let cmd = maybe_cmd?;
-            let id = next_id.fetch_add(1, Ordering::Relaxed);
-            if let Err(err) = write_frame(s, id, &cmd.payload).await {
-                let _ = cmd.tx.send(Err(err));
-                fail_all_pending(pending, "RPC write failed");
-                Some(false)
-            } else {
-                pending.insert(id, cmd.tx);
-                Some(true)
-            }
-        }
-        read_res = read_frame_with_header(s, len_buf) => match read_res {
+async fn reader_loop(
+    mut reader: OwnedReadHalf,
+    pending: PendingMap,
+    err_tx: oneshot::Sender<String>,
+) {
+    let mut len_buf = [0u8; 12];
+    loop {
+        match read_frame_with_header(&mut reader, &mut len_buf).await {
             Ok((req_id, body)) => {
-                if let Some(tx) = pending.remove(&req_id) {
+                if let Some(tx) = pending.lock().remove(&req_id) {
                     let _ = tx.send(Ok(body));
                 }
-                Some(true)
             }
             Err(err) => {
-                fail_all_pending(pending, &err.to_string());
-                Some(false)
+                let msg = err.to_string();
+                fail_all_pending(&pending, &msg);
+                let _ = err_tx.send(msg);
+                return;
             }
         }
     }
+}
+
+async fn write_cmd_on_conn(
+    conn: &mut ActiveConn,
+    cmd: PeerCmd,
+    next_id: &AtomicU64,
+    pending: &PendingMap,
+) -> bool {
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    pending.lock().insert(id, cmd.tx);
+    if let Err(err) = write_frame(&mut conn.writer, id, &cmd.payload).await {
+        if let Some(tx) = pending.lock().remove(&id) {
+            let _ = tx.send(Err(Error::Cluster(err.to_string())));
+        }
+        fail_all_pending(pending, "RPC write failed");
+        return false;
+    }
+    true
 }
 
 async fn peer_io_loop(
@@ -251,47 +255,50 @@ async fn peer_io_loop(
     mut rx: mpsc::Receiver<PeerCmd>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut stream: Option<TcpStream> = None;
     let next_id = AtomicU64::new(1);
-    let mut pending: FxHashMap<u64, oneshot::Sender<Result<Vec<u8>>>> = FxHashMap::default();
-    let mut len_buf = [0u8; 12];
+    let pending: PendingMap = Arc::new(Mutex::new(FxHashMap::default()));
+    let mut conn: Option<ActiveConn> = None;
 
     loop {
-        let Some(s) = stream.as_mut() else {
-            let Some(new_stream) = dial_and_send_first(
-                target,
-                &peers,
-                connect_timeout,
-                &mut rx,
-                shutdown_rx,
-                &next_id,
-                &mut pending,
-            )
-            .await
-            else {
-                break;
+        let Some(active) = conn.as_mut() else {
+            let cmd = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                c = rx.recv() => match c {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
             };
-            stream = new_stream;
+            match establish_conn(target, &peers, connect_timeout, &pending).await {
+                Ok(mut c) => {
+                    if write_cmd_on_conn(&mut c, cmd, &next_id, &pending).await {
+                        conn = Some(c);
+                    } else {
+                        c.reader_task.abort();
+                    }
+                }
+                Err(err) => {
+                    let _ = cmd.tx.send(Err(err));
+                }
+            }
             continue;
         };
 
-        let Some(keep) = handle_connected_step(
-            s,
-            &mut rx,
-            shutdown_rx,
-            &next_id,
-            &mut pending,
-            &mut len_buf,
-        )
-        .await
-        else {
-            break;
+        let keep = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = &mut active.err_rx => false,
+            maybe_cmd = rx.recv() => match maybe_cmd {
+                Some(cmd) => write_cmd_on_conn(active, cmd, &next_id, &pending).await,
+                None => break,
+            },
         };
-        if !keep {
-            stream = None;
+        if !keep && let Some(old) = conn.take() {
+            old.reader_task.abort();
         }
     }
-    fail_all_pending(&mut pending, "RPC peer shutting down");
+    if let Some(old) = conn.take() {
+        old.reader_task.abort();
+    }
+    fail_all_pending(&pending, "RPC peer shutting down");
 }
 
 async fn connect_peer(
@@ -311,8 +318,9 @@ async fn connect_peer(
     Ok(stream)
 }
 
-fn fail_all_pending(pending: &mut FxHashMap<u64, oneshot::Sender<Result<Vec<u8>>>>, msg: &str) {
-    for (_, tx) in pending.drain() {
+fn fail_all_pending(pending: &PendingMap, msg: &str) {
+    let mut guard = pending.lock();
+    for (_, tx) in guard.drain() {
         let _ = tx.send(Err(Error::Cluster(msg.to_string())));
     }
 }
@@ -383,10 +391,14 @@ async fn serve_rpc_conn(
                 let Ok((req_id, body)) = res else { break; };
                 let h = Arc::clone(&handler);
                 let tx = resp_tx.clone();
+                let fut_opt = match decode_bin::<RpcRequest>(&body) {
+                    Ok(req) => Ok(h.handle(req)),
+                    Err(e) => Err(RpcResponse::Err(e.to_string())),
+                };
                 tokio::spawn(async move {
-                    let resp = match decode_bin::<RpcRequest>(&body) {
-                        Ok(req) => h.handle(req).await,
-                        Err(e) => RpcResponse::Err(e.to_string()),
+                    let resp = match fut_opt {
+                        Ok(fut) => fut.await,
+                        Err(err_resp) => err_resp,
                     };
                     if let Ok(bytes) = encode_bin(&resp) {
                         let _ = tx.send((req_id, bytes)).await;
@@ -404,11 +416,11 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(
     req_id: u64,
     body: &[u8],
 ) -> Result<()> {
-    let mut hdr = [0u8; 12];
-    hdr[0..4].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    hdr[4..12].copy_from_slice(&req_id.to_be_bytes());
-    writer.write_all(&hdr).await?;
-    writer.write_all(body).await?;
+    let mut frame = Vec::with_capacity(12 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&req_id.to_be_bytes());
+    frame.extend_from_slice(body);
+    writer.write_all(&frame).await?;
     Ok(())
 }
 
@@ -427,4 +439,81 @@ async fn read_frame_with_header<R: AsyncReadExt + Unpin>(
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).await?;
     Ok((req_id, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EchoPubSubHandler;
+
+    impl RpcHandler for EchoPubSubHandler {
+        fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture {
+            Box::pin(async move {
+                match req {
+                    RpcRequest::PubSubBroadcast { payload, .. } => {
+                        RpcResponse::Err(format!("echo:{}", payload.len()))
+                    }
+                    RpcRequest::InstallFullSnapshot { data, .. } => {
+                        let tag = format!("{:08x}:", data.len());
+                        let mut msg = String::with_capacity(data.len() + tag.len());
+                        msg.push_str(&tag);
+                        msg.push_str(&"r".repeat(data.len()));
+                        RpcResponse::Err(msg)
+                    }
+                    _ => RpcResponse::Err("unexpected".into()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn clu_rpc_01_concurrent_large_and_small_frames_no_framing_corruption() {
+        let handler: Arc<dyn RpcHandler> = Arc::new(EchoPubSubHandler);
+        let server = RpcServer::start("127.0.0.1:0", handler)
+            .await
+            .expect("start rpc server");
+        let addr = server.local_addr().to_string();
+
+        let pool = Arc::new(RpcClientPool::new(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ));
+        pool.register_peers(&[NodeEndpoint {
+            node_id: 1,
+            client_addr: addr.clone(),
+            raft_addr: addr,
+        }]);
+
+        let mut tasks = Vec::with_capacity(16);
+        for tid in 0..16usize {
+            let p = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..50usize {
+                    let size = if (tid + i).is_multiple_of(2) {
+                        64 * 1024
+                    } else {
+                        128
+                    };
+                    let req = RpcRequest::InstallFullSnapshot {
+                        group_id: 1,
+                        vote: ClusterVote::new(1, 1),
+                        meta: ClusterSnapshotMeta::default(),
+                        data: vec![0xab; size],
+                    };
+                    let resp = p
+                        .call(1, ChannelKind::Replication, &req)
+                        .await
+                        .expect("concurrent rpc call must succeed without framing error");
+                    assert!(matches!(resp, RpcResponse::Err(ref s) if s.len() == size + 9));
+                }
+            }));
+        }
+
+        for t in tasks {
+            t.await.expect("task join");
+        }
+        pool.shutdown();
+        server.shutdown().await;
+    }
 }
