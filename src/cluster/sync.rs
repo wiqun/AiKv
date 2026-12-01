@@ -1,23 +1,27 @@
 //! 集群后台 Leader 同步, `MetaRaft` 请求转发与 `MOVED`/`TRYAGAIN` 重定向映射.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
+use openraft::Snapshot;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::watch;
 
+use crate::cluster::migration::MigrationManager;
 use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::types::{
-    ClusterTypeConfig, GroupId, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload, RaftResponse,
-    data_group_id,
+    AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
+    RaftResponse, data_group_id,
 };
 use crate::common::{Error, Result};
+use crate::pubsub::PubSubHub;
 
 pub(crate) struct SyncCtx {
     pub(crate) node_id: NodeId,
@@ -209,4 +213,123 @@ fn forward_to_slot_err(route_store: &RouteStore, slot: u16, leader_id: Option<No
         };
     }
     Error::TryAgain("group leader election in progress".into())
+}
+
+async fn dispatch_append_batch(
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    items: Vec<(
+        GroupId,
+        openraft::raft::AppendEntriesRequest<ClusterTypeConfig>,
+    )>,
+) -> RpcResponse {
+    let futs = items.into_iter().map(|(gid, rpc)| {
+        let raft = groups.get(&gid).cloned();
+        async move {
+            match raft {
+                Some(r) => r
+                    .append_entries(rpc)
+                    .await
+                    .map(AppendReply::from)
+                    .map_err(|e| e.to_string()),
+                None => Err(format!("unknown group {gid}")),
+            }
+        }
+    });
+    RpcResponse::AppendBatch(futures_util::future::join_all(futs).await)
+}
+
+async fn dispatch_snapshot(
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    group_id: GroupId,
+    vote: openraft::type_config::alias::VoteOf<ClusterTypeConfig>,
+    meta: openraft::type_config::alias::SnapshotMetaOf<ClusterTypeConfig>,
+    data: Vec<u8>,
+) -> RpcResponse {
+    let Some(r) = groups.get(&group_id) else {
+        return RpcResponse::Err(format!("unknown group {group_id}"));
+    };
+    let snap = Snapshot {
+        meta,
+        snapshot: Cursor::new(data),
+    };
+    RpcResponse::InstallFullSnapshot(
+        r.install_full_snapshot(vote, snap)
+            .await
+            .map_err(|e| e.to_string()),
+    )
+}
+
+async fn dispatch_propose_meta(
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    route_store: &RouteStore,
+    cmd: MetaCommand,
+) -> RpcResponse {
+    let Some(meta_raft) = groups.get(&META_GROUP_ID) else {
+        return RpcResponse::Err("MetaRaft missing".into());
+    };
+    let out = meta_raft
+        .client_write(RaftPayload::Meta(cmd))
+        .await
+        .map(|res| match res.data {
+            RaftResponse::TopologyVersion(v) => v,
+            RaftResponse::Ok => route_store.load().version,
+        })
+        .map_err(|e| e.to_string());
+    RpcResponse::ProposeMeta(out)
+}
+
+pub(crate) async fn dispatch_rpc(
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    pubsub: &PubSubHub,
+    route_store: &RouteStore,
+    migration: &MigrationManager,
+    req: RpcRequest,
+) -> RpcResponse {
+    let req = match migration.dispatch_rpc(req).await {
+        Ok(resp) => return resp,
+        Err(remaining) => *remaining,
+    };
+    match req {
+        RpcRequest::AppendEntries { group_id, rpc } => match groups.get(&group_id) {
+            Some(r) => RpcResponse::AppendEntries(
+                r.append_entries(rpc)
+                    .await
+                    .map(AppendReply::from)
+                    .map_err(|e| e.to_string()),
+            ),
+            None => RpcResponse::Err(format!("unknown group {group_id}")),
+        },
+        RpcRequest::AppendBatch { items } => dispatch_append_batch(groups, items).await,
+        RpcRequest::Vote { group_id, rpc } => match groups.get(&group_id) {
+            Some(r) => RpcResponse::Vote(r.vote(rpc).await.map_err(|e| e.to_string())),
+            None => RpcResponse::Err(format!("unknown group {group_id}")),
+        },
+        RpcRequest::PreVote { group_id, rpc } => match groups.get(&group_id) {
+            Some(r) => RpcResponse::Vote(r.pre_vote(rpc).await.map_err(|e| e.to_string())),
+            None => RpcResponse::Err(format!("unknown group {group_id}")),
+        },
+        RpcRequest::InstallFullSnapshot {
+            group_id,
+            vote,
+            meta,
+            data,
+        } => dispatch_snapshot(groups, group_id, vote, meta, data).await,
+        RpcRequest::TransferLeader { group_id, req } => match groups.get(&group_id) {
+            Some(r) => RpcResponse::TransferLeader(
+                r.handle_transfer_leader(req)
+                    .await
+                    .map_err(|e| e.to_string()),
+            ),
+            None => RpcResponse::Err(format!("unknown group {group_id}")),
+        },
+        RpcRequest::PubSubBroadcast { channel, payload } => {
+            RpcResponse::PubSubAck(pubsub.publish(&channel, &payload))
+        }
+        RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(groups, route_store, cmd).await,
+        RpcRequest::ExportSlotRange { .. }
+        | RpcRequest::InstallMigratedSlot { .. }
+        | RpcRequest::CleanupMigratedSlot { .. } => {
+            RpcResponse::Err("unhandled migration RPC".into())
+        }
+    }
 }

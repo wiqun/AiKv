@@ -48,6 +48,16 @@ pub enum GroupRole {
 pub enum RaftPayload {
     Meta(MetaCommand),
     DataBatch(Vec<u8>),
+    InstallSlotRange {
+        migration_version: u64,
+        sst: SlotRangeSstBytes,
+    },
+    PurgeMigratedSlot {
+        slot_start: u16,
+        slot_end: u16,
+        target_group: GroupId,
+        migration_version: u64,
+    },
 }
 
 impl fmt::Display for RaftPayload {
@@ -55,6 +65,23 @@ impl fmt::Display for RaftPayload {
         match self {
             Self::Meta(_) => write!(f, "Meta"),
             Self::DataBatch(b) => write!(f, "DataBatch({}B)", b.len()),
+            Self::InstallSlotRange {
+                migration_version,
+                sst,
+            } => write!(
+                f,
+                "InstallSlotRange({}..{}@v{migration_version})",
+                sst.slot_start, sst.slot_end
+            ),
+            Self::PurgeMigratedSlot {
+                slot_start,
+                slot_end,
+                target_group,
+                migration_version,
+            } => write!(
+                f,
+                "PurgeMigratedSlot({slot_start}..{slot_end}->g{target_group}@v{migration_version})"
+            ),
         }
     }
 }

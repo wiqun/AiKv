@@ -356,7 +356,9 @@ async fn handle_object(
     let key = args[1].clone();
     let slot = Some(key_slot(&key));
     backend.check_route(slot, false, conn.asking, conn.readonly)?;
-    backend.prepare_read(slot, conn.readonly).await?;
+    backend
+        .prepare_read(slot, conn.asking, conn.readonly)
+        .await?;
     let db = Arc::clone(backend.data_db());
     let exists = io_pool
         .run(move || {

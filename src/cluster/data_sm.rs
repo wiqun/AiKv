@@ -10,13 +10,14 @@ use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembers
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::meta_sm::MetaStateMachine;
+use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::route::RouteStore;
 use crate::cluster::types::{
     ClusterLogId, ClusterMembership, ClusterSnapshot, ClusterSnapshotMeta, ClusterTypeConfig,
-    GroupId, RaftPayload, RaftResponse, RaftSnapshotPayload, SlotRangeSstBytes, SnapshotCursor,
-    decode_bin, encode_bin,
+    GroupId, NodeId, RaftPayload, RaftResponse, RaftSnapshotPayload, SlotRangeSstBytes,
+    SnapshotCursor, decode_bin, encode_bin,
 };
-use crate::common::Result;
+use crate::common::{Result, SLOT_COUNT};
 use crate::storage::{
     CfKind, DataDB, StorageBatch, StorageOp, StoreView, export_slot_range_to_ssts,
     install_slot_range_from_ssts,
@@ -34,9 +35,11 @@ fn data_meta_key(group_id: GroupId) -> Vec<u8> {
 
 /// `DataGroup` 状态机: 合并 `StorageBatch` 与 `RaftMetaCF` 单次原子提交, 复用安全 SST 快照管线.
 pub(crate) struct DataStateMachine {
+    node_id: NodeId,
     group_id: GroupId,
     db: Arc<DataDB>,
     route_store: RouteStore,
+    slot_fence: Arc<SlotOwnerFence>,
     snap_dir: PathBuf,
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
@@ -45,9 +48,11 @@ pub(crate) struct DataStateMachine {
 
 impl DataStateMachine {
     pub(crate) fn open(
+        node_id: NodeId,
         group_id: GroupId,
         db: Arc<DataDB>,
         route_store: RouteStore,
+        slot_fence: Arc<SlotOwnerFence>,
         snap_dir: PathBuf,
     ) -> Result<Self> {
         let persisted = match db.get_pinned(CfKind::RaftMeta, &data_meta_key(group_id))? {
@@ -59,14 +64,125 @@ impl DataStateMachine {
             None => (None, StoredMembership::default()),
         };
         Ok(Self {
+            node_id,
             group_id,
             db,
             route_store,
+            slot_fence,
             snap_dir,
             last_applied,
             last_membership,
             current_snap: None,
         })
+    }
+
+    async fn apply_install_slot_range(
+        &self,
+        combined: &mut StorageBatch,
+        migration_version: u64,
+        sst: SlotRangeSstBytes,
+    ) -> std::result::Result<(), io::Error> {
+        if !combined.is_empty() {
+            let pending = std::mem::take(combined);
+            let db = Arc::clone(&self.db);
+            tokio::task::spawn_blocking(move || db.apply_batch(&pending, false))
+                .await
+                .map_err(io_err)?
+                .map_err(io_err)?;
+        }
+        if !self.slot_fence.should_install_sst(
+            self.group_id,
+            sst.slot_start,
+            sst.slot_end,
+            migration_version,
+        ) {
+            return Ok(());
+        }
+        let s_start = sst.slot_start;
+        let s_end = sst.slot_end;
+        let dir = self.snap_dir.join(format!(
+            "mig-install-{}-{s_start}-{s_end}-{migration_version}",
+            self.group_id
+        ));
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || write_and_install_range(&db, &sst, &dir))
+            .await
+            .map_err(io_err)??;
+        self.slot_fence
+            .advance_range(s_start, s_end, self.group_id, migration_version);
+        Ok(())
+    }
+
+    async fn apply_payload(
+        &mut self,
+        log_id: ClusterLogId,
+        payload: EntryPayload<RaftPayload, openraft::Membership<NodeId, openraft::BasicNode>>,
+        combined: &mut StorageBatch,
+    ) -> std::result::Result<bool, io::Error> {
+        match payload {
+            EntryPayload::Blank | EntryPayload::Normal(RaftPayload::Meta(_)) => Ok(false),
+            EntryPayload::Normal(RaftPayload::DataBatch(raw)) => {
+                let sub = StorageBatch::decode(&raw).map_err(io_err)?;
+                for op in sub.ops() {
+                    if self.slot_fence.should_apply_op(self.group_id, op) {
+                        combined.push(op.clone());
+                    }
+                }
+                Ok(false)
+            }
+            EntryPayload::Normal(RaftPayload::InstallSlotRange {
+                migration_version,
+                sst,
+            }) => {
+                self.apply_install_slot_range(combined, migration_version, sst)
+                    .await?;
+                Ok(true)
+            }
+            EntryPayload::Normal(RaftPayload::PurgeMigratedSlot {
+                slot_start,
+                slot_end,
+                target_group,
+                ..
+            }) => {
+                self.append_purge_ops(combined, slot_start, slot_end, target_group);
+                Ok(false)
+            }
+            EntryPayload::Membership(mem) => {
+                self.last_membership = StoredMembership::new(Some(log_id), mem);
+                Ok(false)
+            }
+        }
+    }
+
+    fn append_purge_ops(
+        &self,
+        combined: &mut StorageBatch,
+        slot_start: u16,
+        slot_end: u16,
+        target_group: GroupId,
+    ) {
+        let route = self.route_store.load();
+        if route
+            .groups
+            .get(&target_group)
+            .is_some_and(|g| g.members.contains(&self.node_id))
+        {
+            return;
+        }
+        let end = slot_end.min(SLOT_COUNT);
+        for slot in slot_start..end {
+            let still_mine = route
+                .slot_entry(slot)
+                .and_then(|e| route.groups.get(&e.group_id))
+                .is_some_and(|g| g.members.contains(&self.node_id));
+            if !still_mine {
+                combined.push(StorageOp::DeleteRange {
+                    cf: CfKind::Meta,
+                    start: slot.to_be_bytes().to_vec(),
+                    end: slot.saturating_add(1).to_be_bytes().to_vec(),
+                });
+            }
+        }
     }
 }
 
@@ -119,20 +235,14 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
     {
         let mut combined = StorageBatch::new();
         let mut responders = Vec::new();
+        let mut need_sync = false;
         while let Some((entry, responder)) = entries.try_next().await? {
             self.last_applied = Some(entry.log_id);
-            match entry.payload {
-                EntryPayload::Blank => {}
-                EntryPayload::Normal(RaftPayload::DataBatch(raw)) => {
-                    let sub = StorageBatch::decode(&raw).map_err(io_err)?;
-                    for op in sub.ops() {
-                        combined.push(op.clone());
-                    }
-                }
-                EntryPayload::Normal(RaftPayload::Meta(_)) => {}
-                EntryPayload::Membership(mem) => {
-                    self.last_membership = StoredMembership::new(Some(entry.log_id), mem);
-                }
+            if self
+                .apply_payload(entry.log_id, entry.payload, &mut combined)
+                .await?
+            {
+                need_sync = true;
             }
             if let Some(r) = responder {
                 responders.push(r);
@@ -149,7 +259,7 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
             value: meta_val,
         });
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.apply_batch(&combined, false))
+        tokio::task::spawn_blocking(move || db.apply_batch(&combined, need_sync))
             .await
             .map_err(io_err)?
             .map_err(io_err)?;
@@ -161,9 +271,11 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         Self {
+            node_id: self.node_id,
             group_id: self.group_id,
             db: Arc::clone(&self.db),
             route_store: self.route_store.clone(),
+            slot_fence: Arc::clone(&self.slot_fence),
             snap_dir: self.snap_dir.clone(),
             last_applied: self.last_applied,
             last_membership: self.last_membership.clone(),
@@ -249,6 +361,41 @@ fn build_sst_payload(
     Ok(RaftSnapshotPayload::DataSst(out))
 }
 
+fn write_and_install_range(
+    db: &DataDB,
+    r: &SlotRangeSstBytes,
+    sub_dir: &std::path::Path,
+) -> io::Result<()> {
+    let _ = std::fs::remove_dir_all(sub_dir);
+    std::fs::create_dir_all(sub_dir)?;
+    let meta_path = match &r.meta_sst {
+        Some(bytes) => {
+            let p = sub_dir.join("meta.sst");
+            std::fs::write(&p, bytes)?;
+            Some(p)
+        }
+        None => None,
+    };
+    let subkey_path = match &r.subkey_sst {
+        Some(bytes) => {
+            let p = sub_dir.join("subkey.sst");
+            std::fs::write(&p, bytes)?;
+            Some(p)
+        }
+        None => None,
+    };
+    let res = install_slot_range_from_ssts(
+        db,
+        r.slot_start,
+        r.slot_end,
+        meta_path.as_deref(),
+        subkey_path.as_deref(),
+    )
+    .map_err(io_err);
+    let _ = std::fs::remove_dir_all(sub_dir);
+    res
+}
+
 fn install_sst_payload(
     db: &DataDB,
     ranges: &[SlotRangeSstBytes],
@@ -260,31 +407,7 @@ fn install_sst_payload(
     std::fs::create_dir_all(dir)?;
     for r in ranges {
         let sub_dir = dir.join(format!("{}_{}", r.slot_start, r.slot_end));
-        std::fs::create_dir_all(&sub_dir)?;
-        let meta_path = match &r.meta_sst {
-            Some(bytes) => {
-                let p = sub_dir.join("meta.sst");
-                std::fs::write(&p, bytes)?;
-                Some(p)
-            }
-            None => None,
-        };
-        let subkey_path = match &r.subkey_sst {
-            Some(bytes) => {
-                let p = sub_dir.join("subkey.sst");
-                std::fs::write(&p, bytes)?;
-                Some(p)
-            }
-            None => None,
-        };
-        install_slot_range_from_ssts(
-            db,
-            r.slot_start,
-            r.slot_end,
-            meta_path.as_deref(),
-            subkey_path.as_deref(),
-        )
-        .map_err(io_err)?;
+        write_and_install_range(db, r, &sub_dir)?;
     }
     let _ = std::fs::remove_dir_all(dir);
     let mut batch = StorageBatch::new();

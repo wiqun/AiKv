@@ -139,16 +139,19 @@ impl RouteSnapshot {
         let target_gid = match entry.state {
             SlotState::Stable => entry.group_id,
             SlotState::Migrating { target_group } => {
-                if !asking && is_write {
-                    entry.group_id
-                } else if asking {
+                if asking {
+                    if self.is_group_leader(target_group, local_node) {
+                        return Err(Error::TryAgain(format!("slot {slot} migrating")));
+                    }
                     return Err(self.ask_err(slot, target_group));
-                } else {
-                    entry.group_id
                 }
+                entry.group_id
             }
             SlotState::CuttingOver { target_group } => {
                 if is_write {
+                    if asking && self.is_group_leader(target_group, local_node) {
+                        return Err(Error::TryAgain(format!("slot {slot} cutting over")));
+                    }
                     return Err(self.ask_err(slot, target_group));
                 }
                 entry.group_id
@@ -169,6 +172,10 @@ impl RouteSnapshot {
             return Ok(target_gid);
         }
         Err(self.moved_err(slot, target_gid))
+    }
+
+    fn is_group_leader(&self, group_id: GroupId, node_id: NodeId) -> bool {
+        self.groups.get(&group_id).and_then(|g| g.leader) == Some(node_id)
     }
 
     fn moved_err(&self, slot: u16, group_id: GroupId) -> Error {
@@ -214,6 +221,16 @@ pub enum MetaCommand {
         slot: u16,
         new_group: GroupId,
     },
+    SetSlotRangeState {
+        slot_start: u16,
+        slot_end: u16,
+        state: SlotState,
+    },
+    CommitSlotRangeOwner {
+        slot_start: u16,
+        slot_end: u16,
+        new_group: GroupId,
+    },
 }
 
 fn group_entry_mut(snap: &mut RouteSnapshot, group_id: GroupId) -> &mut GroupTopology {
@@ -256,6 +273,27 @@ pub fn apply_meta_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
         }
         MetaCommand::CommitSlotOwner { slot, new_group } => {
             if let Some(entry) = snap.slots.get_mut(*slot as usize) {
+                entry.group_id = *new_group;
+                entry.state = SlotState::Stable;
+            }
+        }
+        MetaCommand::SetSlotRangeState {
+            slot_start,
+            slot_end,
+            state,
+        } => {
+            let end = (*slot_end).min(SLOT_COUNT) as usize;
+            for entry in snap.slots.iter_mut().take(end).skip(*slot_start as usize) {
+                entry.state = *state;
+            }
+        }
+        MetaCommand::CommitSlotRangeOwner {
+            slot_start,
+            slot_end,
+            new_group,
+        } => {
+            let end = (*slot_end).min(SLOT_COUNT) as usize;
+            for entry in snap.slots.iter_mut().take(end).skip(*slot_start as usize) {
                 entry.group_id = *new_group;
                 entry.state = SlotState::Stable;
             }

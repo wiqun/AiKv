@@ -312,3 +312,243 @@ async fn clu_snap_01_safe_slot_sst_snapshot_and_isolation() {
         h.node.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test]
+async fn clu_mig_02_online_slot_migration_all_types_and_roundtrip() {
+    let nodes = start_3_node_cluster(4, 500).await;
+    let key_str = b"{mig02}:str";
+    let key_big = b"{mig02}:big";
+    let key_hash = b"{mig02}:hash";
+    let key_zset = b"{mig02}:zset";
+    let slot = key_slot(key_str);
+
+    let src_gid = nodes[0]
+        .node
+        .route_snapshot()
+        .slot_entry(slot)
+        .expect("slot")
+        .group_id;
+    let dst_gid = if src_gid == 1 { 2 } else { 1 };
+    let l_idx = find_leader_idx(&nodes, src_gid);
+
+    let big_val = vec![b'X'; 6144];
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key_str),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"hello".to_vec(),
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key_big),
+        value: MetaValue::ChunkedString {
+            expire_ms: 0,
+            version: 10,
+            byte_len: big_val.len() as u64,
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Subkey,
+        key: encode_subkey(key_big, 10, SubkeyTag::Chunk, &0u32.to_be_bytes()),
+        value: big_val[..4096].to_vec(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Subkey,
+        key: encode_subkey(key_big, 10, SubkeyTag::Chunk, &1u32.to_be_bytes()),
+        value: big_val[4096..].to_vec(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key_hash),
+        value: MetaValue::Hash {
+            expire_ms: 0,
+            version: 11,
+            size: 1,
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Subkey,
+        key: encode_subkey(key_hash, 11, SubkeyTag::Hash, b"f1"),
+        value: b"hv1".to_vec(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key_zset),
+        value: MetaValue::ZSet {
+            expire_ms: 0,
+            version: 12,
+            size: 1,
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Subkey,
+        key: encode_subkey(key_zset, 12, SubkeyTag::ZSetMember, b"m1"),
+        value: 42.0f64.to_be_bytes().to_vec(),
+    });
+    nodes[l_idx]
+        .node
+        .propose_data_batch(src_gid, batch)
+        .await
+        .expect("propose all types");
+
+    // 迁槽至 dst_gid 并校验非法目标拒绝
+    assert!(
+        nodes[0]
+            .node
+            .migrate_slots(slot, slot + 1, src_gid)
+            .await
+            .is_err()
+    );
+    assert!(
+        nodes[0]
+            .node
+            .migrate_slots(slot, slot + 1, 99)
+            .await
+            .is_err()
+    );
+    let summary = nodes[0]
+        .node
+        .migrate_slots(slot, slot + 1, dst_gid)
+        .await
+        .expect("migrate forward");
+    assert_eq!(summary.source_group, src_gid);
+    assert_eq!(summary.target_group, dst_gid);
+
+    // 验证全部节点路由归属切换且数据完整
+    for h in &nodes {
+        let entry = h
+            .node
+            .route_snapshot()
+            .slot_entry(slot)
+            .copied()
+            .expect("slot");
+        assert_eq!(entry.group_id, dst_gid);
+        assert_eq!(entry.state, SlotState::Stable);
+        assert!(
+            h.node
+                .data_db()
+                .get_pinned(CfKind::Meta, &encode_meta_key(key_str))
+                .expect("get str")
+                .is_some()
+        );
+        assert_eq!(
+            h.node
+                .data_db()
+                .get_pinned(
+                    CfKind::Subkey,
+                    &encode_subkey(key_big, 10, SubkeyTag::Chunk, &1u32.to_be_bytes())
+                )
+                .expect("get chunk"),
+            Some(Bytes::copy_from_slice(&big_val[4096..]))
+        );
+    }
+
+    // 空槽迁移与往返迁回 src_gid
+    let empty_slot = (slot + 1) % crate::common::SLOT_COUNT;
+    let empty_dst = if nodes[0]
+        .node
+        .route_snapshot()
+        .slot_entry(empty_slot)
+        .expect("e")
+        .group_id
+        == 1
+    {
+        2
+    } else {
+        1
+    };
+    nodes[0]
+        .node
+        .migrate_slots(empty_slot, empty_slot + 1, empty_dst)
+        .await
+        .expect("empty slot migrate");
+    nodes[0]
+        .node
+        .migrate_slots(slot, slot + 1, src_gid)
+        .await
+        .expect("roundtrip migrate");
+    assert_eq!(
+        nodes[0]
+            .node
+            .route_snapshot()
+            .slot_entry(slot)
+            .expect("rt")
+            .group_id,
+        src_gid
+    );
+
+    for h in nodes {
+        h.node.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn clu_mig_03_fence_blocks_stale_source_and_disjoint_purge() {
+    let nodes = start_3_node_cluster(4, 500).await;
+    let key = b"{mig03}:k1";
+    let slot = key_slot(key);
+    let src_gid = nodes[0]
+        .node
+        .route_snapshot()
+        .slot_entry(slot)
+        .expect("slot")
+        .group_id;
+    let dst_gid = if src_gid == 1 { 2 } else { 1 };
+    let l_idx = find_leader_idx(&nodes, src_gid);
+
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"keep_me".to_vec(),
+        }
+        .encode(),
+    });
+    nodes[l_idx]
+        .node
+        .propose_data_batch(src_gid, batch)
+        .await
+        .expect("propose");
+
+    nodes[0]
+        .node
+        .migrate_slots(slot, slot + 1, dst_gid)
+        .await
+        .expect("migrate");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 共享成员节点执行 CleanupMigratedSlot 后不得误删共享 DataDB 数据
+    for h in &nodes {
+        assert!(
+            h.node
+                .data_db()
+                .get_pinned(CfKind::Meta, &encode_meta_key(key))
+                .expect("shared db intact")
+                .is_some()
+        );
+    }
+
+    // 额外校验非目标成员节点上的 SlotOwnerFence 拦截行为
+    let fence = crate::cluster::migration::SlotOwnerFence::new();
+    fence.advance_range(slot, slot + 1, dst_gid, 50);
+    let stale_op = StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key),
+        value: b"stale".to_vec(),
+    };
+    assert!(!fence.should_apply_op(src_gid, &stale_op));
+    assert!(fence.should_apply_op(dst_gid, &stale_op));
+
+    for h in nodes {
+        h.node.shutdown().await.expect("shutdown");
+    }
+}
