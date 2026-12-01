@@ -20,7 +20,7 @@ use openraft::raft::{
 use crate::cluster::batcher::AppendBatcher;
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::types::{
-    ClusterSnapshot, ClusterTypeConfig, ClusterVote, GroupId, NodeId, SnapshotCursor,
+    ClusterLogId, ClusterSnapshot, ClusterTypeConfig, ClusterVote, GroupId, NodeId, SnapshotCursor,
 };
 
 /// 为指定 `GroupId` 创建隔离通道连接 (`Replication` / `Heartbeat` / `Snapshot`) 的网络工厂.
@@ -139,25 +139,8 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
                 }
             })
             .buffered(16)
-            .scan(false, |stopped, (expected_last, res)| {
-                let out = if *stopped {
-                    None
-                } else {
-                    match res {
-                        Ok(reply) => {
-                            let fully_acked = reply.as_ref().ok() == Some(&expected_last);
-                            if !fully_acked {
-                                *stopped = true;
-                            }
-                            Some(Ok(reply))
-                        }
-                        Err(err) => {
-                            *stopped = true;
-                            Some(Err(err))
-                        }
-                    }
-                };
-                std::future::ready(out)
+            .scan(false, |stopped, item| {
+                std::future::ready(advance_stream_ack(stopped, item))
             });
         let boxed: BoxStream<'s, _> = Box::pin(strm);
         Box::pin(async move { Ok(boxed) })
@@ -296,6 +279,31 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
         Some(Backoff::new(
             fast.chain(std::iter::repeat(Duration::from_millis(200))),
         ))
+    }
+}
+
+fn advance_stream_ack(
+    stopped: &mut bool,
+    item: (
+        Option<ClusterLogId>,
+        std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>>,
+    ),
+) -> Option<std::result::Result<AppendResult<ClusterTypeConfig>, RPCError<ClusterTypeConfig>>> {
+    if *stopped {
+        return None;
+    }
+    let (expected_last, res) = item;
+    match res {
+        Ok(reply) => {
+            if reply.as_ref().ok() != Some(&expected_last) {
+                *stopped = true;
+            }
+            Some(Ok(reply))
+        }
+        Err(err) => {
+            *stopped = true;
+            Some(Err(err))
+        }
     }
 }
 

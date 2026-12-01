@@ -231,6 +231,7 @@ async fn srv_clu_01_three_node_cluster_commands_and_redirects() {
         fc.cmd(&[b"GET", key1]).await,
         RespValue::Error(ref msg) if msg.starts_with(&format!("MOVED {slot} "))
     ));
+    assert!(nodes[f_idx].metrics().snapshot().redirect_moved > 0);
     assert_eq!(
         fc.cmd(&[b"READONLY"]).await,
         RespValue::SimpleString("OK".into())
@@ -600,6 +601,36 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
         s2c.cmd(&[b"OBJECT", b"ENCODING", s2_key.as_bytes()]).await,
         RespValue::Error(_)
     ));
+    let s2_leader_nid = nodes[s2_leader].cluster_node().expect("cn").node_id();
+    let s2_dst = nodes[0]
+        .cluster_node()
+        .expect("cn")
+        .route_snapshot()
+        .groups
+        .iter()
+        .find(|&(gid, g)| *gid != s2_gid && g.leader != Some(s2_leader_nid))
+        .map(|(&gid, _)| gid)
+        .expect("find remote target group");
+    assert_eq!(
+        adm.cmd(&[
+            b"CLUSTER",
+            b"SETSLOT",
+            s2.to_string().as_bytes(),
+            b"MIGRATING",
+            s2_dst.to_string().as_bytes(),
+        ])
+        .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        s2c.cmd(&[b"ASKING"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert!(matches!(
+        s2c.cmd(&[b"GET", s2_key.as_bytes()]).await,
+        RespValue::Error(ref msg) if msg.starts_with(&format!("ASK {s2} "))
+    ));
+    assert!(nodes[s2_leader].metrics().snapshot().redirect_ask > 0);
     assert_eq!(
         adm.cmd(&[b"CLUSTER", b"SETSLOT", s2.to_string().as_bytes(), b"STABLE"])
             .await,

@@ -52,6 +52,7 @@ pub fn encode(value: &RespValue, version: ProtocolVersion, dst: &mut BytesMut) {
     }
 }
 
+#[cfg(test)]
 pub fn encode_bytes(value: &RespValue, version: ProtocolVersion) -> Bytes {
     let mut buf = BytesMut::with_capacity(64);
     encode(value, version, &mut buf);

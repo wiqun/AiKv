@@ -5,29 +5,31 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::codec::VersionGenerator;
-use crate::common::{CommandCategory, Error, Result, check_arity, lookup_bytes};
+use crate::common::{CommandCategory, CommandMeta, Error, Result, check_arity, lookup_bytes};
 use crate::engine::context::ExecCtx;
 use crate::protocol::RespValue;
 use crate::storage::{StorageBatch, StoreView, TxOverlay};
 
-pub mod atom;
-pub mod bitfield;
-pub mod bitmap;
-pub mod context;
-pub mod dump;
-pub mod hash;
-pub mod json;
-pub mod jsonpath;
-pub mod key;
-pub mod list;
-pub mod set;
-pub mod stream;
-pub mod string;
-pub mod zset;
-pub mod zset_range;
+mod atom;
+mod bitfield;
+mod bitmap;
+mod context;
+mod dump;
+mod hash;
+mod json;
+mod jsonpath;
+mod key;
+mod list;
+mod set;
+mod stream;
+mod string;
+mod zset;
+mod zset_range;
 
-pub use atom::extract_atom_exec_keys;
-pub use context::{Clock, ManualClock, SystemClock};
+pub(crate) use atom::extract_atom_exec_keys;
+#[cfg(test)]
+pub(crate) use context::ManualClock;
+pub(crate) use context::{Clock, SystemClock};
 
 /// 唯一同步命令引擎.
 pub struct CommandEngine {
@@ -69,6 +71,16 @@ impl CommandEngine {
         let Some(meta) = lookup_bytes(cmd.as_bytes()) else {
             return Err(Error::UnknownCommand(cmd.to_string()));
         };
+        self.execute_meta_in_overlay(overlay, meta, args)
+    }
+
+    /// 按已解析的静态命令元数据在 `TxOverlay` 中执行单条命令, 避免重复查表.
+    pub(crate) fn execute_meta_in_overlay(
+        &self,
+        overlay: &mut TxOverlay<'_>,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
         check_arity(meta, args.len() + 1)?;
         let mut ctx = ExecCtx {
             engine: self,
@@ -108,12 +120,24 @@ impl CommandEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use tempfile::tempdir;
 
     use super::*;
     use crate::common::StorageConfig;
-    use crate::storage::{CfKind, DataDB, StoreView};
+    use crate::storage::{CfKind, DataDB, MemStoreView, StoreView};
+
+    pub(crate) fn exec_mem(
+        engine: &CommandEngine,
+        base: &MemStoreView,
+        cmd: &str,
+        args: &[&[u8]],
+    ) -> Result<RespValue> {
+        let b_args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
+        let (resp, batch) = engine.execute(base, cmd, &b_args)?;
+        base.apply_batch(&batch);
+        Ok(resp)
+    }
 
     fn db_exec(
         db: &DataDB,

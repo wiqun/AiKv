@@ -14,18 +14,19 @@ use crate::script::pool::{ActiveRegistry, WorkerPool, WorkerTask};
 use crate::script::sandbox::WorkerExecInput;
 use crate::storage::StoreView;
 
-pub mod bit;
-pub mod cache;
-pub mod cjson;
-pub mod convert;
-pub mod pool;
-pub mod sandbox;
+mod bit;
+mod cache;
+mod cjson;
+mod convert;
+mod pool;
+mod sandbox;
 
 #[cfg(test)]
 mod tests;
 
-pub use cache::sha1_hex;
-pub use sandbox::ScriptOutput;
+#[cfg(test)]
+pub(crate) use cache::sha1_hex;
+pub(crate) use sandbox::ScriptOutput;
 
 /// 非阻塞提交脚本执行的请求参数.
 pub struct EvalRequest {
@@ -44,6 +45,7 @@ pub struct ScriptRuntime {
 }
 
 impl ScriptRuntime {
+    #[cfg(test)]
     pub fn new(
         engine: Arc<CommandEngine>,
         cfg: &ScriptConfig,
@@ -70,6 +72,7 @@ impl ScriptRuntime {
         })
     }
 
+    #[cfg(test)]
     pub fn eval(
         &self,
         view: Arc<dyn StoreView>,
@@ -80,6 +83,7 @@ impl ScriptRuntime {
         self.eval_inner(view, script, keys, argv, false)
     }
 
+    #[cfg(test)]
     pub fn eval_ro(
         &self,
         view: Arc<dyn StoreView>,
@@ -90,6 +94,7 @@ impl ScriptRuntime {
         self.eval_inner(view, script, keys, argv, true)
     }
 
+    #[cfg(test)]
     pub fn evalsha(
         &self,
         view: Arc<dyn StoreView>,
@@ -98,16 +103,6 @@ impl ScriptRuntime {
         argv: Vec<Bytes>,
     ) -> Result<ScriptOutput> {
         self.evalsha_inner(view, sha1, keys, argv, false)
-    }
-
-    pub fn evalsha_ro(
-        &self,
-        view: Arc<dyn StoreView>,
-        sha1: &str,
-        keys: Vec<Bytes>,
-        argv: Vec<Bytes>,
-    ) -> Result<ScriptOutput> {
-        self.evalsha_inner(view, sha1, keys, argv, true)
     }
 
     /// 非阻塞提交 `EVAL`/`EVAL_RO` 请求并在完成时回调, 返回可用于精确取消的 `request_id`.
@@ -144,6 +139,7 @@ impl ScriptRuntime {
         Ok(entry.sha1.clone())
     }
 
+    #[cfg(test)]
     pub fn script_exists(&self, sha1s: &[&str]) -> Vec<bool> {
         sha1s.iter().map(|s| self.cache.exists(s)).collect()
     }
@@ -156,42 +152,14 @@ impl ScriptRuntime {
         self.active.kill_oldest_killable()
     }
 
+    #[cfg(test)]
     pub fn kill_request(&self, request_id: u64) -> Result<()> {
         self.active.kill_by_id(request_id)
     }
 
+    #[cfg(test)]
     pub fn cache_epoch(&self) -> u64 {
         self.cache.epoch()
-    }
-
-    pub fn cached_script_count(&self) -> usize {
-        self.cache.len()
-    }
-
-    pub fn worker_count(&self) -> usize {
-        self.pool.worker_count()
-    }
-
-    /// 统一解析并执行 `EVAL` / `EVAL_RO` / `EVALSHA` / `EVALSHA_RO` 协议命令.
-    pub fn dispatch_eval_command(
-        &self,
-        view: Arc<dyn StoreView>,
-        cmd: &str,
-        args: &[Bytes],
-    ) -> Result<ScriptOutput> {
-        let upper = cmd.to_ascii_uppercase();
-        if args.len() < 2 {
-            return Err(Error::WrongArity(upper.to_ascii_lowercase()));
-        }
-        let (keys, argv) = parse_eval_keys_argv(args)?;
-        let read_only = upper.ends_with("_RO");
-        if upper.starts_with("EVALSHA") {
-            let sha = std::str::from_utf8(&args[0])
-                .map_err(|_| Error::NoScript("No matching script. Please use EVAL.".into()))?;
-            self.evalsha_inner(view, sha, keys, argv, read_only)
-        } else {
-            self.eval_inner(view, &args[0], keys, argv, read_only)
-        }
     }
 
     /// 统一解析并执行 `SCRIPT LOAD/EXISTS/FLUSH/KILL` 子命令.
@@ -247,6 +215,7 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg(test)]
     fn eval_inner(
         &self,
         view: Arc<dyn StoreView>,
@@ -265,6 +234,7 @@ impl ScriptRuntime {
         self.exec_sync(&entry, req)
     }
 
+    #[cfg(test)]
     fn evalsha_inner(
         &self,
         view: Arc<dyn StoreView>,
@@ -298,6 +268,7 @@ impl ScriptRuntime {
         ))
     }
 
+    #[cfg(test)]
     fn exec_sync(&self, entry: &CachedScript, req: EvalRequest) -> Result<ScriptOutput> {
         let (tx, rx) = mpsc::sync_channel::<Result<ScriptOutput>>(1);
         self.submit_entry(entry, req, move |res| {
@@ -341,7 +312,7 @@ fn guard_id(guard: &crate::script::pool::ActiveGuard) -> u64 {
     guard.id()
 }
 
-fn parse_eval_keys_argv(args: &[Bytes]) -> Result<(Vec<Bytes>, Vec<Bytes>)> {
+pub(crate) fn parse_eval_args(args: &[Bytes]) -> Result<(Vec<Bytes>, Vec<Bytes>)> {
     let raw_cnt = std::str::from_utf8(&args[1]).map_err(|_| Error::NotInteger)?;
     let numkeys: isize = raw_cnt.parse().map_err(|_| Error::NotInteger)?;
     if numkeys < 0 {

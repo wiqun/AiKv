@@ -212,7 +212,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct MemStoreView {
-        pub(crate) cfs: [RwLock<BTreeMap<Vec<u8>, Vec<u8>>>; 3],
+        cfs: [RwLock<BTreeMap<Vec<u8>, Vec<u8>>>; 3],
     }
 
     impl MemStoreView {
@@ -220,6 +220,26 @@ pub(crate) mod tests {
             self.cfs[cf as usize]
                 .write()
                 .insert(key.to_vec(), val.to_vec());
+        }
+
+        pub(crate) fn apply_batch(&self, batch: &crate::storage::batch::StorageBatch) {
+            for op in batch.ops() {
+                match op {
+                    StorageOp::Put { cf, key, value } => {
+                        self.cfs[*cf as usize]
+                            .write()
+                            .insert(key.clone(), value.clone());
+                    }
+                    StorageOp::Delete { cf, key } => {
+                        self.cfs[*cf as usize].write().remove(key);
+                    }
+                    StorageOp::DeleteRange { cf, start, end } => {
+                        self.cfs[*cf as usize].write().retain(|k, _| {
+                            k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
+                        });
+                    }
+                }
+            }
         }
     }
 

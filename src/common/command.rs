@@ -38,10 +38,6 @@ impl CommandFlags {
     pub const MOVABLEKEYS: Self = Self(1 << 7);
     pub const ALLOW_STALE: Self = Self(1 << 8);
 
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
@@ -589,6 +585,7 @@ fn extract_counted_keys<'a>(
     Ok(args[start_idx..start_idx + count].to_vec())
 }
 
+#[cfg(test)]
 pub fn is_readonly_command(name: &str) -> bool {
     lookup(name).is_some_and(|meta| meta.flags.contains(CommandFlags::READONLY))
 }

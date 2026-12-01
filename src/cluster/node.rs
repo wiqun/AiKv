@@ -26,9 +26,7 @@ use crate::cluster::migration::{
 use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::raft_log_db::RaftLogDB;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState};
-use crate::cluster::rpc::{
-    ChannelKind, RpcClientPool, RpcFuture, RpcHandler, RpcRequest, RpcServer,
-};
+use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcDispatchFn, RpcRequest, RpcServer};
 use crate::cluster::sync::{
     SyncCtx, dispatch_rpc, leader_sync_loop, map_raft_read_err_for_slot,
     map_raft_write_err_for_slot, propose_meta_via_leader,
@@ -67,32 +65,6 @@ pub struct ClusterNode {
     migration: Arc<MigrationManager>,
     initial_peers: Arc<SyncRwLock<Vec<NodeEndpoint>>>,
     runtime: AsyncMutex<Option<NodeRuntime>>,
-}
-
-struct NodeRpcHandler {
-    groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
-    append_workers: Arc<AppendWorkerPool>,
-    pubsub: Arc<PubSubHub>,
-    route_store: RouteStore,
-    migration: Arc<MigrationManager>,
-}
-
-impl RpcHandler for NodeRpcHandler {
-    fn handle(self: Arc<Self>, req: RpcRequest) -> RpcFuture {
-        if let RpcRequest::AppendEntries { group_id, rpc } = req {
-            return self.append_workers.enqueue(group_id, rpc);
-        }
-        Box::pin(async move {
-            dispatch_rpc(
-                &self.groups,
-                &self.pubsub,
-                &self.route_store,
-                &self.migration,
-                req,
-            )
-            .await
-        })
-    }
 }
 
 impl ClusterNode {
@@ -145,7 +117,7 @@ impl ClusterNode {
         let (log_db, route_store, rpc_pool, batcher, snap_dir, raft_cfg) =
             init_cluster_infra(cfg, &data_db, snapshot_logs)?;
         let slot_fence = Arc::new(SlotOwnerFence::new());
-        let ctx = GroupSpawnCtx {
+        let gctx = GroupSpawnCtx {
             node_id,
             data_group_count: cfg.data_group_count,
             raft_cfg,
@@ -157,31 +129,18 @@ impl ClusterNode {
             batcher: &batcher,
             snap_dir: &snap_dir,
         };
-        let groups = Arc::new(spawn_all_groups(ctx).await?);
-        let migration = Arc::new(MigrationManager::new(
-            node_id,
-            Arc::clone(&data_db),
-            snap_dir,
-            route_store.clone(),
-            Arc::clone(&groups),
-            Arc::clone(&rpc_pool),
-        ));
+        let groups = Arc::new(spawn_all_groups(gctx).await?);
         let initial_peers = Arc::new(SyncRwLock::new(Vec::new()));
-        let sync_ctx = SyncCtx {
-            node_id,
-            data_group_count: cfg.data_group_count,
-            auto_balance_leaders: cfg.auto_balance_leaders,
-            groups: Arc::clone(&groups),
-            route_store: route_store.clone(),
-            rpc_pool: Arc::clone(&rpc_pool),
-            initial_peers: Arc::clone(&initial_peers),
-        };
-        let rt = start_runtime(
+        let (migration, rt) = start_node_services(
+            cfg,
             raft_bind_addr,
-            cfg.heartbeat_interval_ms,
-            sync_ctx,
+            &data_db,
+            snap_dir,
+            &route_store,
+            &groups,
+            &rpc_pool,
+            &initial_peers,
             &pubsub,
-            &migration,
         )
         .await?;
         Ok(Self {
@@ -633,6 +592,56 @@ async fn heartbeat_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn start_node_services(
+    cfg: &ClusterConfig,
+    raft_bind_addr: &str,
+    data_db: &Arc<DataDB>,
+    snap_dir: PathBuf,
+    route_store: &RouteStore,
+    groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
+    rpc_pool: &Arc<RpcClientPool>,
+    initial_peers: &Arc<SyncRwLock<Vec<NodeEndpoint>>>,
+    pubsub: &Arc<PubSubHub>,
+) -> Result<(Arc<MigrationManager>, NodeRuntime)> {
+    let migration = Arc::new(MigrationManager::new(
+        u64::from(cfg.node_id),
+        Arc::clone(data_db),
+        snap_dir,
+        route_store.clone(),
+        Arc::clone(groups),
+        Arc::clone(rpc_pool),
+    ));
+    let sync_ctx = build_sync_ctx(cfg, groups, route_store, rpc_pool, initial_peers);
+    let rt = start_runtime(
+        raft_bind_addr,
+        cfg.heartbeat_interval_ms,
+        sync_ctx,
+        pubsub,
+        &migration,
+    )
+    .await?;
+    Ok((migration, rt))
+}
+
+fn build_sync_ctx(
+    cfg: &ClusterConfig,
+    groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
+    route_store: &RouteStore,
+    rpc_pool: &Arc<RpcClientPool>,
+    initial_peers: &Arc<SyncRwLock<Vec<NodeEndpoint>>>,
+) -> SyncCtx {
+    SyncCtx {
+        node_id: u64::from(cfg.node_id),
+        data_group_count: cfg.data_group_count,
+        auto_balance_leaders: cfg.auto_balance_leaders,
+        groups: Arc::clone(groups),
+        route_store: route_store.clone(),
+        rpc_pool: Arc::clone(rpc_pool),
+        initial_peers: Arc::clone(initial_peers),
+    }
+}
+
 type ClusterInfra = (
     Arc<RaftLogDB>,
     RouteStore,
@@ -685,13 +694,7 @@ async fn start_runtime(
 ) -> Result<NodeRuntime> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
-    let handler: Arc<dyn RpcHandler> = Arc::new(NodeRpcHandler {
-        groups: Arc::clone(&sync_ctx.groups),
-        append_workers: Arc::clone(&append_workers),
-        pubsub: Arc::clone(pubsub),
-        route_store: sync_ctx.route_store.clone(),
-        migration: Arc::clone(migration),
-    });
+    let handler = build_rpc_dispatcher(&sync_ctx, &append_workers, pubsub, migration);
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
     let heartbeat_task = tokio::spawn(heartbeat_loop(
         Arc::clone(&sync_ctx.groups),
@@ -705,6 +708,29 @@ async fn start_runtime(
         shutdown_tx,
         heartbeat_task,
         leader_sync_task,
+    })
+}
+
+fn build_rpc_dispatcher(
+    sync_ctx: &SyncCtx,
+    append_workers: &Arc<AppendWorkerPool>,
+    pubsub: &Arc<PubSubHub>,
+    migration: &Arc<MigrationManager>,
+) -> RpcDispatchFn {
+    let groups = Arc::clone(&sync_ctx.groups);
+    let workers = Arc::clone(append_workers);
+    let ps = Arc::clone(pubsub);
+    let rs = sync_ctx.route_store.clone();
+    let mig = Arc::clone(migration);
+    Arc::new(move |req| {
+        if let RpcRequest::AppendEntries { group_id, rpc } = req {
+            return workers.enqueue(group_id, rpc);
+        }
+        let g = Arc::clone(&groups);
+        let p = Arc::clone(&ps);
+        let r = rs.clone();
+        let m = Arc::clone(&mig);
+        Box::pin(async move { dispatch_rpc(&g, &p, &r, &m, req).await })
     })
 }
 

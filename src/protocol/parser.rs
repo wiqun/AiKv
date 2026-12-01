@@ -58,10 +58,12 @@ impl RespParser {
         }
     }
 
+    #[cfg(test)]
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.buf.clear();
         self.needed_hint = 0;

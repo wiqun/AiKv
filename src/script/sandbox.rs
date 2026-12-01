@@ -10,7 +10,7 @@ use bytes::Bytes;
 use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Table, Value, VmState};
 use rustc_hash::FxHashMap;
 
-use crate::common::{CommandFlags, Error, Result, ScriptConfig, lookup_bytes};
+use crate::common::{CommandFlags, CommandMeta, Error, Result, ScriptConfig, lookup_bytes};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::cache::sha1_hex;
@@ -357,7 +357,7 @@ fn install_redis_helpers(lua: &Lua, redis: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
-fn resolve_script_cmd(cmd_bytes: &[u8], read_only: bool) -> Result<&'static str> {
+fn resolve_script_cmd(cmd_bytes: &[u8], read_only: bool) -> Result<&'static CommandMeta> {
     let Some(meta) = lookup_bytes(cmd_bytes) else {
         return Err(Error::Script(
             "Unknown Redis command called from script".into(),
@@ -373,7 +373,7 @@ fn resolve_script_cmd(cmd_bytes: &[u8], read_only: bool) -> Result<&'static str>
             "Write commands are not allowed from read-only scripts.".into(),
         ));
     }
-    Ok(meta.name)
+    Ok(meta)
 }
 
 fn redis_dispatch(
@@ -398,15 +398,13 @@ fn redis_dispatch(
     }
 
     let mut st = state.borrow_mut();
-    let cmd_name = match resolve_script_cmd(&cmd_bytes, st.read_only) {
-        Ok(name) => name,
+    let meta = match resolve_script_cmd(&cmd_bytes, st.read_only) {
+        Ok(m) => m,
         Err(err) => return handle_cmd_err(lua, err, is_pcall),
     };
     let resp3 = st.resp3;
-    let res = engine.execute_in_overlay(&mut st.overlay, cmd_name, &cmd_args);
-    if !st.overlay.is_empty()
-        || lookup_bytes(&cmd_bytes).is_some_and(|m| m.flags.contains(CommandFlags::WRITE))
-    {
+    let res = engine.execute_meta_in_overlay(&mut st.overlay, meta, &cmd_args);
+    if !st.overlay.is_empty() || meta.flags.contains(CommandFlags::WRITE) {
         st.dirty.store(true, Ordering::Release);
     }
     drop(st);

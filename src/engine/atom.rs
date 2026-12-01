@@ -3,14 +3,14 @@
 use bytes::Bytes;
 use rustc_hash::FxHashSet;
 
-use crate::common::{Error, Result, check_arity, extract_keys, lookup_bytes};
+use crate::common::{CommandMeta, Error, Result, check_arity, extract_keys, lookup_bytes};
 use crate::engine::context::{ExecCtx, apply_batch_to_overlay};
 use crate::protocol::RespValue;
 use crate::storage::TxOverlay;
 
-type ParsedBatch = Vec<(String, Vec<Bytes>)>;
+type ResolvedBatch = Vec<(&'static CommandMeta, Vec<Bytes>)>;
 
-fn parse_json_batch(json_batch: &[u8]) -> Result<ParsedBatch> {
+fn parse_and_resolve_batch(json_batch: &[u8]) -> Result<ResolvedBatch> {
     let value: serde_json::Value = serde_json::from_slice(json_batch)
         .map_err(|e| Error::Command(format!("invalid JSON batch: {e}")))?;
     let rows = value
@@ -25,11 +25,17 @@ fn parse_json_batch(json_batch: &[u8]) -> Result<ParsedBatch> {
             return Err(Error::Command("invalid command in batch".into()));
         }
         let cmd_name = scalar_to_string(&items[0])?;
+        let meta = lookup_bytes(cmd_name.as_bytes())
+            .ok_or_else(|| Error::UnknownCommand(cmd_name.clone()))?;
+        if meta.name == "ATOM.EXEC" {
+            return Err(Error::Command("nested ATOM.EXEC is not allowed".into()));
+        }
         let mut args = Vec::with_capacity(items.len() - 1);
         for item in &items[1..] {
             args.push(Bytes::from(scalar_to_string(item)?));
         }
-        cmds.push((cmd_name, args));
+        check_arity(meta, args.len() + 1)?;
+        cmds.push((meta, args));
     }
     Ok(cmds)
 }
@@ -48,15 +54,9 @@ fn scalar_to_string(val: &serde_json::Value) -> Result<String> {
 
 /// 解析 `ATOM.EXEC` JSON 批命令并提取全部目标键 (供编排层锁与槽校验).
 pub fn extract_atom_exec_keys(json_batch: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let cmds = parse_json_batch(json_batch)?;
+    let cmds = parse_and_resolve_batch(json_batch)?;
     let mut all_keys = Vec::new();
-    for (cmd_name, args) in &cmds {
-        let meta = lookup_bytes(cmd_name.as_bytes())
-            .ok_or_else(|| Error::UnknownCommand(cmd_name.clone()))?;
-        if meta.name == "ATOM.EXEC" {
-            return Err(Error::Command("nested ATOM.EXEC is not allowed".into()));
-        }
-        check_arity(meta, args.len() + 1)?;
+    for (meta, args) in &cmds {
         let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         for k in extract_keys(meta, &arg_slices)? {
             all_keys.push(k.to_vec());
@@ -65,15 +65,9 @@ pub fn extract_atom_exec_keys(json_batch: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(all_keys)
 }
 
-fn ensure_no_duplicate_keys(cmds: &ParsedBatch) -> Result<()> {
+fn ensure_no_duplicate_keys(cmds: &ResolvedBatch) -> Result<()> {
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
-    for (cmd_name, args) in cmds {
-        let meta = lookup_bytes(cmd_name.as_bytes())
-            .ok_or_else(|| Error::UnknownCommand(cmd_name.clone()))?;
-        if meta.name == "ATOM.EXEC" {
-            return Err(Error::Command("nested ATOM.EXEC is not allowed".into()));
-        }
-        check_arity(meta, args.len() + 1)?;
+    for (meta, args) in cmds {
         let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         for k in extract_keys(meta, &arg_slices)? {
             if !seen.insert(k.to_vec()) {
@@ -85,7 +79,7 @@ fn ensure_no_duplicate_keys(cmds: &ParsedBatch) -> Result<()> {
 }
 
 pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let cmds = parse_json_batch(&args[0])?;
+    let cmds = parse_and_resolve_batch(&args[0])?;
     if cmds.is_empty() {
         return Ok(RespValue::Array(Some(Vec::new())));
     }
@@ -93,10 +87,10 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
 
     let mut child = TxOverlay::new(&*ctx.overlay);
     let mut results = Vec::with_capacity(cmds.len());
-    for (cmd_name, cmd_args) in cmds {
+    for (meta, cmd_args) in cmds {
         let resp = ctx
             .engine
-            .execute_in_overlay(&mut child, &cmd_name, &cmd_args)?;
+            .execute_meta_in_overlay(&mut child, meta, &cmd_args)?;
         if let RespValue::Error(msg) = resp {
             return Err(Error::Command(msg));
         }
@@ -111,28 +105,9 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
 mod tests {
     use super::*;
     use crate::engine::CommandEngine;
-    use crate::storage::StorageOp;
-    use crate::storage::view::tests::MemStoreView;
+    use crate::storage::MemStoreView;
 
-    fn exec(
-        engine: &CommandEngine,
-        base: &MemStoreView,
-        cmd: &str,
-        args: &[&[u8]],
-    ) -> Result<RespValue> {
-        let b_args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
-        let (resp, batch) = engine.execute(base, cmd, &b_args)?;
-        for op in batch.ops() {
-            match op {
-                StorageOp::Put { cf, key, value } => base.insert(*cf, key, value),
-                StorageOp::Delete { cf, key } => {
-                    base.cfs[*cf as usize].write().remove(key);
-                }
-                StorageOp::DeleteRange { .. } => {}
-            }
-        }
-        Ok(resp)
-    }
+    use crate::engine::tests::exec_mem as exec;
 
     #[test]
     fn eng_atom_01_02_commit_rollback_dup_and_extract() {

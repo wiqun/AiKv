@@ -276,28 +276,9 @@ fn cmd_hincrbyfloat(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespVal
 mod tests {
     use super::*;
     use crate::engine::CommandEngine;
-    use crate::storage::StorageOp;
-    use crate::storage::view::tests::MemStoreView;
+    use crate::storage::MemStoreView;
 
-    fn exec(
-        engine: &CommandEngine,
-        base: &MemStoreView,
-        cmd: &str,
-        args: &[&[u8]],
-    ) -> Result<RespValue> {
-        let b_args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
-        let (resp, batch) = engine.execute(base, cmd, &b_args)?;
-        for op in batch.ops() {
-            match op {
-                StorageOp::Put { cf, key, value } => base.insert(*cf, key, value),
-                StorageOp::Delete { cf, key } => {
-                    base.cfs[*cf as usize].write().remove(key);
-                }
-                StorageOp::DeleteRange { .. } => {}
-            }
-        }
-        Ok(resp)
-    }
+    use crate::engine::tests::exec_mem as exec;
 
     #[test]
     fn eng_hash_01_all_cmds_guards_and_empty_cleanup() {
@@ -348,9 +329,8 @@ mod tests {
             RespValue::Integer(0)
         );
         assert!(
-            base.cfs[CfKind::Meta as usize]
-                .read()
-                .get(&encode_meta_key(b"h"))
+            base.get_pinned(CfKind::Meta, &encode_meta_key(b"h"))
+                .expect("get")
                 .is_none()
         );
     }

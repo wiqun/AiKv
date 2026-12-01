@@ -45,6 +45,7 @@ pub enum RespValue {
         attributes: Vec<(RespValue, RespValue)>,
         data: Box<RespValue>,
     },
+    #[allow(dead_code)]
     StreamedString(Vec<Bytes>),
 }
 

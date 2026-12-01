@@ -11,19 +11,11 @@ use super::*;
 use crate::common::{AiKvConfig, ScriptConfig, ServerMetrics};
 use crate::engine::{CommandEngine, ManualClock};
 use crate::protocol::RespValue;
-use crate::storage::view::tests::MemStoreView;
-use crate::storage::{DataDB, StorageOp};
+use crate::storage::DataDB;
+use crate::storage::MemStoreView;
 
 fn apply_mem(base: &MemStoreView, batch: &crate::storage::StorageBatch) {
-    for op in batch.ops() {
-        match op {
-            StorageOp::Put { cf, key, value } => base.insert(*cf, key, value),
-            StorageOp::Delete { cf, key } => {
-                base.cfs[*cf as usize].write().remove(key);
-            }
-            StorageOp::DeleteRange { .. } => {}
-        }
-    }
+    base.apply_batch(batch);
 }
 
 fn eval_mem(

@@ -69,6 +69,7 @@ impl StorageWorkerPool {
             .map_err(|_| Error::Command("storage worker dropped before completing task".into()))
     }
 
+    #[cfg(test)]
     pub fn worker_count(&self) -> usize {
         self.handles.len()
     }

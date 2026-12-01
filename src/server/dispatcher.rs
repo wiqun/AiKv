@@ -49,8 +49,11 @@ impl Dispatcher {
             Ok(outcome) => outcome,
             Err(err) => {
                 self.metrics.record_error();
-                if matches!(err, Error::CrossSlot) {
-                    self.metrics.record_cross_slot_reject();
+                match err {
+                    Error::CrossSlot => self.metrics.record_cross_slot_reject(),
+                    Error::Moved { .. } => self.metrics.record_redirect_moved(),
+                    Error::Ask { .. } => self.metrics.record_redirect_ask(),
+                    _ => {}
                 }
                 DispatchOutcome::Reply(RespValue::Error(err.to_resp_error()))
             }
@@ -224,7 +227,7 @@ impl Dispatcher {
             self.record_metric(MetricOp::Script, started);
             return Ok(DispatchOutcome::Reply(resp));
         }
-        let (keys, argv) = parse_eval_args(&args)?;
+        let (keys, argv) = crate::script::parse_eval_args(&args)?;
         let ro = meta.name.ends_with("_RO");
         let slot = self.resolve_slot_and_route(&keys, !ro, asking, conn.readonly)?;
         let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
@@ -371,22 +374,6 @@ fn is_engine_server_cmd(name: &str) -> bool {
         name,
         "PING" | "ECHO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL" | "OBJECT"
     )
-}
-
-fn parse_eval_args(args: &[Bytes]) -> Result<(Vec<Bytes>, Vec<Bytes>)> {
-    let raw_cnt = std::str::from_utf8(&args[1]).map_err(|_| Error::NotInteger)?;
-    let numkeys: isize = raw_cnt.parse().map_err(|_| Error::NotInteger)?;
-    if numkeys < 0 {
-        return Err(Error::Syntax("Number of keys can't be negative".into()));
-    }
-    let numkeys = numkeys as usize;
-    let rest = &args[2..];
-    if rest.len() < numkeys {
-        return Err(Error::Syntax(
-            "Number of keys can't be greater than number of args".into(),
-        ));
-    }
-    Ok((rest[..numkeys].to_vec(), rest[numkeys..].to_vec()))
 }
 
 fn pubsub_ack(kind: &'static str, channel: Option<Bytes>, total: usize) -> RespValue {
