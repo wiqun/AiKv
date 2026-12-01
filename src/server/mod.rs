@@ -26,6 +26,7 @@ mod cluster_backend;
 mod cluster_cmd;
 mod connection;
 mod dispatcher;
+mod info;
 mod locks;
 mod worker;
 

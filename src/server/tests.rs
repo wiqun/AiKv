@@ -323,3 +323,77 @@ async fn object_respects_lazy_expiry_over_tcp() {
 
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"info_k1", b"info_v1"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SAVE"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"info_k1"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"info_v1")))
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"info_k1"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"info_v1")))
+    );
+
+    let RespValue::BulkString(Some(full_raw)) = cli.send_cmd(&[b"INFO"]).await else {
+        panic!("expected bulk string for INFO");
+    };
+    let full = String::from_utf8_lossy(&full_raw);
+    for hdr in [
+        "# Server",
+        "# Clients",
+        "# Stats",
+        "# Latency",
+        "# Storage",
+        "# Cluster",
+        "# Keyspace",
+    ] {
+        assert!(full.contains(hdr), "missing section {hdr}");
+    }
+    assert!(full.contains("cmd_latency_write:count=1,"));
+    assert!(full.contains("cmd_latency_read:count=2,"));
+    assert!(!full.contains("logical_write_bytes:0\r\n"));
+    assert!(!full.contains("wal_written_bytes:0\r\n"));
+    assert!(!full.contains("db_op_snapshot:count=0,"));
+    assert!(
+        !full.contains("block_cache_data_hits:0\r\n")
+            || !full.contains("block_cache_data_misses:0\r\n")
+    );
+
+    let RespValue::BulkString(Some(st_raw)) = cli.send_cmd(&[b"INFO", b"storage"]).await else {
+        panic!("expected bulk string for INFO storage");
+    };
+    let st = String::from_utf8_lossy(&st_raw);
+    assert!(st.contains("# Storage"));
+    assert!(!st.contains("# Server"));
+    assert!(!st.contains("# Latency"));
+
+    let RespValue::BulkString(Some(multi_raw)) =
+        cli.send_cmd(&[b"INFO", b"latency", b"stats"]).await
+    else {
+        panic!("expected bulk string for INFO latency stats");
+    };
+    let multi = String::from_utf8_lossy(&multi_raw);
+    assert!(multi.contains("# Stats"));
+    assert!(multi.contains("# Latency"));
+    assert!(!multi.contains("# Storage"));
+
+    assert_eq!(
+        cli.send_cmd(&[b"INFO", b"unknown_section"]).await,
+        RespValue::BulkString(Some(Bytes::new()))
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}

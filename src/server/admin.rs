@@ -7,12 +7,13 @@ use rustc_hash::FxHashSet;
 use tokio::sync::watch;
 
 use crate::common::{
-    AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, MetricOp, Result,
-    ServerMetrics, all_commands, command_count, is_bitfield_lsb_first, lookup_bytes,
+    AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, Result, ServerMetrics,
+    all_commands, command_count, lookup_bytes,
 };
 use crate::protocol::{ProtocolVersion, RespValue};
 use crate::pubsub::{SubscriberId, glob_match};
 use crate::server::backend::ExecutionBackend;
+use crate::server::info;
 use crate::server::worker::StorageWorkerPool;
 
 /// 单条 TCP 连接的会话元信息.
@@ -63,7 +64,7 @@ pub(crate) async fn dispatch_admin(
         "QUIT" => return Ok((RespValue::SimpleString("OK".into()), true)),
         "SELECT" => handle_select(args)?,
         "CLIENT" => handle_client(conn, args)?,
-        "INFO" => handle_info(ctx.config, ctx.backend, ctx.metrics),
+        "INFO" => info::handle_info(ctx.config, ctx.backend, ctx.metrics, args),
         "CONFIG" => handle_config(ctx.config, args)?,
         "COMMAND" => handle_command(args)?,
         "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool).await?,
@@ -210,44 +211,6 @@ fn handle_client(conn: &mut ConnMeta, args: &[Bytes]) -> Result<RespValue> {
         "PING" => Ok(RespValue::SimpleString("PONG".into())),
         _ => Err(Error::Command(format!("Unknown CLIENT subcommand '{sub}'"))),
     }
-}
-
-fn handle_info(
-    cfg: &AiKvConfig,
-    backend: &Arc<dyn ExecutionBackend>,
-    metrics: &Arc<ServerMetrics>,
-) -> RespValue {
-    let snap = metrics.snapshot();
-    let cache = backend.data_db().block_cache_stats();
-    let lsb = if is_bitfield_lsb_first() {
-        "lsb"
-    } else {
-        "msb"
-    };
-    let text = format!(
-        "# Server\r\naikv_version:{}\r\nbitfield_mode:{lsb}\r\n\
-         # Clients\r\nconnected_clients:{}\r\ntotal_connections_received:{}\r\n\
-         # Stats\r\ntotal_commands_processed:{}\r\ntotal_errors:{}\r\n\
-         read_commands:{}\r\nwrite_commands:{}\r\nscript_commands:{}\r\n\
-         eval_cache_hits:{}\r\neval_cache_misses:{}\r\n\
-         block_cache_hits:{}\r\nblock_cache_misses:{}\r\n\
-         # Cluster\r\ncluster_enabled:{}\r\n\
-         # Keyspace\r\ndb0:keys=0\r\n",
-        env!("CARGO_PKG_VERSION"),
-        snap.active_connections,
-        snap.total_connections,
-        snap.total_commands,
-        snap.total_errors,
-        snap.op_counts[MetricOp::Read as usize],
-        snap.op_counts[MetricOp::Write as usize],
-        snap.op_counts[MetricOp::Script as usize],
-        snap.eval_cache_hits,
-        snap.eval_cache_misses,
-        cache.hits,
-        cache.misses,
-        u8::from(cfg.cluster.enabled && backend.is_cluster_enabled()),
-    );
-    RespValue::BulkString(Some(Bytes::from(text)))
 }
 
 fn handle_config(cfg: &AiKvConfig, args: &[Bytes]) -> Result<RespValue> {
