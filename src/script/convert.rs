@@ -12,7 +12,9 @@ pub(crate) const MAX_RESP_DEPTH: usize = 128;
 pub(crate) fn lua_arg_to_bytes(val: &Value) -> mlua::Result<Bytes> {
     match val {
         Value::String(s) => Ok(Bytes::copy_from_slice(&s.as_bytes())),
-        Value::Integer(i) => Ok(Bytes::from(itoa::Buffer::new().format(*i).to_string())),
+        Value::Integer(i) => Ok(Bytes::copy_from_slice(
+            itoa::Buffer::new().format(*i).as_bytes(),
+        )),
         Value::Number(n) => {
             if !n.is_finite() {
                 return Err(mlua::Error::runtime(
@@ -21,9 +23,13 @@ pub(crate) fn lua_arg_to_bytes(val: &Value) -> mlua::Result<Bytes> {
             }
             if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
                 let i = *n as i64;
-                return Ok(Bytes::from(itoa::Buffer::new().format(i).to_string()));
+                return Ok(Bytes::copy_from_slice(
+                    itoa::Buffer::new().format(i).as_bytes(),
+                ));
             }
-            Ok(Bytes::from(ryu::Buffer::new().format(*n).to_string()))
+            Ok(Bytes::copy_from_slice(
+                ryu::Buffer::new().format(*n).as_bytes(),
+            ))
         }
         _ => Err(mlua::Error::runtime(
             "Lua redis() command arguments must be strings or integers",

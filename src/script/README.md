@@ -8,7 +8,7 @@
   - 维护 `ScriptCache` (`4096` 上限 LRU, 按原始字节存储脚本与 `40` 位小写 `SHA1` 映射) 与全局 `cache_epoch`;
   - 维护专用 OS 工作线程池, 每线程独占 `1` 个 `!Send` `mlua::Lua` VM, 冻结只读 `_G` 与内置库并在每次调用创建隔离 `env`;
   - 提供严格对齐 Redis 语义的 `cjson` (含 `cjson.safe`), `bit`, 二进制安全 `RespValue` <-> Lua 类型转换及 `redis.call`/`redis.pcall`;
-  - 通过 `lua.scope` 借用 `TxOverlay` 委托 `CommandEngine::execute_in_overlay` 执行命令, 强制 `EVAL_RO`/`EVALSHA_RO` 只读校验, 产出确定性 `StorageBatch`;
+  - 通过 `TxOverlay` 委托 `CommandEngine::execute_in_overlay` 执行命令, 强制 `EVAL_RO`/`EVALSHA_RO` 只读校验, 产出确定性 `StorageBatch`;
   - 维护 `ActiveRegistry` 每请求取消令牌 (`SCRIPT KILL`), 超时与内存限制防护.
 - **不做什么**:
   - 不持有 `SlotLock`/`KeyLock` 或执行跨槽路由校验 (`server`), 不直接落盘或提交共识 (`storage`/`cluster`);

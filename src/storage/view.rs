@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -51,15 +52,29 @@ pub struct OverlayDelta {
     cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
 }
 
+enum OverlayBase<'a> {
+    Borrowed(&'a dyn StoreView),
+    Owned(Arc<dyn StoreView>),
+}
+
+impl OverlayBase<'_> {
+    fn as_view(&self) -> &dyn StoreView {
+        match self {
+            Self::Borrowed(v) => *v,
+            Self::Owned(v) => v.as_ref(),
+        }
+    }
+}
+
 pub struct TxOverlay<'a> {
-    base: &'a dyn StoreView,
+    base: OverlayBase<'a>,
     cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
 }
 
 impl<'a> TxOverlay<'a> {
     pub fn new(base: &'a dyn StoreView) -> Self {
         Self {
-            base,
+            base: OverlayBase::Borrowed(base),
             cfs: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
         }
     }
@@ -107,6 +122,15 @@ impl<'a> TxOverlay<'a> {
     }
 }
 
+impl TxOverlay<'static> {
+    pub fn from_arc(base: Arc<dyn StoreView>) -> Self {
+        Self {
+            base: OverlayBase::Owned(base),
+            cfs: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+        }
+    }
+}
+
 impl StoreView for TxOverlay<'_> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         if let Some(entry) = self.cfs[cf as usize].get(key) {
@@ -115,7 +139,7 @@ impl StoreView for TxOverlay<'_> {
                 OverlayEntry::Delete => Ok(None),
             };
         }
-        self.base.get_pinned(cf, key)
+        self.base.as_view().get_pinned(cf, key)
     }
 
     fn scan_range(
@@ -128,13 +152,27 @@ impl StoreView for TxOverlay<'_> {
     ) -> Result<()> {
         let map = &self.cfs[cf as usize];
         if map.is_empty() {
-            return self.base.scan_range(cf, start, end, reverse, visitor);
+            return self
+                .base
+                .as_view()
+                .scan_range(cf, start, end, reverse, visitor);
         }
         let ov_items: Vec<(&[u8], &OverlayEntry)> = collect_overlay_range(map, start, end, reverse);
         if ov_items.is_empty() {
-            return self.base.scan_range(cf, start, end, reverse, visitor);
+            return self
+                .base
+                .as_view()
+                .scan_range(cf, start, end, reverse, visitor);
         }
-        merge_scan_with_overlay(self.base, cf, start, end, reverse, &ov_items, visitor)
+        merge_scan_with_overlay(
+            self.base.as_view(),
+            cf,
+            start,
+            end,
+            reverse,
+            &ov_items,
+            visitor,
+        )
     }
 }
 

@@ -234,10 +234,12 @@ impl Dispatcher {
         let (keys, argv) = crate::script::parse_eval_args(&args)?;
         let ro = meta.name.ends_with("_RO");
         let slot = self.resolve_slot_and_route(&keys, !ro, asking, conn.readonly)?;
-        let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
         let _guard = if ro {
             None
+        } else if let [single] = keys.as_slice() {
+            Some(self.locks.lock_slots_exclusive(&[single.as_ref()]).await)
         } else {
+            let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
             Some(self.locks.lock_slots_exclusive(&key_refs).await)
         };
         self.backend
@@ -262,8 +264,32 @@ impl Dispatcher {
         read_only: bool,
     ) -> Result<crate::script::ScriptOutput> {
         let (tx, rx) = oneshot::channel();
+        let standalone_write = !self.backend.is_cluster_enabled() && !read_only;
+        let view: Arc<dyn crate::storage::StoreView> = if standalone_write && !keys.is_empty() {
+            Arc::clone(self.backend.data_db()) as Arc<dyn crate::storage::StoreView>
+        } else {
+            self.backend.read_snapshot()
+        };
+        let commit_target = standalone_write.then(|| {
+            (
+                Arc::clone(self.backend.data_db()),
+                self.config.storage.sync_wal,
+            )
+        });
+        let on_done = move |mut res: Result<crate::script::ScriptOutput>| {
+            if let (Ok(out), Some((db, sync_wal))) = (&mut res, &commit_target)
+                && !out.batch.is_empty()
+            {
+                if let Err(err) = db.apply_batch(&out.batch, *sync_wal) {
+                    res = Err(err);
+                } else {
+                    out.batch = crate::storage::StorageBatch::new();
+                }
+            }
+            let _ = tx.send(res);
+        };
         let req = EvalRequest {
-            view: self.backend.read_snapshot(),
+            view,
             keys,
             argv,
             read_only,
@@ -271,13 +297,9 @@ impl Dispatcher {
         if cmd.starts_with("EVALSHA") {
             let sha = std::str::from_utf8(head)
                 .map_err(|_| Error::NoScript("No matching script. Please use EVAL.".into()))?;
-            self.scripts.submit_evalsha(sha, req, move |res| {
-                let _ = tx.send(res);
-            })?;
+            self.scripts.submit_evalsha(sha, req, on_done)?;
         } else {
-            self.scripts.submit_eval(head, req, move |res| {
-                let _ = tx.send(res);
-            })?;
+            self.scripts.submit_eval(head, req, on_done)?;
         }
         rx.await
             .map_err(|_| Error::Script("script worker dropped before completion".into()))?

@@ -13,10 +13,42 @@ use crate::common::{Error, Result, ScriptConfig};
 use crate::engine::CommandEngine;
 use crate::script::sandbox::{LuaSandbox, ScriptOutput, WorkerExecInput};
 
+/// 单次脚本请求共享的取消与写脏原子标志.
+pub(crate) struct ActiveFlags {
+    cancel: AtomicBool,
+    dirty: AtomicBool,
+}
+
+impl ActiveFlags {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancel: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        if !self.dirty.load(Ordering::Relaxed) {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+}
+
 struct ActiveEntry {
     id: u64,
-    cancel: Arc<AtomicBool>,
-    dirty: Arc<AtomicBool>,
+    flags: Arc<ActiveFlags>,
 }
 
 /// 在途脚本请求注册表, 支持按请求 ID 或最老只读脚本精确取消 (`SCRIPT KILL`).
@@ -44,13 +76,9 @@ impl ActiveRegistry {
         })
     }
 
-    pub(crate) fn register(
-        self: &Arc<Self>,
-        cancel: Arc<AtomicBool>,
-        dirty: Arc<AtomicBool>,
-    ) -> ActiveGuard {
+    pub(crate) fn register(self: &Arc<Self>, flags: Arc<ActiveFlags>) -> ActiveGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.running.lock().push(ActiveEntry { id, cancel, dirty });
+        self.running.lock().push(ActiveEntry { id, flags });
         ActiveGuard {
             id,
             registry: Arc::clone(self),
@@ -66,8 +94,8 @@ impl ActiveRegistry {
             ));
         }
         for entry in guard.iter() {
-            if !entry.dirty.load(Ordering::Acquire) {
-                entry.cancel.store(true, Ordering::Release);
+            if !entry.flags.is_dirty() {
+                entry.flags.cancel();
                 return Ok(());
             }
         }
@@ -85,13 +113,13 @@ impl ActiveRegistry {
                 "NOTBUSY No matching script request in execution.".into(),
             ));
         };
-        if entry.dirty.load(Ordering::Acquire) {
+        if entry.flags.is_dirty() {
             return Err(Error::Script(
                 "UNKILLABLE Sorry the script already executed write commands against the dataset."
                     .into(),
             ));
         }
-        entry.cancel.store(true, Ordering::Release);
+        entry.flags.cancel();
         Ok(())
     }
 }
@@ -200,7 +228,7 @@ fn worker_loop(
     epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
-    let mut sandbox = match LuaSandbox::new(&cfg) {
+    let mut sandbox = match LuaSandbox::new(&cfg, engine) {
         Ok(sb) => {
             let _ = init_tx.send(Ok(()));
             sb
@@ -232,7 +260,7 @@ fn worker_loop(
                 guard,
                 on_done,
             } => {
-                let res = sandbox.execute(&engine, epoch(), &input);
+                let res = sandbox.execute(epoch(), &input);
                 drop(guard);
                 on_done(res);
             }

@@ -1,7 +1,6 @@
 //! 线程独占 `!Send` `Lua 5.1` 脚本运行时组件 (`ScriptRuntime`).
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 use bytes::Bytes;
@@ -10,7 +9,7 @@ use crate::common::{Error, Result, ScriptConfig, ServerMetrics};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::cache::{CachedScript, ScriptCache};
-use crate::script::pool::{ActiveRegistry, WorkerPool, WorkerTask};
+use crate::script::pool::{ActiveFlags, ActiveRegistry, WorkerPool, WorkerTask};
 use crate::script::sandbox::WorkerExecInput;
 use crate::storage::StoreView;
 
@@ -111,7 +110,7 @@ impl ScriptRuntime {
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
         let entry = self.cache.insert_bytes(Bytes::copy_from_slice(script));
-        self.submit_entry(&entry, req, on_done)
+        self.submit_entry(entry, req, on_done)
     }
 
     /// 非阻塞提交 `EVALSHA`/`EVALSHA_RO` 请求并在完成时回调, 未命中直接返回 `Error::NoScript`.
@@ -120,7 +119,7 @@ impl ScriptRuntime {
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
         let entry = self.lookup_cached_sha(sha1)?;
-        self.submit_entry(&entry, req, on_done)
+        self.submit_entry(entry, req, on_done)
     }
 
     /// 预编译校验脚本语法并写入 `ScriptCache`, 返回 `40` 位小写 `SHA1`.
@@ -231,7 +230,7 @@ impl ScriptRuntime {
             argv,
             read_only,
         };
-        self.exec_sync(&entry, req)
+        self.exec_sync(entry, req)
     }
 
     #[cfg(test)]
@@ -250,7 +249,7 @@ impl ScriptRuntime {
             argv,
             read_only,
         };
-        self.exec_sync(&entry, req)
+        self.exec_sync(entry, req)
     }
 
     fn lookup_cached_sha(&self, sha1: &str) -> Result<Arc<CachedScript>> {
@@ -269,7 +268,7 @@ impl ScriptRuntime {
     }
 
     #[cfg(test)]
-    fn exec_sync(&self, entry: &CachedScript, req: EvalRequest) -> Result<ScriptOutput> {
+    fn exec_sync(&self, entry: Arc<CachedScript>, req: EvalRequest) -> Result<ScriptOutput> {
         let (tx, rx) = mpsc::sync_channel::<Result<ScriptOutput>>(1);
         self.submit_entry(entry, req, move |res| {
             let _ = tx.send(res);
@@ -278,25 +277,20 @@ impl ScriptRuntime {
             .map_err(|_| Error::Script("Lua worker thread exited before completing task".into()))?
     }
 
-    fn submit_entry<F>(&self, entry: &CachedScript, req: EvalRequest, on_done: F) -> Result<u64>
+    fn submit_entry<F>(&self, entry: Arc<CachedScript>, req: EvalRequest, on_done: F) -> Result<u64>
     where
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let dirty = Arc::new(AtomicBool::new(false));
-        let guard = self
-            .active
-            .register(Arc::clone(&cancel), Arc::clone(&dirty));
+        let flags = Arc::new(ActiveFlags::new());
+        let guard = self.active.register(Arc::clone(&flags));
         let req_id = guard_id(&guard);
         let input = WorkerExecInput {
-            sha1: entry.sha1.clone(),
-            source: entry.source.clone(),
+            entry,
             view: req.view,
             keys: req.keys,
             argv: req.argv,
             read_only: req.read_only,
-            cancel,
-            dirty,
+            flags,
         };
         self.pool.submit(WorkerTask::Exec {
             input,
