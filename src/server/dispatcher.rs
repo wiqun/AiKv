@@ -316,17 +316,27 @@ impl Dispatcher {
         let keys = extract_atom_exec_keys(&args[0])?;
         let slot = self.resolve_slot_and_route(&keys, true, asking, conn.readonly)?;
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-        let _guard = self.locks.lock_keys_write(&key_refs).await;
-        let route = ExecRoute {
-            slot,
-            is_write: true,
-            asking,
-            readonly_conn: conn.readonly,
+        let resp = if self.backend.is_cluster_enabled() {
+            let _guard = self.locks.lock_keys_write(&key_refs).await;
+            let route = ExecRoute {
+                slot,
+                is_write: true,
+                asking,
+                readonly_conn: conn.readonly,
+            };
+            self.backend
+                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                .await?
+        } else {
+            let route = ExecRoute {
+                slot,
+                is_write: true,
+                asking,
+                readonly_conn: conn.readonly,
+            };
+            self.exec_standalone_write_locked(&key_refs, route, meta, &args)
+                .await?
         };
-        let resp = self
-            .backend
-            .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
-            .await?;
         self.record_metric(MetricOp::AtomExec, started);
         Ok(DispatchOutcome::Reply(resp))
     }
@@ -352,23 +362,46 @@ impl Dispatcher {
             && keys.len() == 1
             && let (Some(coalescer), Some(s)) = (&self.coalescer, slot)
         {
-            let key = Bytes::copy_from_slice(keys[0]);
-            coalescer.submit(key, s, meta, args).await?
-        } else {
-            let _guard = if is_ro {
-                None
+            if let Some(fast) = coalescer.try_fast_direct(keys[0], s, meta, &args) {
+                fast?
             } else {
-                Some(self.locks.lock_keys_write(&keys).await)
-            };
+                let key = Bytes::copy_from_slice(keys[0]);
+                coalescer.submit(key, s, meta, args).await?
+            }
+        } else {
             let route = ExecRoute {
                 slot,
                 is_write: !is_ro,
                 asking,
                 readonly_conn: conn.readonly,
             };
-            self.backend
-                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
-                .await?
+            if !self.backend.is_cluster_enabled() && !matches!(meta.name, "KEYS" | "SCAN") {
+                if is_ro {
+                    match self
+                        .backend
+                        .execute_standalone_direct(&self.engine, route, meta, &args)
+                    {
+                        Some(r) => r?,
+                        None => {
+                            self.backend
+                                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                                .await?
+                        }
+                    }
+                } else {
+                    self.exec_standalone_write_locked(&keys, route, meta, &args)
+                        .await?
+                }
+            } else {
+                let _guard = if is_ro {
+                    None
+                } else {
+                    Some(self.locks.lock_keys_write(&keys).await)
+                };
+                self.backend
+                    .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                    .await?
+            }
         };
         self.record_metric(
             if is_ro {
@@ -393,22 +426,45 @@ impl Dispatcher {
         let key_ref = [args[0].as_ref()];
         let slot = self.resolve_slot_and_route(&key_ref, !is_ro, asking, conn.readonly)?;
         let resp = if !is_ro && let (Some(coalescer), Some(s)) = (&self.coalescer, slot) {
-            coalescer.submit(args[0].clone(), s, meta, args).await?
-        } else {
-            let _guard = if is_ro {
-                None
+            if let Some(fast) = coalescer.try_fast_direct(&args[0], s, meta, &args) {
+                fast?
             } else {
-                Some(self.locks.lock_keys_write(&key_ref).await)
-            };
+                coalescer.submit(args[0].clone(), s, meta, args).await?
+            }
+        } else {
             let route = ExecRoute {
                 slot,
                 is_write: !is_ro,
                 asking,
                 readonly_conn: conn.readonly,
             };
-            self.backend
-                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
-                .await?
+            if !self.backend.is_cluster_enabled() && !matches!(meta.name, "KEYS" | "SCAN") {
+                if is_ro {
+                    match self
+                        .backend
+                        .execute_standalone_direct(&self.engine, route, meta, &args)
+                    {
+                        Some(r) => r?,
+                        None => {
+                            self.backend
+                                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                                .await?
+                        }
+                    }
+                } else {
+                    self.exec_standalone_write_locked(&key_ref, route, meta, &args)
+                        .await?
+                }
+            } else {
+                let _guard = if is_ro {
+                    None
+                } else {
+                    Some(self.locks.lock_keys_write(&key_ref).await)
+                };
+                self.backend
+                    .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                    .await?
+            }
         };
         self.record_metric(
             if is_ro {
@@ -542,6 +598,11 @@ impl Dispatcher {
         let started = Instant::now();
         let batch_res = if was_write {
             self.run_locked_write_batch(items).await
+        } else if let Some(res) = self
+            .backend
+            .execute_readonly_batch_direct(&self.engine, &items)
+        {
+            Ok(res)
         } else {
             self.backend
                 .execute_readonly_batch(Arc::clone(&self.engine), items)
@@ -549,6 +610,37 @@ impl Dispatcher {
         };
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.encode_batch_results(batch_res, &ops, elapsed_us, conn.protocol, write_buf);
+    }
+
+    async fn exec_standalone_write_locked(
+        &self,
+        keys: &[&[u8]],
+        route: ExecRoute,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
+        if let Some(guard) = self.locks.try_lock_keys_write_sync(keys) {
+            let opt = self
+                .backend
+                .execute_standalone_direct(&self.engine, route, meta, args);
+            drop(guard);
+            if let Some(r) = opt {
+                return r;
+            }
+        } else {
+            let _slot_guards = self.locks.lock_slot_reads_async(keys).await;
+            let _key_guards = self.locks.lock_sync_keys_only(keys);
+            if let Some(r) = self
+                .backend
+                .execute_standalone_direct(&self.engine, route, meta, args)
+            {
+                return r;
+            }
+        }
+        let _guard = self.locks.lock_keys_write(keys).await;
+        self.backend
+            .execute_and_commit(Arc::clone(&self.engine), route, meta, args.to_vec())
+            .await
     }
 
     async fn run_locked_write_batch(
@@ -565,6 +657,23 @@ impl Dispatcher {
             }
         }
         let key_refs: Vec<&[u8]> = write_keys.iter().map(Vec::as_slice).collect();
+        if let Some(_guard) = self.locks.try_lock_keys_write_sync(&key_refs)
+            && let Some(res) = self
+                .backend
+                .execute_write_batch_direct(&self.engine, &items)
+        {
+            return Ok(res);
+        }
+        {
+            let _slot_guards = self.locks.lock_slot_reads_async(&key_refs).await;
+            let _key_guards = self.locks.lock_sync_keys_only(&key_refs);
+            if let Some(res) = self
+                .backend
+                .execute_write_batch_direct(&self.engine, &items)
+            {
+                return Ok(res);
+            }
+        }
         let _guard = self.locks.lock_keys_write(&key_refs).await;
         self.backend
             .execute_write_batch(Arc::clone(&self.engine), items)

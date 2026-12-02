@@ -1,6 +1,6 @@
 //! 异步网络编排服务端 (`AiKvServer`), 生命周期状态机 (`ServerState`) 与配置文件加载.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::cluster::{ClusterNode, NodeEndpoint};
@@ -98,8 +98,9 @@ pub struct AiKvServer {
     db: Arc<DataDB>,
     io_pool: Arc<StorageWorkerPool>,
     cluster: Option<Arc<ClusterNode>>,
+    consensus_rt: Option<tokio::runtime::Runtime>,
     shutdown_tx: watch::Sender<bool>,
-    accept_task: JoinHandle<()>,
+    worker_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl AiKvServer {
@@ -121,20 +122,24 @@ impl AiKvServer {
             Arc::clone(&pubsub),
             cfg.storage.sync_wal,
         ));
-        let listener = TcpListener::bind(&cfg.server.bind).await?;
-        Self::start_with_listener(cfg, state, db, io_pool, pubsub, backend, listener, None).await
+        let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
+        Self::start_with_listeners(
+            cfg, state, db, io_pool, pubsub, backend, local_addr, listeners, None, None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn start_with_listener(
+    fn start_with_listeners(
         cfg: AiKvConfig,
         state: Arc<AtomicU8>,
         db: Arc<DataDB>,
         io_pool: Arc<StorageWorkerPool>,
         pubsub: Arc<PubSubHub>,
         backend: Arc<dyn ExecutionBackend>,
-        listener: TcpListener,
+        local_addr: SocketAddr,
+        listeners: Vec<std::net::TcpListener>,
         cluster: Option<Arc<ClusterNode>>,
+        consensus_rt: Option<tokio::runtime::Runtime>,
     ) -> Result<Self> {
         let metrics = Arc::new(ServerMetrics::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -146,15 +151,10 @@ impl AiKvServer {
             &metrics,
             shutdown_tx.clone(),
         )?;
-        let local_addr = listener.local_addr()?;
         state.store(ServerState::Running as u8, Ordering::Release);
-        info!(addr = %local_addr, "AiKv server listening");
-        let accept_task = tokio::spawn(accept_loop(
-            listener,
-            dispatcher,
-            shutdown_rx,
-            cfg.server.max_clients,
-        ));
+        info!(addr = %local_addr, workers = listeners.len(), "AiKv server listening");
+        let worker_handles =
+            spawn_worker_runtimes(listeners, dispatcher, shutdown_rx, cfg.server.max_clients)?;
         Ok(Self {
             local_addr,
             state,
@@ -162,8 +162,9 @@ impl AiKvServer {
             db,
             io_pool,
             cluster,
+            consensus_rt,
             shutdown_tx,
-            accept_task,
+            worker_handles,
         })
     }
 
@@ -193,9 +194,24 @@ impl AiKvServer {
         self.state
             .store(ServerState::Draining as u8, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
-        let _ = self.accept_task.await;
-        if let Some(cluster) = &self.cluster {
-            cluster.stop().await?;
+        let handles = self.worker_handles;
+        let _ = tokio::task::spawn_blocking(move || {
+            for h in handles {
+                let _ = h.join();
+            }
+        })
+        .await;
+        if let Some(cluster) = self.cluster {
+            if let Some(rt) = self.consensus_rt {
+                let c = Arc::clone(&cluster);
+                let stop_res = rt.spawn(async move { c.stop().await }).await;
+                let _ = tokio::task::spawn_blocking(move || drop(rt)).await;
+                if let Ok(res) = stop_res {
+                    res?;
+                }
+            } else {
+                cluster.stop().await?;
+            }
         }
         let db = Arc::clone(&self.db);
         self.io_pool.run(move || db.flush_all()).await??;
@@ -267,7 +283,7 @@ fn build_cluster_peers(
 
 async fn init_cluster_node(
     cfg: &AiKvConfig,
-    listener: &TcpListener,
+    local_addr: SocketAddr,
     db: &Arc<DataDB>,
     pubsub: &Arc<PubSubHub>,
 ) -> Result<Arc<ClusterNode>> {
@@ -275,12 +291,7 @@ async fn init_cluster_node(
         .cluster
         .advertise_client_addr
         .clone()
-        .unwrap_or_else(|| {
-            listener
-                .local_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default()
-        });
+        .unwrap_or_else(|| local_addr.to_string());
     let cluster = Arc::new(
         ClusterNode::start(
             &cfg.cluster,
@@ -311,23 +322,119 @@ async fn start_cluster_server(
     io_pool: Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
 ) -> Result<AiKvServer> {
-    let listener = TcpListener::bind(&cfg.server.bind).await?;
-    let cluster = init_cluster_node(&cfg, &listener, &db, &pubsub).await?;
+    let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
+    let consensus_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("aikv-raft")
+        .enable_all()
+        .build()?;
+    let cfg_c = cfg.clone();
+    let db_c = Arc::clone(&db);
+    let pubsub_c = Arc::clone(&pubsub);
+    let cluster = consensus_rt
+        .spawn(async move { init_cluster_node(&cfg_c, local_addr, &db_c, &pubsub_c).await })
+        .await
+        .map_err(|e| Error::Command(format!("consensus runtime join failed: {e}")))??;
     let backend: Arc<dyn ExecutionBackend> = Arc::new(ClusterBackend::new(
         Arc::clone(&cluster),
         Arc::clone(&io_pool),
     ));
-    AiKvServer::start_with_listener(
+    AiKvServer::start_with_listeners(
         cfg,
         state,
         db,
         io_pool,
         pubsub,
         backend,
-        listener,
+        local_addr,
+        listeners,
         Some(cluster),
+        Some(consensus_rt),
     )
-    .await
+}
+
+fn resolve_worker_threads(configured: usize) -> usize {
+    if configured > 0 {
+        configured
+    } else {
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8)
+    }
+}
+
+fn prepare_worker_listeners(
+    srv_cfg: &crate::common::ServerConfig,
+) -> Result<(SocketAddr, Vec<std::net::TcpListener>)> {
+    let addr =
+        srv_cfg.bind.to_socket_addrs()?.next().ok_or_else(|| {
+            Error::Config(format!("cannot resolve bind address: {}", srv_cfg.bind))
+        })?;
+    if addr.port() == 0 {
+        let std_listener = std::net::TcpListener::bind(addr)?;
+        std_listener.set_nonblocking(true)?;
+        let actual = std_listener.local_addr()?;
+        return Ok((actual, vec![std_listener]));
+    }
+    let count = resolve_worker_threads(srv_cfg.worker_threads);
+    let mut listeners = Vec::with_capacity(count);
+    for _ in 0..count {
+        listeners.push(bind_reuseport_listener(addr, 1024)?);
+    }
+    Ok((addr, listeners))
+}
+
+fn bind_reuseport_listener(addr: SocketAddr, backlog: i32) -> Result<std::net::TcpListener> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(backlog)?;
+    Ok(sock.into())
+}
+
+fn spawn_worker_runtimes(
+    listeners: Vec<std::net::TcpListener>,
+    dispatcher: Arc<Dispatcher>,
+    shutdown_rx: watch::Receiver<bool>,
+    max_clients: usize,
+) -> Result<Vec<std::thread::JoinHandle<()>>> {
+    let total = listeners.len().max(1);
+    let per_worker_clients = (max_clients / total).max(1);
+    let mut handles = Vec::with_capacity(listeners.len());
+    for (idx, std_listener) in listeners.into_iter().enumerate() {
+        let d = Arc::clone(&dispatcher);
+        let rx = shutdown_rx.clone();
+        let h = std::thread::Builder::new()
+            .name(format!("aikv-worker-{idx}"))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    error!(worker = idx, "failed to build worker runtime");
+                    return;
+                };
+                rt.block_on(async move {
+                    match TcpListener::from_std(std_listener) {
+                        Ok(listener) => accept_loop(listener, d, rx, per_worker_clients).await,
+                        Err(err) => {
+                            error!(worker = idx, error = %err, "failed to wrap TcpListener")
+                        }
+                    }
+                });
+            })
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        handles.push(h);
+    }
+    Ok(handles)
 }
 
 async fn accept_loop(

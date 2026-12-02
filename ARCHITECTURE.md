@@ -41,7 +41,7 @@ flowchart TD
 - **单一同步命令引擎**: 普通命令, `Lua 5.1` (`redis.call`) 与 `ATOM.EXEC` 100% 复用唯一一套同步 `CommandEngine`, 统一读写 `StoreView` + 内存 `TxOverlay` 并产出 `WriteBatch`; 单机与集群仅在 `ExecutionBackend` 提交层分流.
 - **节点级双库隔离与三列族布局**: 节点级单对 `DataDB` (`MetaCF`, `SubkeyCF`, `RaftMetaCF`) 与 `RaftLogDB` 物理隔离 (`RaftLogDB` 独占小配额 `WriteBufferManager` 与 `BlockCache`, 两库仅按需共享 `TableCache`), 彻底防止共享写缓冲背压跨库传导并隔离业务 `WriteStall` 故障域.
 - **统一二进制安全编码与 O(1) 删除**: 单机与集群共用 `[slot_id: 2B BE]` 前置 `MetaKey` 与长度定界 `Subkey`; 集合统一走 `MetaKey` + `CollectionVersion` + `Subkey`, `DEL` 恒为 O(1) 删 `MetaKey` 并由后台 `CompactionFilter` 异步回收; String 采用 `32 KiB` 阈值的 `InlineString` / `4 KiB` 稀疏 `ChunkedString` 双模自适应布局.
-- **异步网络与阻塞计算解耦**: `tokio` 网络线程仅做增量零 `$O(N^2)$` 拷贝协议编解码与异步连接调度, 全部 `AiDb` 同步磁盘 I/O 与 `LuaSandbox` 执行均隔离在专用工作线程池.
+- **异步网络与阻塞计算解耦**: `tokio` `WorkerRuntime` 仅做增量零 `$O(N^2)$` 拷贝协议编解码, 异步连接调度与单机常规读写直通; `openraft` 共识隔离于 `ConsensusRuntime`, `LuaSandbox` 与 `KEYS`/`SCAN`/运维命令运行在专用工作线程池.
 - **无死锁并发与零脏读线性一致**: 纯只读请求无锁直读 `SuperVersion`; 写请求遵守固定锁序 (`SlotLock` -> 升序 `KeyLock`) 并持锁至 `ExecutionBackend` 提交完成, 零全局 STW 锁与零未提交脏读.
 - **单源路由与精简依赖**: 集群拓扑以 `MetaRaft` 发布的 `RouteSnapshot` 为唯一事实源, 节点间通信走轻量复用 TCP `RpcTransport`, 服务端仅暴露固定单库 `DB 0`.
 

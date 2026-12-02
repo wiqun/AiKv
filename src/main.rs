@@ -10,6 +10,10 @@ use std::process;
 
 use aikv::{AiKvConfig, AiKvServer, Result, init_tracing, load_config_file};
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 struct CliArgs {
     config: Option<PathBuf>,
     bind: Option<String>,
@@ -75,7 +79,7 @@ fn next_val(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
         .ok_or_else(|| aikv::Error::Config(format!("missing value for {flag}")))
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     init_tracing("info");
     if let Err(err) = run().await {

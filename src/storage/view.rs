@@ -13,6 +13,13 @@ pub type ScanVisitor<'v> = &'v mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
 
 pub trait StoreView: Send + Sync {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>>;
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            out.push(self.get_pinned(cf, key)?);
+        }
+        Ok(out)
+    }
     fn scan_range(
         &self,
         cf: CfKind,
@@ -26,6 +33,10 @@ pub trait StoreView: Send + Sync {
 impl<T: StoreView + ?Sized> StoreView for std::sync::Arc<T> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         (**self).get_pinned(cf, key)
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        (**self).multi_get_pinned(cf, keys)
     }
 
     fn scan_range(
@@ -66,59 +77,115 @@ impl OverlayBase<'_> {
     }
 }
 
+enum OverlayStorage {
+    Map([BTreeMap<Vec<u8>, OverlayEntry>; 3]),
+    Direct(StorageBatch),
+}
+
 pub struct TxOverlay<'a> {
     base: OverlayBase<'a>,
-    cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
+    storage: OverlayStorage,
 }
 
 impl<'a> TxOverlay<'a> {
     pub fn new(base: &'a dyn StoreView) -> Self {
         Self {
             base: OverlayBase::Borrowed(base),
-            cfs: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
+        }
+    }
+
+    /// 构造直写模式覆盖层: 跳过 `BTreeMap` 缓冲, 写操作直接追加到 `StorageBatch`.
+    pub fn new_direct(base: &'a dyn StoreView) -> Self {
+        Self {
+            base: OverlayBase::Borrowed(base),
+            storage: OverlayStorage::Direct(StorageBatch::new()),
         }
     }
 
     pub fn put(&mut self, cf: CfKind, key: Vec<u8>, value: Vec<u8>) {
-        self.cfs[cf as usize].insert(key, OverlayEntry::Put(value));
+        match &mut self.storage {
+            OverlayStorage::Map(cfs) => {
+                cfs[cf as usize].insert(key, OverlayEntry::Put(value));
+            }
+            OverlayStorage::Direct(batch) => {
+                batch.push(StorageOp::Put { cf, key, value });
+            }
+        }
     }
 
     pub fn delete(&mut self, cf: CfKind, key: Vec<u8>) {
-        self.cfs[cf as usize].insert(key, OverlayEntry::Delete);
+        match &mut self.storage {
+            OverlayStorage::Map(cfs) => {
+                cfs[cf as usize].insert(key, OverlayEntry::Delete);
+            }
+            OverlayStorage::Direct(batch) => {
+                batch.push(StorageOp::Delete { cf, key });
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cfs.iter().all(BTreeMap::is_empty)
+        match &self.storage {
+            OverlayStorage::Map(cfs) => cfs.iter().all(BTreeMap::is_empty),
+            OverlayStorage::Direct(batch) => batch.is_empty(),
+        }
     }
 
     /// 导出无生命周期绑定的增量写集 (用于多命令合批时释放对基底 `TxOverlay` 的借用).
     pub fn into_delta(self) -> OverlayDelta {
-        OverlayDelta { cfs: self.cfs }
+        match self.storage {
+            OverlayStorage::Map(cfs) => OverlayDelta { cfs },
+            OverlayStorage::Direct(batch) => {
+                let mut cfs = [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()];
+                for op in batch.into_ops() {
+                    match op {
+                        StorageOp::Put { cf, key, value } => {
+                            cfs[cf as usize].insert(key, OverlayEntry::Put(value));
+                        }
+                        StorageOp::Delete { cf, key } => {
+                            cfs[cf as usize].insert(key, OverlayEntry::Delete);
+                        }
+                        StorageOp::DeleteRange { .. } => {}
+                    }
+                }
+                OverlayDelta { cfs }
+            }
+        }
     }
 
     /// 将子命令产出的 `OverlayDelta` 合并入当前覆盖层.
     pub fn merge_delta(&mut self, delta: OverlayDelta) {
-        for (dst, src) in self.cfs.iter_mut().zip(delta.cfs) {
-            dst.extend(src);
+        if let OverlayStorage::Map(cfs) = &mut self.storage {
+            for (dst, src) in cfs.iter_mut().zip(delta.cfs) {
+                dst.extend(src);
+            }
         }
     }
 
     pub fn into_batch(self) -> StorageBatch {
-        let mut batch = StorageBatch::new();
-        for (idx, map) in self.cfs.into_iter().enumerate() {
-            let cf = match idx {
-                0 => CfKind::Meta,
-                1 => CfKind::Subkey,
-                _ => CfKind::RaftMeta,
-            };
-            for (key, entry) in map {
-                match entry {
-                    OverlayEntry::Put(value) => batch.push(StorageOp::Put { cf, key, value }),
-                    OverlayEntry::Delete => batch.push(StorageOp::Delete { cf, key }),
+        match self.storage {
+            OverlayStorage::Direct(batch) => batch,
+            OverlayStorage::Map(cfs) => {
+                let mut batch = StorageBatch::new();
+                for (idx, map) in cfs.into_iter().enumerate() {
+                    let cf = match idx {
+                        0 => CfKind::Meta,
+                        1 => CfKind::Subkey,
+                        _ => CfKind::RaftMeta,
+                    };
+                    for (key, entry) in map {
+                        match entry {
+                            OverlayEntry::Put(value) => {
+                                batch.push(StorageOp::Put { cf, key, value })
+                            }
+                            OverlayEntry::Delete => batch.push(StorageOp::Delete { cf, key }),
+                        }
+                    }
                 }
+                batch
             }
         }
-        batch
     }
 }
 
@@ -126,20 +193,35 @@ impl TxOverlay<'static> {
     pub fn from_arc(base: Arc<dyn StoreView>) -> Self {
         Self {
             base: OverlayBase::Owned(base),
-            cfs: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
         }
     }
 }
 
 impl StoreView for TxOverlay<'_> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
-        if let Some(entry) = self.cfs[cf as usize].get(key) {
+        if let OverlayStorage::Map(cfs) = &self.storage
+            && let Some(entry) = cfs[cf as usize].get(key)
+        {
             return match entry {
                 OverlayEntry::Put(v) => Ok(Some(Bytes::copy_from_slice(v))),
                 OverlayEntry::Delete => Ok(None),
             };
         }
         self.base.as_view().get_pinned(cf, key)
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        if let OverlayStorage::Map(cfs) = &self.storage
+            && !cfs[cf as usize].is_empty()
+        {
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(self.get_pinned(cf, key)?);
+            }
+            return Ok(out);
+        }
+        self.base.as_view().multi_get_pinned(cf, keys)
     }
 
     fn scan_range(
@@ -150,7 +232,13 @@ impl StoreView for TxOverlay<'_> {
         reverse: bool,
         visitor: ScanVisitor<'_>,
     ) -> Result<()> {
-        let map = &self.cfs[cf as usize];
+        let OverlayStorage::Map(cfs) = &self.storage else {
+            return self
+                .base
+                .as_view()
+                .scan_range(cf, start, end, reverse, visitor);
+        };
+        let map = &cfs[cf as usize];
         if map.is_empty() {
             return self
                 .base

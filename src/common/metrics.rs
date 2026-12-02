@@ -33,11 +33,19 @@ pub struct MetricsSnapshot {
     pub op_durations: [HistogramSnapshot; NUM_METRIC_OPS],
 }
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedCounter(AtomicU64);
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedHistogram(AtomicHistogram);
+
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
     active_connections: AtomicU64,
     total_connections: AtomicU64,
-    total_commands: AtomicU64,
+    total_commands: PaddedCounter,
     total_errors: AtomicU64,
     cross_slot_rejects: AtomicU64,
     redirect_moved: AtomicU64,
@@ -45,8 +53,8 @@ pub struct ServerMetrics {
     eval_cache_hits: AtomicU64,
     eval_cache_misses: AtomicU64,
     pubsub_published: AtomicU64,
-    op_counts: [AtomicU64; NUM_METRIC_OPS],
-    op_durations: [AtomicHistogram; NUM_METRIC_OPS],
+    op_counts: [PaddedCounter; NUM_METRIC_OPS],
+    op_durations: [PaddedHistogram; NUM_METRIC_OPS],
 }
 
 impl ServerMetrics {
@@ -76,9 +84,9 @@ impl ServerMetrics {
 
     pub fn record_op(&self, op: MetricOp, duration_us: u64) {
         let idx = op as usize;
-        self.total_commands.fetch_add(1, Ordering::Relaxed);
-        self.op_counts[idx].fetch_add(1, Ordering::Relaxed);
-        self.op_durations[idx].record(duration_us);
+        self.total_commands.0.fetch_add(1, Ordering::Relaxed);
+        self.op_counts[idx].0.fetch_add(1, Ordering::Relaxed);
+        self.op_durations[idx].0.record(duration_us);
     }
 
     pub fn record_error(&self) {
@@ -113,13 +121,13 @@ impl ServerMetrics {
         let mut op_counts = [0u64; NUM_METRIC_OPS];
         let mut op_durations: [HistogramSnapshot; NUM_METRIC_OPS] = Default::default();
         for idx in 0..NUM_METRIC_OPS {
-            op_counts[idx] = self.op_counts[idx].load(Ordering::Relaxed);
-            op_durations[idx] = self.op_durations[idx].snapshot();
+            op_counts[idx] = self.op_counts[idx].0.load(Ordering::Relaxed);
+            op_durations[idx] = self.op_durations[idx].0.snapshot();
         }
         MetricsSnapshot {
             active_connections: self.active_connections.load(Ordering::Relaxed),
             total_connections: self.total_connections.load(Ordering::Relaxed),
-            total_commands: self.total_commands.load(Ordering::Relaxed),
+            total_commands: self.total_commands.0.load(Ordering::Relaxed),
             total_errors: self.total_errors.load(Ordering::Relaxed),
             cross_slot_rejects: self.cross_slot_rejects.load(Ordering::Relaxed),
             redirect_moved: self.redirect_moved.load(Ordering::Relaxed),

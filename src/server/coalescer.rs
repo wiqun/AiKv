@@ -109,6 +109,32 @@ impl StandaloneCoalescer {
         }
     }
 
+    /// 无竞争快速直通: 尝试零 `.await` 同步锁且分片空闲时直接原地执行, 跳过合批队列.
+    pub(crate) fn try_fast_direct(
+        &self,
+        key: &[u8],
+        slot: u16,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Option<Result<RespValue>> {
+        let lock_guard = self.locks.try_lock_single_sync(key)?;
+        let q_idx = self.locks.stripe_index(key) & (STRIPE_COUNT - 1);
+        if self.stripes[q_idx].lock().in_flight {
+            return None;
+        }
+        let route = ExecRoute {
+            slot: Some(slot),
+            is_write: true,
+            asking: false,
+            readonly_conn: false,
+        };
+        let res = self
+            .backend
+            .execute_standalone_direct(&self.engine, route, meta, args);
+        drop(lock_guard);
+        res
+    }
+
     pub(crate) async fn submit(
         &self,
         key: Bytes,
@@ -162,7 +188,7 @@ impl StandaloneCoalescer {
         args: Vec<Bytes>,
     ) -> Result<RespValue> {
         let mut guard = LeaderGuard::new(self.clone(), q_idx);
-        let lock_guard = self.locks.lock_keys_write(&[key.as_ref()]).await;
+        let slot_guard = self.locks.lock_slot_reads_async(&[key.as_ref()]).await;
         let followers = self.pop_matching_batch(q_idx, slot, lock_stripe, MAX_COALESCE_BATCH - 1);
         if followers.is_empty() {
             let route = ExecRoute {
@@ -171,11 +197,17 @@ impl StandaloneCoalescer {
                 asking: false,
                 readonly_conn: false,
             };
-            let res = self
-                .backend
-                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
-                .await;
-            drop(lock_guard);
+            let res = {
+                let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
+                match self
+                    .backend
+                    .execute_standalone_direct(&self.engine, route, meta, &args)
+                {
+                    Some(r) => r,
+                    None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
+                }
+            };
+            drop(slot_guard);
             self.try_complete_if_empty(q_idx, &mut guard);
             return res;
         }
@@ -186,11 +218,17 @@ impl StandaloneCoalescer {
             items.push((p.meta, p.args));
             txs.push(p.tx);
         }
-        let exec_res = self
-            .backend
-            .execute_write_batch(Arc::clone(&self.engine), items)
-            .await;
-        drop(lock_guard);
+        let exec_res = {
+            let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
+            match self
+                .backend
+                .execute_write_batch_direct(&self.engine, &items)
+            {
+                Some(r) => Ok(r),
+                None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
+            }
+        };
+        drop(slot_guard);
         self.try_complete_if_empty(q_idx, &mut guard);
         deliver_leader_batch(exec_res, txs)
     }
@@ -202,19 +240,28 @@ impl StandaloneCoalescer {
                 self.finish_queue(q_idx, &mut guard);
                 return;
             };
-            let lock_guard = self.locks.lock_keys_write(&[first_key.as_ref()]).await;
+            let slot_guard = self
+                .locks
+                .lock_slot_reads_async(&[first_key.as_ref()])
+                .await;
             let batch = self.pop_matching_batch(q_idx, slot, lock_stripe, MAX_COALESCE_BATCH);
             if batch.is_empty() {
-                drop(lock_guard);
+                drop(slot_guard);
                 continue;
             }
             let (items, txs): (Vec<BatchItem>, Vec<oneshot::Sender<Result<RespValue>>>) =
                 batch.into_iter().map(|p| ((p.meta, p.args), p.tx)).unzip();
-            let exec_res = self
-                .backend
-                .execute_write_batch(Arc::clone(&self.engine), items)
-                .await;
-            drop(lock_guard);
+            let exec_res = {
+                let _key_guard = self.locks.lock_sync_keys_only(&[first_key.as_ref()]);
+                match self
+                    .backend
+                    .execute_write_batch_direct(&self.engine, &items)
+                {
+                    Some(r) => Ok(r),
+                    None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
+                }
+            };
+            drop(slot_guard);
             deliver_batch_results(exec_res, txs);
             if self.try_complete_if_empty(q_idx, &mut guard) {
                 return;

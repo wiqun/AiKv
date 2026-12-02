@@ -25,6 +25,13 @@ impl Default for ParseLimits {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum BulkScan {
+    Incomplete(usize),
+    Fallback,
+    Ready { first_pos: usize, count: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
 enum FrameSpan {
     Simple(u8, usize, usize, usize),
     Bulk(Option<(usize, usize)>, usize),
@@ -105,6 +112,85 @@ impl RespParser {
         } else {
             self.parse_inline()
         }
+    }
+
+    /// 单遍快速解析 `*N` BulkString 命令数组为 `(cmd_name, args)`, 避免中间 `RespValue` 分配.
+    pub fn parse_command_fast(&mut self) -> Result<Option<(Bytes, Vec<Bytes>)>> {
+        self.skip_leading_empty_crlf();
+        if self.buf.is_empty() || self.buf.len() < self.needed_hint {
+            return Ok(None);
+        }
+        if self.buf[0] == b'*' {
+            match self.scan_bulk_command()? {
+                BulkScan::Incomplete(hint) => {
+                    self.needed_hint = hint;
+                    return Ok(None);
+                }
+                BulkScan::Ready { first_pos, count } => {
+                    self.buf.advance(first_pos);
+                    let cmd = self.take_bulk_bytes()?;
+                    let mut args = Vec::with_capacity(count - 1);
+                    for _ in 1..count {
+                        args.push(self.take_bulk_bytes()?);
+                    }
+                    self.needed_hint = 0;
+                    return Ok(Some((cmd, args)));
+                }
+                BulkScan::Fallback => {}
+            }
+        }
+        self.parse_next()?
+            .map(RespValue::into_command_args)
+            .transpose()
+    }
+
+    fn scan_bulk_command(&self) -> Result<BulkScan> {
+        let Some((line_end, mut cur)) = find_crlf(&self.buf, 0) else {
+            return Ok(BulkScan::Incomplete(self.buf.len() + 1));
+        };
+        let count = parse_len(&self.buf[1..line_end], true)?;
+        if count <= 0 {
+            return Ok(BulkScan::Fallback);
+        }
+        let first_pos = cur;
+        for _ in 0..count {
+            let Some((arg_end, body_pos)) = find_crlf(&self.buf, cur) else {
+                return Ok(BulkScan::Incomplete(self.buf.len() + 1));
+            };
+            if self.buf[cur] != b'$' {
+                return Ok(BulkScan::Fallback);
+            }
+            let len = parse_len(&self.buf[cur + 1..arg_end], true)?;
+            if len < 0 {
+                return Ok(BulkScan::Fallback);
+            }
+            let len = len as usize;
+            if len > self.limits.max_bulk_len {
+                return Err(Error::Protocol("bulk string exceeds max_bulk_len".into()));
+            }
+            let end = body_pos + len + 2;
+            if end > self.buf.len() {
+                return Ok(BulkScan::Incomplete(end));
+            }
+            if &self.buf[body_pos + len..end] != b"\r\n" {
+                return Err(Error::Protocol("bulk string missing CRLF".into()));
+            }
+            cur = end;
+        }
+        Ok(BulkScan::Ready {
+            first_pos,
+            count: count as usize,
+        })
+    }
+
+    fn take_bulk_bytes(&mut self) -> Result<Bytes> {
+        let (_, body_pos) = find_crlf(&self.buf, 0)
+            .ok_or_else(|| Error::Protocol("unexpected incomplete bulk header".into()))?;
+        let len = parse_len(&self.buf[1..body_pos - 2], false)? as usize;
+        self.buf.advance(body_pos);
+        let data = self.buf.split_to(len).freeze();
+        self.buf.advance(2);
+        Ok(data)
     }
 
     fn skip_leading_empty_crlf(&mut self) {
@@ -389,7 +475,7 @@ fn decode_simple(tag: u8, payload: &[u8]) -> Result<RespValue> {
     let s =
         std::str::from_utf8(payload).map_err(|_| Error::Protocol("invalid UTF-8 string".into()))?;
     match tag {
-        b'+' => Ok(RespValue::SimpleString(s.to_owned())),
+        b'+' => Ok(RespValue::SimpleString(s.to_owned().into())),
         b'-' => Ok(RespValue::Error(s.to_owned())),
         b':' => Ok(RespValue::Integer(
             s.parse()

@@ -1,5 +1,7 @@
 //! RESP2 + RESP3 协议值与协议版本定义.
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 
 use crate::common::{Error, Result};
@@ -24,7 +26,7 @@ impl ProtocolVersion {
 /// RESP2 + RESP3 协议值.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RespValue {
-    SimpleString(String),
+    SimpleString(Cow<'static, str>),
     Error(String),
     Integer(i64),
     BulkString(Option<Bytes>),
@@ -72,7 +74,10 @@ impl RespValue {
 fn extract_arg_bytes(val: RespValue) -> Result<Bytes> {
     match val {
         RespValue::BulkString(Some(b)) => Ok(b),
-        RespValue::SimpleString(s) => Ok(Bytes::from(s)),
+        RespValue::SimpleString(s) => Ok(match s {
+            Cow::Borrowed(b) => Bytes::from_static(b.as_bytes()),
+            Cow::Owned(o) => Bytes::from(o),
+        }),
         _ => Err(Error::Protocol(
             "command argument must be bulk or simple string".into(),
         )),

@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use parking_lot::{Mutex as SyncMutex, MutexGuard as SyncMutexGuard};
+use tokio::sync::{
+    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard,
+};
 
 use crate::common::{SLOT_COUNT, key_slot};
 
@@ -34,10 +37,29 @@ pub struct WriteLockGuard {
     _slot_write_guards: SlotWriteGuards,
 }
 
+/// 同步直通写锁守卫 (不跨 `.await` 持有); 析构先释放 `KeyLock`, 再释放 `SlotLock`.
+pub struct SyncWriteLockGuard<'a> {
+    _key_guards: SyncKeyGuards<'a>,
+    _slot_guards: SyncSlotReadGuards<'a>,
+}
+
+#[allow(dead_code)]
+enum SyncKeyGuards<'a> {
+    One(SyncMutexGuard<'a, ()>),
+    Many(Vec<SyncMutexGuard<'a, ()>>),
+}
+
+#[allow(dead_code)]
+enum SyncSlotReadGuards<'a> {
+    One(RwLockReadGuard<'a, ()>),
+    Many(Vec<RwLockReadGuard<'a, ()>>),
+}
+
 /// 两级固定全序写锁管理器 (`SlotLock` -> 去重升序 `KeyLock`).
 pub struct LockManager {
     slot_locks: Vec<Arc<RwLock<()>>>,
     key_locks: Vec<Arc<Mutex<()>>>,
+    sync_key_locks: Vec<SyncMutex<()>>,
     stripe_mask: usize,
 }
 
@@ -48,15 +70,74 @@ impl LockManager {
             .map(|_| Arc::new(RwLock::new(())))
             .collect();
         let key_locks = (0..stripes).map(|_| Arc::new(Mutex::new(()))).collect();
+        let sync_key_locks = (0..stripes).map(|_| SyncMutex::new(())).collect();
         Self {
             slot_locks,
             key_locks,
+            sync_key_locks,
             stripe_mask: stripes - 1,
         }
     }
 
     pub(crate) fn stripe_index(&self, key: &[u8]) -> usize {
         fnv1a_64(key) as usize & self.stripe_mask
+    }
+
+    /// 尝试零 `.await` 同步获取单键写锁 (`SlotLock::try_read` + `SyncKeyLock::try_lock`).
+    #[inline]
+    pub fn try_lock_single_sync(&self, key: &[u8]) -> Option<SyncWriteLockGuard<'_>> {
+        let slot_guard = self.slot_locks[key_slot(key) as usize].try_read().ok()?;
+        let key_guard = self.sync_key_locks[self.stripe_index(key)].try_lock()?;
+        Some(SyncWriteLockGuard {
+            _key_guards: SyncKeyGuards::One(key_guard),
+            _slot_guards: SyncSlotReadGuards::One(slot_guard),
+        })
+    }
+
+    /// 尝试零 `.await` 同步获取多键写锁 (`SlotLock::try_read` 全部命中时阻塞等待 `SyncKeyLock`, 遇写型 Lua 互斥返回 `None`).
+    pub fn try_lock_keys_write_sync(&self, keys: &[&[u8]]) -> Option<SyncWriteLockGuard<'_>> {
+        if let [single] = keys {
+            let slot_guard = self.slot_locks[key_slot(single) as usize].try_read().ok()?;
+            let key_guard = self.sync_key_locks[self.stripe_index(single)].lock();
+            return Some(SyncWriteLockGuard {
+                _key_guards: SyncKeyGuards::One(key_guard),
+                _slot_guards: SyncSlotReadGuards::One(slot_guard),
+            });
+        }
+        let slots = sorted_unique_slots(keys);
+        let mut slot_guards = Vec::with_capacity(slots.len());
+        for s in slots {
+            slot_guards.push(self.slot_locks[s as usize].try_read().ok()?);
+        }
+        let stripes = sorted_unique_stripes(keys, self.stripe_mask);
+        let mut key_guards = Vec::with_capacity(stripes.len());
+        for idx in stripes {
+            key_guards.push(self.sync_key_locks[idx].lock());
+        }
+        Some(SyncWriteLockGuard {
+            _key_guards: SyncKeyGuards::Many(key_guards),
+            _slot_guards: SyncSlotReadGuards::Many(slot_guards),
+        })
+    }
+
+    /// 异步等待全部目标 `SlotLock::read` (用于单机直通遇写型 Lua 互斥后的回退).
+    pub async fn lock_slot_reads_async(&self, keys: &[&[u8]]) -> Vec<OwnedRwLockReadGuard<()>> {
+        let slots = sorted_unique_slots(keys);
+        let mut guards = Vec::with_capacity(slots.len());
+        for s in slots {
+            guards.push(Arc::clone(&self.slot_locks[s as usize]).read_owned().await);
+        }
+        guards
+    }
+
+    /// 在已持有 `SlotLock::read` 的前提下同步获取去重升序 `SyncKeyLock` (不跨 `.await`).
+    pub fn lock_sync_keys_only(&self, keys: &[&[u8]]) -> Vec<SyncMutexGuard<'_, ()>> {
+        let stripes = sorted_unique_stripes(keys, self.stripe_mask);
+        let mut guards = Vec::with_capacity(stripes.len());
+        for idx in stripes {
+            guards.push(self.sync_key_locks[idx].lock());
+        }
+        guards
     }
 
     /// 显式目标键写: 获取去重升序 `SlotLock::read`, 再获取去重升序 `KeyLock`.

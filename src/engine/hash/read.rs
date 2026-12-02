@@ -40,12 +40,19 @@ pub(super) fn cmd_hmget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespVal
             }
         }
         Some((_, version, _)) => {
-            let mut sk = encode_subkey_prefix(&args[0], version, SubkeyTag::Hash);
-            let prefix_len = sk.len();
+            let prefix = encode_subkey_prefix(&args[0], version, SubkeyTag::Hash);
+            let total_len: usize = args[1..].iter().map(|f| prefix.len() + f.len()).sum();
+            let mut buf = Vec::with_capacity(total_len);
+            let mut ranges = Vec::with_capacity(args.len() - 1);
             for field in &args[1..] {
-                sk.truncate(prefix_len);
-                sk.extend_from_slice(field);
-                match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+                let start = buf.len();
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(field);
+                ranges.push((start, buf.len()));
+            }
+            let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+            for val in ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)? {
+                match val {
                     Some(v) => out.push(RespValue::BulkString(Some(v))),
                     None => out.push(nil_bulk()),
                 }

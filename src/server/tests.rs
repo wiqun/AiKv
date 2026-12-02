@@ -739,3 +739,50 @@ async fn round3_fast_paths_and_coalescer_correctness() {
 
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn srv_reuseport_multi_worker_direct_writes_and_lua_exclusion() {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
+    let port = probe.local_addr().expect("addr").port();
+    drop(probe);
+
+    let dir = tempdir().expect("tmp");
+    let mut cfg = AiKvConfig::for_testing();
+    cfg.server.bind = format!("127.0.0.1:{port}");
+    cfg.server.worker_threads = 3;
+    cfg.storage.data_dir = dir.path().to_string_lossy().into_owned();
+    let srv = AiKvServer::start(cfg).await.expect("start reuseport");
+    let addr = srv.local_addr();
+
+    let mut handles = Vec::new();
+    for i in 0..12u32 {
+        handles.push(tokio::spawn(async move {
+            let mut c = TestRespClient::connect(addr).await;
+            let key = format!("{{slot}}:k{i}");
+            assert_eq!(
+                c.send_cmd(&[b"SET", key.as_bytes(), b"v"]).await,
+                RespValue::SimpleString("OK".into())
+            );
+            assert_eq!(
+                c.send_cmd(&[b"GET", key.as_bytes()]).await,
+                RespValue::BulkString(Some(Bytes::from_static(b"v")))
+            );
+            let lua = "return redis.call('INCR', KEYS[1])";
+            assert!(matches!(
+                c.send_cmd(&[b"EVAL", lua.as_bytes(), b"1", b"{slot}:cnt"])
+                    .await,
+                RespValue::Integer(_)
+            ));
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+
+    let mut cli = TestRespClient::connect(addr).await;
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"{slot}:cnt"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"12")))
+    );
+    srv.shutdown().await.expect("shutdown");
+}

@@ -83,6 +83,10 @@ impl StorageBatch {
         &self.ops
     }
 
+    pub fn into_ops(self) -> Vec<StorageOp> {
+        self.ops
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + self.ops.len() * 24);
         out.extend_from_slice(&(self.ops.len() as u32).to_be_bytes());
