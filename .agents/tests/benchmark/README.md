@@ -1,6 +1,6 @@
 # 性能基准测试
 
-本目录存放面向通用协议 (`generic`, `[PG]`) 与业务负载 (`business`, `[PB]`) 的 `AiKv` 性能基准套件 (第 3 级). 过程报告存放于 gitignored 的 `issues/reports/<Env>-<MMDD>-<NN>.md`, 须在**独占低噪环境**按需触发.
+本目录存放面向通用协议 (`generic`, `[PG]`) 与业务负载 (`business`, `[PB]`) 的 `AiKv` 性能基准套件 (第 3 级). 过程报告存放于本地忽略目录 `<local-reports>/<Env>-<MMDD>-<NN>.md`, 须在**独占低噪环境**按需触发.
 
 - **报告与基线约定**: 过程调优报告不入库; 里程碑基线按 `doc-as-code` 五节 `BASELINE.md` 模板沉淀于同级 `BASELINE.md` (或 `BASELINE-<Env>.md`, 每环境仅留最新 1 份且仅经明确确认手动更新).
 
@@ -12,10 +12,10 @@
 ## 2. 执行命令
 
 ```sh
-uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile quick --mode both --report issues/reports/quick.md --render-charts
-uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile dev --mode both --report issues/reports/dev.md --render-charts
-uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile dev --mode cluster --baseline 127.0.0.1:6379 --baseline-label redis --report issues/reports/vs-redis.md --render-charts
-uv run --project .agents/tests python .agents/tests/benchmark/render_charts.py issues/reports/dev.md
+uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile quick --mode both --report <local-reports>/quick.md --render-charts
+uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile dev --mode both --report <local-reports>/dev.md --render-charts
+uv run --project .agents/tests python .agents/tests/benchmark/run.py --profile dev --mode cluster --baseline 127.0.0.1:6379 --baseline-label redis --report <local-reports>/vs-redis.md --render-charts
+uv run --project .agents/tests python .agents/tests/benchmark/render_charts.py <local-reports>/dev.md
 ```
 
 ## 3. 压测场景与基线对比表 (`[PG]` + `[PB]`)

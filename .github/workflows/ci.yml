@@ -30,8 +30,8 @@ jobs:
       - name: 格式与静态检查
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
 
   whitebox-tests:
     name: 组件白盒测试

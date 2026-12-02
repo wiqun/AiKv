@@ -8,12 +8,6 @@
 
 测试严格遵循 `doc-as-code` **三层从快到慢递进**与**按变更范围靶向触发**原则:
 
-```mermaid
-flowchart LR
-    F["1. functional/<br>常规功能黑盒 (test_core_* + test_biz_*)"] --> R["2. resilience/<br>容错稳定性黑盒 (ManagedCluster)"]
-    R --> B["3. benchmark/<br>性能基准测试 (五节 BASELINE 模板)"]
-```
-
 | 递进层级 | 测试分类 | 所在目录 | 适用场景与触发时机 | 执行命令 |
 | :--- | :--- | :--- | :--- | :--- |
 | **第 1 级** | 常规功能黑盒 | [functional/](./functional/README.md) | 在线安全执行; 涵盖核心契约 (`6` 条 `[FC]`) 与业务剧本 (`37` 条 `[FB]`) | `uv run --project .agents/tests pytest .agents/tests/functional/` |

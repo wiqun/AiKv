@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 //! AiKv: 基于 AiDb 的高性能 RESP2/RESP3 兼容持久化键值服务端.
 
 pub(crate) mod cluster;
