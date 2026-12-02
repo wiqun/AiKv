@@ -25,7 +25,7 @@ docker build -t aikv:dev .                                                # 构�
 - **单机与集群共享同一套数据模型**: 严禁为单机和集群分别编写两套数据结构或命令适配层; 单机模式直落本地 `AiDb`, 集群模式经由统一执行后端路由至对应 `Slot` 的 Raft Group, 100% 复用同一套编解码与命令逻辑.
 - **单次逻辑写等于单次批写 Raft 提案**: 复合命令 (`HSET`, `ZADD`, Lua, 原子批) 在本地生成批写后作为单次 `WriteBatch` 级 Raft 提案复制, 严禁拆分为多次单 Key 提案; Raft Log 与业务数据必须通过独立 `AiDb` 实例或 `ColumnFamily` 物理隔离.
 - **异步网络与阻塞操作解耦**: RESP 网络层运行在 `tokio` 上, 但 `AiDb` 磁盘 I/O 与长耗时 `Lua 5.1` 脚本严禁阻塞 `tokio` reactor 线程; 跨槽多 Key 请求必须在路由入口尽早拦截并返回 `CROSSSLOT`.
-- **存储引擎边界与先底层后上层**: 默认通过 Git `rev` 锁定 `AiDb` 公开 API (本地联调可通过 `.cargo/config.toml` patch 指向 `../aidb`), 严禁直接读写底层文件或将协议/集群语义下沉至 `AiDb`; 底层能力不足时仍须先在 `../aidb` 完成契约, ADR 与测试演进后再推进 `rev`.
+- **存储引擎边界与先底层后上层**: 默认通过 Git `rev` 锁定 `AiDb` 公开 API (本地联调可通过 `.cargo/config.toml` patch 指向 `../aidb`), 严禁直接读写底层文件或将协议/集群语义下沉至 `AiDb`; 底层能力不足时仍须先在 `../aidb` 完成契约, ADR 与测试演进后再推进 `rev`. 本地存在 `/root/.cargo/config.toml` patch 时, 提交前切勿误暂存被改写为本地路径的 `Cargo.lock` (`pre-commit` 已自动拦截, 可用 `git checkout -- Cargo.lock` 还原).
 
 ## 3. 代码, 性能与协议边界约束
 
