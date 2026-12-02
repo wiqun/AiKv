@@ -3,10 +3,10 @@
 use bytes::Bytes;
 
 use crate::codec::{
-    SubkeyTag, decode_subkey, encode_subkey, encode_subkey_prefix, prefix_upper_bound,
+    SubkeyTag, decode_subkey, encode_subkey_prefix, prefix_upper_bound, with_subkey,
 };
 use crate::common::Result;
-use crate::engine::context::{ExecCtx, bulk_vec, nil_bulk};
+use crate::engine::context::{ExecCtx, nil_bulk};
 use crate::engine::hash::load_hash_meta;
 use crate::protocol::RespValue;
 use crate::storage::{CfKind, StoreView};
@@ -22,8 +22,9 @@ pub(super) fn cmd_hget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValu
     let Some((_, version, _)) = load_hash_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(nil_bulk());
     };
-    let sk = encode_subkey(&args[0], version, SubkeyTag::Hash, &args[1]);
-    match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+    match with_subkey(&args[0], version, SubkeyTag::Hash, &args[1], |sk| {
+        ctx.overlay.get_pinned(CfKind::Subkey, sk)
+    })? {
         Some(v) => Ok(RespValue::BulkString(Some(v))),
         None => Ok(nil_bulk()),
     }
@@ -39,8 +40,11 @@ pub(super) fn cmd_hmget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespVal
             }
         }
         Some((_, version, _)) => {
+            let mut sk = encode_subkey_prefix(&args[0], version, SubkeyTag::Hash);
+            let prefix_len = sk.len();
             for field in &args[1..] {
-                let sk = encode_subkey(&args[0], version, SubkeyTag::Hash, field);
+                sk.truncate(prefix_len);
+                sk.extend_from_slice(field);
                 match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
                     Some(v) => out.push(RespValue::BulkString(Some(v))),
                     None => out.push(nil_bulk()),
@@ -55,8 +59,10 @@ pub(super) fn cmd_hexists(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespV
     let Some((_, version, _)) = load_hash_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    let sk = encode_subkey(&args[0], version, SubkeyTag::Hash, &args[1]);
-    let exists = ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_some();
+    let exists = with_subkey(&args[0], version, SubkeyTag::Hash, &args[1], |sk| {
+        ctx.overlay.get_pinned(CfKind::Subkey, sk)
+    })?
+    .is_some();
     Ok(RespValue::Integer(i64::from(exists)))
 }
 
@@ -72,25 +78,37 @@ pub(super) fn cmd_hscan_kind(
     args: &[Bytes],
     mode: ScanMode,
 ) -> Result<RespValue> {
-    let Some((_, version, _)) = load_hash_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
+    let Some((_, version, size)) = load_hash_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(RespValue::Array(Some(Vec::new())));
     };
     let prefix = encode_subkey_prefix(&args[0], version, SubkeyTag::Hash);
+    let prefix_len = prefix.len();
     let end = prefix_upper_bound(&prefix);
-    let mut out = Vec::new();
+    let cap = (size as usize).min(4096);
+    let mut out = Vec::with_capacity(if matches!(mode, ScanMode::Both) {
+        cap.saturating_mul(2)
+    } else {
+        cap
+    });
     ctx.overlay.scan_range(
         CfKind::Subkey,
         &prefix,
         end.as_deref(),
         false,
         &mut |k, v| {
-            let dec = decode_subkey(k)?;
+            let field = if k.len() >= prefix_len {
+                &k[prefix_len..]
+            } else {
+                decode_subkey(k)?.payload
+            };
             match mode {
-                ScanMode::Keys => out.push(bulk_vec(dec.payload.to_vec())),
-                ScanMode::Vals => out.push(bulk_vec(v.to_vec())),
+                ScanMode::Keys => {
+                    out.push(RespValue::BulkString(Some(Bytes::copy_from_slice(field))))
+                }
+                ScanMode::Vals => out.push(RespValue::BulkString(Some(Bytes::copy_from_slice(v)))),
                 ScanMode::Both => {
-                    out.push(bulk_vec(dec.payload.to_vec()));
-                    out.push(bulk_vec(v.to_vec()));
+                    out.push(RespValue::BulkString(Some(Bytes::copy_from_slice(field))));
+                    out.push(RespValue::BulkString(Some(Bytes::copy_from_slice(v))));
                 }
             }
             Ok(true)

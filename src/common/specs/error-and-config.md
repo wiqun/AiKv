@@ -100,7 +100,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `block_cache_bytes` | `usize` | `256 MiB` | `>= 1 MiB` |
 | `write_buffer_manager_bytes` | `usize` | `256 MiB` | `>= 1 MiB` |
 | `table_cache_capacity` | `usize` | `1000` | `>= 16` |
-| `meta_cf_write_buffer_bytes` | `usize` | `16 MiB` | `>= 64 KiB` |
+| `meta_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |
 | `subkey_cf_write_buffer_bytes` | `usize` | `64 MiB` | `>= 64 KiB` |
 | `compression` | `CompressionType` | `Lz4` | `Zstd` 仅在启用 `zstd` feature 时允许 |
 | `periodic_compaction_secs` | `u64` | `86_400` | `0` 表示禁用周期压实 |

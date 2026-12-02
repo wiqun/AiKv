@@ -206,6 +206,8 @@ fn build_cf_descriptors(
     ));
     let mut meta_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.meta_cf_write_buffer_bytes,
+        level0_slowdown_writes_trigger: 20,
+        level0_stop_writes_trigger: 36,
         compression: cfg.compression,
         periodic_compaction_secs: cfg.periodic_compaction_secs,
         ..ColumnFamilyOptions::default()
@@ -214,6 +216,8 @@ fn build_cf_descriptors(
 
     let mut sub_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.subkey_cf_write_buffer_bytes,
+        level0_slowdown_writes_trigger: 20,
+        level0_stop_writes_trigger: 36,
         compression: cfg.compression,
         periodic_compaction_secs: cfg.periodic_compaction_secs,
         ..ColumnFamilyOptions::default()

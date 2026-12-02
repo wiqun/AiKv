@@ -50,7 +50,6 @@ pub(crate) async fn serve_connection(
             .register_subscriber(Arc::new(TcpPubSubSink { tx: sub_tx })),
     );
 
-    let mut read_buf = vec![0u8; 16 * 1024];
     let mut write_buf = BytesMut::with_capacity(8 * 1024);
     let timeout_dur = select_timeout(srv_cfg.read_timeout_ms, srv_cfg.idle_timeout_ms);
 
@@ -64,9 +63,9 @@ pub(crate) async fn serve_connection(
                     break;
                 }
             }
-            read_res = read_with_timeout(&mut stream, &mut read_buf, timeout_dur) => {
-                let Ok(n) = read_res else { break; };
-                if n == 0 || !handle_read_chunk(&mut stream, &mut parser, &dispatcher, &mut conn, &read_buf[..n], &mut write_buf).await {
+            read_res = read_into_parser(&mut stream, &mut parser, timeout_dur) => {
+                let Ok(true) = read_res else { break; };
+                if !handle_parsed_frames(&mut stream, &mut parser, &dispatcher, &mut conn, &mut write_buf).await {
                     break;
                 }
             }
@@ -79,15 +78,16 @@ pub(crate) async fn serve_connection(
     dispatcher.metrics.connection_closed();
 }
 
-async fn handle_read_chunk(
+async fn handle_parsed_frames(
     stream: &mut TcpStream,
     parser: &mut RespParser,
     dispatcher: &Dispatcher,
     conn: &mut ConnMeta,
-    chunk: &[u8],
     write_buf: &mut BytesMut,
 ) -> bool {
-    if let Err(err) = parser.feed(chunk) {
+    let max_buf = parser.read_buf_parts().1;
+    if parser.read_buf_parts().0.len() > max_buf {
+        let err = crate::common::Error::Protocol("input buffer exceeds max_buffer_size".into());
         encode(
             &RespValue::Error(err.to_resp_error()),
             conn.protocol,
@@ -182,17 +182,27 @@ async fn write_flush(stream: &mut TcpStream, buf: &mut BytesMut) -> std::io::Res
     Ok(())
 }
 
-async fn read_with_timeout(
+async fn read_into_parser(
     stream: &mut TcpStream,
-    buf: &mut [u8],
+    parser: &mut RespParser,
     timeout: Option<Duration>,
-) -> std::io::Result<usize> {
-    match timeout {
-        Some(dur) => tokio::time::timeout(dur, stream.read(buf))
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timeout"))?,
-        None => stream.read(buf).await,
+) -> std::io::Result<bool> {
+    let (buf, max_buf) = parser.read_buf_parts();
+    if buf.len() > max_buf {
+        return Ok(true);
     }
+    if buf.capacity() - buf.len() < 4096 {
+        buf.reserve(16 * 1024);
+    }
+    let n = match timeout {
+        Some(dur) => tokio::time::timeout(dur, stream.read_buf(buf))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timeout")
+            })??,
+        None => stream.read_buf(buf).await?,
+    };
+    Ok(n > 0)
 }
 
 fn select_timeout(read_ms: u64, idle_ms: u64) -> Option<Duration> {

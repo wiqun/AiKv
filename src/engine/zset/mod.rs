@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::codec::{
     DataType, MetaValue, SubkeyTag, decode_sortable_score, encode_meta_key, encode_sortable_score,
-    encode_subkey,
+    encode_subkey_parts, with_subkey,
 };
 use crate::common::{Error, Result};
 use crate::engine::context::{ExecCtx, load_typed_meta};
@@ -76,10 +76,13 @@ pub(crate) fn zscore_subkey(
     member: &[u8],
 ) -> Result<Vec<u8>> {
     let sortable = encode_sortable_score(score)?;
-    let mut payload = Vec::with_capacity(8 + member.len());
-    payload.extend_from_slice(&sortable);
-    payload.extend_from_slice(member);
-    Ok(encode_subkey(key, version, SubkeyTag::ZSetScore, &payload))
+    Ok(encode_subkey_parts(
+        key,
+        version,
+        SubkeyTag::ZSetScore,
+        &sortable,
+        member,
+    ))
 }
 
 pub(crate) fn decode_zscore_payload(payload: &[u8]) -> Result<(f64, &[u8])> {
@@ -96,8 +99,10 @@ pub(super) fn read_member_score(
     version: u64,
     member: &[u8],
 ) -> Result<Option<f64>> {
-    let sk = encode_subkey(key, version, SubkeyTag::ZSetMember, member);
-    let Some(raw) = view.get_pinned(CfKind::Subkey, &sk)? else {
+    let Some(raw) = with_subkey(key, version, SubkeyTag::ZSetMember, member, |sk| {
+        view.get_pinned(CfKind::Subkey, sk)
+    })?
+    else {
         return Ok(None);
     };
     let arr: [u8; 8] = raw

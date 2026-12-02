@@ -7,8 +7,8 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::{oneshot, watch};
 
 use crate::common::{
-    AiKvConfig, CommandCategory, CommandFlags, CommandMeta, Error, MetricOp, Result, ServerMetrics,
-    check_arity, extract_keys, key_slot, lookup_bytes, single_slot,
+    AiKvConfig, CommandCategory, CommandFlags, CommandMeta, Error, KeySpec, MetricOp, Result,
+    ServerMetrics, check_arity, extract_keys, key_slot, lookup_bytes, single_slot,
 };
 use crate::engine::{CommandEngine, extract_atom_exec_keys};
 use crate::protocol::{RespValue, encode};
@@ -340,6 +340,11 @@ impl Dispatcher {
         started: Instant,
     ) -> Result<DispatchOutcome> {
         let is_ro = meta.flags.contains(CommandFlags::READONLY);
+        if has_single_first_key(meta, &args) {
+            return self
+                .exec_single_key_data_cmd(conn, meta, args, is_ro, asking, started)
+                .await;
+        }
         let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         let keys = extract_keys(meta, &arg_slices)?;
         let slot = self.resolve_slot_and_route(&keys, !is_ro, asking, conn.readonly)?;
@@ -354,6 +359,46 @@ impl Dispatcher {
                 None
             } else {
                 Some(self.locks.lock_keys_write(&keys).await)
+            };
+            let route = ExecRoute {
+                slot,
+                is_write: !is_ro,
+                asking,
+                readonly_conn: conn.readonly,
+            };
+            self.backend
+                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                .await?
+        };
+        self.record_metric(
+            if is_ro {
+                MetricOp::Read
+            } else {
+                MetricOp::Write
+            },
+            started,
+        );
+        Ok(DispatchOutcome::Reply(resp))
+    }
+
+    async fn exec_single_key_data_cmd(
+        &self,
+        conn: &ConnMeta,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+        is_ro: bool,
+        asking: bool,
+        started: Instant,
+    ) -> Result<DispatchOutcome> {
+        let key_ref = [args[0].as_ref()];
+        let slot = self.resolve_slot_and_route(&key_ref, !is_ro, asking, conn.readonly)?;
+        let resp = if !is_ro && let (Some(coalescer), Some(s)) = (&self.coalescer, slot) {
+            coalescer.submit(args[0].clone(), s, meta, args).await?
+        } else {
+            let _guard = if is_ro {
+                None
+            } else {
+                Some(self.locks.lock_keys_write(&key_ref).await)
             };
             let route = ExecRoute {
                 slot,
@@ -582,13 +627,29 @@ impl Dispatcher {
     }
 }
 
+fn has_single_first_key(meta: &CommandMeta, args: &[Bytes]) -> bool {
+    !args.is_empty()
+        && matches!(
+            meta.key_spec,
+            KeySpec::Range {
+                first: 1,
+                last: 1,
+                step: 1
+            } | KeySpec::Range {
+                first: 1,
+                last: -1,
+                step: 1
+            } if matches!(meta.key_spec, KeySpec::Range { last: 1, .. }) || args.len() == 1
+        )
+}
+
 fn try_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<(&'static CommandMeta, bool)> {
     let meta = lookup_bytes(raw_cmd)?;
     if !is_pipeline_batchable(meta) || check_arity(meta, args.len() + 1).is_err() {
         return None;
     }
     let is_ro = meta.flags.contains(CommandFlags::READONLY);
-    if !is_ro {
+    if !is_ro && !has_single_first_key(meta, args) {
         let slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         if extract_keys(meta, &slices)
             .ok()

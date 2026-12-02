@@ -69,7 +69,13 @@ impl RespParser {
         self.needed_hint = 0;
     }
 
+    /// 暴露内部读缓冲与 `max_buffer_size` 上限, 供网络层零拷贝直读.
+    pub fn read_buf_parts(&mut self) -> (&mut BytesMut, usize) {
+        (&mut self.buf, self.limits.max_buffer_size)
+    }
+
     /// 追加分片字节到内部读缓冲; 超过 `max_buffer_size` 时返回协议错误.
+    #[cfg(test)]
     pub fn feed(&mut self, chunk: &[u8]) -> Result<()> {
         let next_len = self.buf.len().saturating_add(chunk.len());
         if next_len > self.limits.max_buffer_size {

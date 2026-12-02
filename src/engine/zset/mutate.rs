@@ -87,6 +87,7 @@ struct ZAddStats {
     added: i64,
     changed: i64,
     incr_result: Option<f64>,
+    check_existing: bool,
 }
 
 fn apply_zadd_pair(
@@ -94,12 +95,15 @@ fn apply_zadd_pair(
     key: &[u8],
     version: u64,
     opts: &ZAddOpts,
-    pair: &[Bytes; 2],
+    req_score: f64,
+    member: &[u8],
     stats: &mut ZAddStats,
 ) -> Result<()> {
-    let req_score = parse_f64_allow_inf(&pair[0])?;
-    let member = &pair[1];
-    let old_score = read_member_score(ctx.overlay, key, version, member)?;
+    let old_score = if stats.check_existing {
+        read_member_score(ctx.overlay, key, version, member)?
+    } else {
+        None
+    };
     let target_score = if opts.incr {
         let next = old_score.unwrap_or(0.0) + req_score;
         if next.is_nan() {
@@ -166,24 +170,29 @@ pub(super) fn cmd_zadd(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     validate_collection_key(key)?;
     let (opts, start) = parse_zadd_opts(&args[1..])?;
     let pairs = &args[1 + start..];
+    let mut parsed_pairs = Vec::with_capacity(pairs.len() / 2);
     for chunk in pairs.as_chunks::<2>().0 {
-        let _ = parse_f64_allow_inf(&chunk[0])?;
+        let sc = parse_f64_allow_inf(&chunk[0])?;
         validate_collection_element(&chunk[1])?;
+        parsed_pairs.push((sc, &chunk[1]));
     }
-    let (expire_ms, version, size) = match load_zset_meta(ctx.overlay, key, ctx.now_ms)? {
+    let existing_meta = load_zset_meta(ctx.overlay, key, ctx.now_ms)?;
+    let existed = existing_meta.is_some();
+    let (expire_ms, version, orig_size) = match existing_meta {
         Some(m) => m,
         None => (0, ctx.engine.versions().next_version_at(ctx.now_ms), 0),
     };
     let mut stats = ZAddStats {
-        size,
+        size: orig_size,
         added: 0,
         changed: 0,
         incr_result: None,
+        check_existing: existed || parsed_pairs.len() > 1,
     };
-    for chunk in pairs.as_chunks::<2>().0 {
-        apply_zadd_pair(ctx, key, version, &opts, chunk, &mut stats)?;
+    for (sc, member) in parsed_pairs {
+        apply_zadd_pair(ctx, key, version, &opts, sc, member, &mut stats)?;
     }
-    if stats.size > 0 {
+    if stats.size > 0 && (!existed || stats.size != orig_size) {
         save_zset_meta(ctx, key, expire_ms, version, stats.size);
     }
     if opts.incr {

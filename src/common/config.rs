@@ -149,7 +149,7 @@ impl Default for StorageConfig {
             block_cache_bytes: 256 * 1024 * 1024,
             write_buffer_manager_bytes: 256 * 1024 * 1024,
             table_cache_capacity: 1000,
-            meta_cf_write_buffer_bytes: 16 * 1024 * 1024,
+            meta_cf_write_buffer_bytes: 32 * 1024 * 1024,
             subkey_cf_write_buffer_bytes: 64 * 1024 * 1024,
             compression: CompressionType::Lz4,
             periodic_compaction_secs: 86_400,
