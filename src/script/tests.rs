@@ -63,10 +63,12 @@ fn scr_sbx_01_02_sandbox_hardening_and_zero_cross_call_pollution() {
         b"return dofile('x')",
         b"return string.dump(function() return 1 end)",
         b"_G.evil = 1; return _G.evil",
+        b"_G._G.evil = 1; return _G._G.evil",
         b"cjson.encode = 1",
         b"bit.bor = 1",
         b"string.sub = 1",
         b"redis.call = 1",
+        b"redis.status_reply = 1",
     ] {
         assert!(
             eval_mem(&rt, &base, dangerous, &[], &[]).is_err(),
@@ -74,6 +76,18 @@ fn scr_sbx_01_02_sandbox_hardening_and_zero_cross_call_pollution() {
             String::from_utf8_lossy(dangerous)
         );
     }
+
+    // 预建 redis 辅助函数在连续调用中持续有效
+    assert_eq!(
+        eval_mem(&rt, &base, b"return redis.status_reply('OK')", &[], &[]).expect("status"),
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        eval_mem(&rt, &base, b"return redis.sha1hex('abc')", &[], &[]).expect("sha1"),
+        RespValue::BulkString(Some(Bytes::from_static(
+            b"a9993e364706816aba3e25717850c26c9cd0d89d"
+        )))
+    );
 
     // 同一 SHA1 两次调用隔离裸全局变量
     let script = b"local prev = g_tmp; g_tmp = ARGV[1]; return prev";
@@ -189,7 +203,7 @@ fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
     // 超时终止
     assert!(eval_mem(&rt, &base, b"while true do end", &[], &[]).is_err());
 
-    // 内存超限后 VM 仍可正常执行后续脚本
+    // 内存超限后 VM 仍可正常执行后续脚本, 且常驻超时钩子继续生效
     assert!(
         eval_mem(
             &rt,
@@ -204,6 +218,7 @@ fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
         eval_mem(&rt, &base, b"return 7", &[], &[]).expect("recover"),
         RespValue::Integer(7)
     );
+    assert!(eval_mem(&rt, &base, b"while true do end", &[], &[]).is_err());
 
     // 并发两线程: 死循环只读脚本可被精确 kill, 同时另一条正常脚本不受影响
     let cfg_long = ScriptConfig {

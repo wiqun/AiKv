@@ -27,20 +27,36 @@ pub(super) fn cmd_hset(
     for pair in rest.as_chunks::<2>().0 {
         validate_collection_element(&pair[0])?;
     }
-    let (expire_ms, version, mut size) = match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
-        Some(m) => m,
-        None => (0, ctx.engine.versions().next_version_at(ctx.now_ms), 0),
-    };
+    let (existed, expire_ms, version, orig_size) =
+        match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
+            Some((e, v, s)) => (true, e, v, s),
+            None => (
+                false,
+                0,
+                ctx.engine.versions().next_version_at(ctx.now_ms),
+                0,
+            ),
+        };
+    let mut size = orig_size;
     let mut added = 0i64;
-    for pair in rest.as_chunks::<2>().0 {
-        let sk = encode_subkey(key, version, SubkeyTag::Hash, &pair[0]);
-        if ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_none() {
-            size += 1;
-            added += 1;
+    if !existed && rest.len() == 2 {
+        let sk = encode_subkey(key, version, SubkeyTag::Hash, &rest[0]);
+        ctx.overlay.put(CfKind::Subkey, sk, rest[1].to_vec());
+        size = 1;
+        added = 1;
+    } else {
+        for pair in rest.as_chunks::<2>().0 {
+            let sk = encode_subkey(key, version, SubkeyTag::Hash, &pair[0]);
+            if ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_none() {
+                size += 1;
+                added += 1;
+            }
+            ctx.overlay.put(CfKind::Subkey, sk, pair[1].to_vec());
         }
-        ctx.overlay.put(CfKind::Subkey, sk, pair[1].to_vec());
     }
-    save_hash_meta(ctx, key, expire_ms, version, size);
+    if !existed || size != orig_size {
+        save_hash_meta(ctx, key, expire_ms, version, size);
+    }
     Ok(if is_hmset {
         ok_resp()
     } else {
@@ -52,12 +68,17 @@ pub(super) fn cmd_hsetnx(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
     let key = &args[0];
     validate_collection_key(key)?;
     validate_collection_element(&args[1])?;
-    let (expire_ms, version, size) = match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
-        Some(m) => m,
-        None => (0, ctx.engine.versions().next_version_at(ctx.now_ms), 0),
+    let (existed, expire_ms, version, size) = match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
+        Some((e, v, s)) => (true, e, v, s),
+        None => (
+            false,
+            0,
+            ctx.engine.versions().next_version_at(ctx.now_ms),
+            0,
+        ),
     };
     let sk = encode_subkey(key, version, SubkeyTag::Hash, &args[1]);
-    if ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_some() {
+    if existed && ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_some() {
         return Ok(RespValue::Integer(0));
     }
     ctx.overlay.put(CfKind::Subkey, sk, args[2].to_vec());
@@ -90,22 +111,39 @@ pub(super) fn cmd_hincrby(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<R
     validate_collection_key(key)?;
     validate_collection_element(&args[1])?;
     let delta = parse_i64(&args[2])?;
-    let (expire_ms, version, mut size) = match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
-        Some(m) => m,
-        None => (0, ctx.engine.versions().next_version_at(ctx.now_ms), 0),
-    };
+    let (existed, expire_ms, version, orig_size) =
+        match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
+            Some((e, v, s)) => (true, e, v, s),
+            None => (
+                false,
+                0,
+                ctx.engine.versions().next_version_at(ctx.now_ms),
+                0,
+            ),
+        };
+    let mut size = orig_size;
     let sk = encode_subkey(key, version, SubkeyTag::Hash, &args[1]);
-    let cur = match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
-        Some(v) => parse_i64(&v)?,
-        None => {
-            size += 1;
-            0
+    let cur = if !existed {
+        size += 1;
+        0
+    } else {
+        match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+            Some(v) => parse_i64(&v)?,
+            None => {
+                size += 1;
+                0
+            }
         }
     };
     let next = cur.checked_add(delta).ok_or(Error::NotInteger)?;
-    ctx.overlay
-        .put(CfKind::Subkey, sk, next.to_string().into_bytes());
-    save_hash_meta(ctx, key, expire_ms, version, size);
+    ctx.overlay.put(
+        CfKind::Subkey,
+        sk,
+        itoa::Buffer::new().format(next).as_bytes().to_vec(),
+    );
+    if !existed || size != orig_size {
+        save_hash_meta(ctx, key, expire_ms, version, size);
+    }
     Ok(RespValue::Integer(next))
 }
 
@@ -114,16 +152,28 @@ pub(super) fn cmd_hincrbyfloat(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Res
     validate_collection_key(key)?;
     validate_collection_element(&args[1])?;
     let delta = parse_f64_finite(&args[2])?;
-    let (expire_ms, version, mut size) = match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
-        Some(m) => m,
-        None => (0, ctx.engine.versions().next_version_at(ctx.now_ms), 0),
-    };
+    let (existed, expire_ms, version, orig_size) =
+        match load_hash_meta(ctx.overlay, key, ctx.now_ms)? {
+            Some((e, v, s)) => (true, e, v, s),
+            None => (
+                false,
+                0,
+                ctx.engine.versions().next_version_at(ctx.now_ms),
+                0,
+            ),
+        };
+    let mut size = orig_size;
     let sk = encode_subkey(key, version, SubkeyTag::Hash, &args[1]);
-    let cur = match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
-        Some(v) => parse_f64_finite(&v)?,
-        None => {
-            size += 1;
-            0.0
+    let cur = if !existed {
+        size += 1;
+        0.0
+    } else {
+        match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+            Some(v) => parse_f64_finite(&v)?,
+            None => {
+                size += 1;
+                0.0
+            }
         }
     };
     let next = cur + delta;
@@ -135,6 +185,8 @@ pub(super) fn cmd_hincrbyfloat(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Res
     let formatted = format_f64(next);
     ctx.overlay
         .put(CfKind::Subkey, sk, formatted.as_bytes().to_vec());
-    save_hash_meta(ctx, key, expire_ms, version, size);
+    if !existed || size != orig_size {
+        save_hash_meta(ctx, key, expire_ms, version, size);
+    }
     Ok(bulk_vec(formatted.into_bytes()))
 }

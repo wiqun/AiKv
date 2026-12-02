@@ -31,6 +31,6 @@ flowchart LR
   - `execute_and_commit(engine, route, cmd, args)`: 执行单条同步命令并原子提交产出的 `StorageBatch`;
   - `commit_batch(slot, asking, batch)`: 将脚本产出的 `StorageBatch` 原子提交至持久化后端 (透传 `asking` 标志);
   - `publish_message(channel, payload)`: 投递内存 `PubSubHub` (集群模式下扩展全节点广播).
-- **`StandaloneBackend` 单跳与合批优化**: 在 `StorageWorkerPool` 同一次线程调度内完成命令执行与 `DataDB::apply_batch()`, 对无锁点查与持锁单键写跳过 `DataDB::snapshot()` 全局锁; 面向 `Standalone` 模式支持流水线连段批量调度与基于 `LockManager` 固定锁序的同键并发写合批.
+- **`StandaloneBackend` 单跳与合批优化**: 在 `StorageWorkerPool` 同一次线程调度内完成命令执行与 `DataDB::apply_batch()`, 对无锁点查与持锁单键写跳过 `DataDB::snapshot()` 全局锁; 面向 `Standalone` 模式支持流水线连段批量调度, 同键并发写合批, 以及持 `SlotLock::write` 写型脚本在脚本工作线程原地单跳提交并跳过无竞争快照锁.
 
 对应组件白盒测试见 [concurrency-and-backend-test.md](./concurrency-and-backend-test.md).

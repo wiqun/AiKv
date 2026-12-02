@@ -604,3 +604,49 @@ async fn srv_set_01_blind_set_overwrites_collection_and_preserves_options() {
 
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn srv_script_01_standalone_evalsha_single_hop_commit_and_rollback() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    let ok_lua = b"local k = KEYS[1]\nlocal v = redis.call('HINCRBY', k, 'c', 1)\nredis.call('HSET', k, 'last', tostring(v))\nif v == 1 then redis.call('EXPIRE', k, 3600) end\nreturn v";
+    let RespValue::BulkString(Some(sha_ok)) = cli.send_cmd(&[b"SCRIPT", b"LOAD", ok_lua]).await
+    else {
+        panic!("expected sha1");
+    };
+    assert_eq!(
+        cli.send_cmd(&[b"EVALSHA", &sha_ok, b"1", b"{v1l:1}"]).await,
+        RespValue::Integer(1)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"EVALSHA", &sha_ok, b"1", b"{v1l:1}"]).await,
+        RespValue::Integer(2)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"HGET", b"{v1l:1}", b"last"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"TTL", b"{v1l:1}"]).await,
+        RespValue::Integer(t) if t > 0
+    ));
+
+    let err_lua = b"redis.call('SET', KEYS[1], 'bad')\nerror('boom')";
+    let RespValue::BulkString(Some(sha_err)) = cli.send_cmd(&[b"SCRIPT", b"LOAD", err_lua]).await
+    else {
+        panic!("expected err sha1");
+    };
+    assert!(matches!(
+        cli.send_cmd(&[b"EVALSHA", &sha_err, b"1", b"{v1l:rb}"])
+            .await,
+        RespValue::Error(_)
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"{v1l:rb}"]).await,
+        RespValue::BulkString(None)
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}

@@ -20,11 +20,18 @@ enum KeyGuards {
     Many(Vec<OwnedMutexGuard<()>>),
 }
 
+#[allow(dead_code)]
+enum SlotWriteGuards {
+    None,
+    One(OwnedRwLockWriteGuard<()>),
+    Many(Vec<OwnedRwLockWriteGuard<()>>),
+}
+
 /// 写锁守卫; 字段顺序确保析构时先释放 `KeyLock`, 再释放 `SlotLock`.
 pub struct WriteLockGuard {
     _key_guards: KeyGuards,
     _slot_read_guards: SlotReadGuards,
-    _slot_write_guards: Vec<OwnedRwLockWriteGuard<()>>,
+    _slot_write_guards: SlotWriteGuards,
 }
 
 /// 两级固定全序写锁管理器 (`SlotLock` -> 去重升序 `KeyLock`).
@@ -67,7 +74,7 @@ impl LockManager {
             return WriteLockGuard {
                 _key_guards: KeyGuards::One(key_guard),
                 _slot_read_guards: SlotReadGuards::One(slot_guard),
-                _slot_write_guards: Vec::new(),
+                _slot_write_guards: SlotWriteGuards::None,
             };
         }
         let slots = sorted_unique_slots(keys);
@@ -83,7 +90,7 @@ impl LockManager {
         WriteLockGuard {
             _key_guards: KeyGuards::Many(key_guards),
             _slot_read_guards: SlotReadGuards::Many(slot_read_guards),
-            _slot_write_guards: Vec::new(),
+            _slot_write_guards: SlotWriteGuards::None,
         }
     }
 
@@ -91,6 +98,16 @@ impl LockManager {
     pub async fn lock_slots_exclusive(&self, keys: &[&[u8]]) -> WriteLockGuard {
         if keys.is_empty() {
             return empty_guard();
+        }
+        if let [single] = keys {
+            let slot_guard = Arc::clone(&self.slot_locks[key_slot(single) as usize])
+                .write_owned()
+                .await;
+            return WriteLockGuard {
+                _key_guards: KeyGuards::None,
+                _slot_read_guards: SlotReadGuards::None,
+                _slot_write_guards: SlotWriteGuards::One(slot_guard),
+            };
         }
         let slots = sorted_unique_slots(keys);
         let mut slot_write_guards = Vec::with_capacity(slots.len());
@@ -100,7 +117,7 @@ impl LockManager {
         WriteLockGuard {
             _key_guards: KeyGuards::None,
             _slot_read_guards: SlotReadGuards::None,
-            _slot_write_guards: slot_write_guards,
+            _slot_write_guards: SlotWriteGuards::Many(slot_write_guards),
         }
     }
 }
@@ -109,7 +126,7 @@ fn empty_guard() -> WriteLockGuard {
     WriteLockGuard {
         _key_guards: KeyGuards::None,
         _slot_read_guards: SlotReadGuards::None,
-        _slot_write_guards: Vec::new(),
+        _slot_write_guards: SlotWriteGuards::None,
     }
 }
 
