@@ -105,7 +105,7 @@ fn table_to_resp(tbl: &Table, depth: usize) -> Result<RespValue> {
     }
     if let Ok(Value::String(ok)) = tbl.raw_get::<Value>("ok") {
         let clean = sanitize_resp_text(&String::from_utf8_lossy(&ok.as_bytes()));
-        return Ok(RespValue::SimpleString(clean));
+        return Ok(RespValue::SimpleString(clean.into()));
     }
     let mut items = Vec::new();
     let mut idx = 1i64;

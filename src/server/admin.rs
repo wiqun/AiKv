@@ -157,8 +157,8 @@ fn parse_hello_options(cfg: &AiKvConfig, conn: &mut ConnMeta, opts: &[Bytes]) ->
 
 fn kv_str(k: &str, v: &str) -> (RespValue, RespValue) {
     (
-        RespValue::SimpleString(k.into()),
-        RespValue::SimpleString(v.into()),
+        RespValue::SimpleString(k.to_owned().into()),
+        RespValue::SimpleString(v.to_owned().into()),
     )
 }
 

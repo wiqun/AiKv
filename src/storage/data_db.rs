@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicU64;
 use aidb::{
     BlockCache, CacheStats, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
     DBIterator, DBSharedResources, DEFAULT_CF_ID, DEFAULT_CF_NAME, DbOptions,
-    IngestExternalFileOptions, ReadOptions, Snapshot, Statistics, StatsSnapshot, TableCache,
-    WriteBatch, WriteBufferManager, WriteOptions,
+    IngestExternalFileOptions, ReadOptions, SliceTransform, Snapshot, Statistics, StatsSnapshot,
+    TableCache, WriteBatch, WriteBufferManager, WriteOptions,
 };
 use bytes::Bytes;
 
@@ -128,6 +128,38 @@ impl DataDB {
         Ok(())
     }
 
+    /// 零拷贝消费 `StorageBatch` 并写入 `AiDb`, 避免 `Vec<u8> -> Bytes` 二次拷贝.
+    pub fn apply_batch_owned(&self, batch: StorageBatch, sync: bool) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut wb = WriteBatch::with_capacity(batch.len());
+        for op in batch.into_ops() {
+            match op {
+                StorageOp::Put { cf, key, value } => {
+                    wb.put_cf_bytes(self.cf_handle(cf), Bytes::from(key), Bytes::from(value));
+                }
+                StorageOp::Delete { cf, key } => {
+                    wb.delete_cf_bytes(self.cf_handle(cf), Bytes::from(key));
+                }
+                StorageOp::DeleteRange { cf, start, end } => {
+                    wb.delete_range_cf_bytes(
+                        self.cf_handle(cf),
+                        Bytes::from(start),
+                        Bytes::from(end),
+                    );
+                }
+            }
+        }
+        let wo = WriteOptions {
+            sync: sync || self.sync_wal_default,
+            disable_wal: false,
+            no_slowdown: false,
+        };
+        self.db.write(&wo, wb)?;
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> DataSnapshot<'_> {
         DataSnapshot {
             snap: self.db.snapshot(),
@@ -204,11 +236,22 @@ fn build_cf_descriptors(
         cfg.tombstone_grace_secs.saturating_mul(1000),
         clock,
     ));
+    let per_level_compression = vec![
+        aidb::CompressionType::None,
+        aidb::CompressionType::None,
+        cfg.compression,
+        cfg.compression,
+        cfg.compression,
+        cfg.compression,
+        cfg.compression,
+    ];
     let mut meta_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.meta_cf_write_buffer_bytes,
+        max_write_buffer_number: 6,
         level0_slowdown_writes_trigger: 20,
         level0_stop_writes_trigger: 36,
         compression: cfg.compression,
+        compression_per_level: per_level_compression.clone(),
         periodic_compaction_secs: cfg.periodic_compaction_secs,
         ..ColumnFamilyOptions::default()
     };
@@ -216,13 +259,17 @@ fn build_cf_descriptors(
 
     let mut sub_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.subkey_cf_write_buffer_bytes,
+        max_write_buffer_number: 6,
+        block_size: 16 * 1024,
         level0_slowdown_writes_trigger: 20,
         level0_stop_writes_trigger: 36,
         compression: cfg.compression,
+        compression_per_level: per_level_compression,
         periodic_compaction_secs: cfg.periodic_compaction_secs,
         ..ColumnFamilyOptions::default()
     };
     sub_opts.compaction_filter = Some(subkey_filter);
+    sub_opts.prefix_extractor = Some(Arc::new(SubkeyPrefixExtractor));
 
     let raft_opts = ColumnFamilyOptions {
         write_buffer_size: 4 * 1024 * 1024,
@@ -278,12 +325,52 @@ fn drive_db_iterator(
     Ok(())
 }
 
+/// `SubkeyCF` 前缀提取器: 提取 `[slot: 2B][key_len: 4B][user_key][version: 8B][tag: 1B]` 作为前缀.
+struct SubkeyPrefixExtractor;
+
+impl SliceTransform for SubkeyPrefixExtractor {
+    fn name(&self) -> &str {
+        "aikv.SubkeyPrefixExtractor"
+    }
+
+    fn transform<'a>(&self, key: &'a [u8]) -> &'a [u8] {
+        if key.len() < 15 {
+            return key;
+        }
+        let key_len = u32::from_be_bytes([key[2], key[3], key[4], key[5]]) as usize;
+        let prefix_len = 15usize.saturating_add(key_len);
+        if key.len() >= prefix_len {
+            &key[..prefix_len]
+        } else {
+            key
+        }
+    }
+
+    fn in_domain(&self, key: &[u8]) -> bool {
+        if key.len() < 15 {
+            return false;
+        }
+        let key_len = u32::from_be_bytes([key[2], key[3], key[4], key[5]]) as usize;
+        key.len() >= 15usize.saturating_add(key_len)
+    }
+}
+
 impl StoreView for DataDB {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         let slice = self
             .db
             .get_pinned_cf(&ReadOptions::default(), self.cf_handle(cf), key)?;
         Ok(slice.map(|s| s.into_bytes()))
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let slices =
+            self.db
+                .multi_get_pinned_cf(&ReadOptions::default(), self.cf_handle(cf), keys)?;
+        Ok(slices
+            .into_iter()
+            .map(|opt| opt.map(|s| s.into_bytes()))
+            .collect())
     }
 
     fn scan_range(

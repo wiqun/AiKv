@@ -122,9 +122,8 @@ async fn drain_parsed_frames(
     conn: &mut ConnMeta,
     write_buf: &mut BytesMut,
 ) -> Result<bool> {
-    while let Some(first) = parser.parse_next()? {
-        let first_cmd = first.into_command_args()?;
-        let Some(second) = parser.parse_next()? else {
+    while let Some(first_cmd) = parser.parse_command_fast()? {
+        let Some(second_cmd) = parser.parse_command_fast()? else {
             if !write_outcome(
                 dispatcher.dispatch(conn, first_cmd.0, first_cmd.1).await,
                 conn.protocol,
@@ -136,12 +135,12 @@ async fn drain_parsed_frames(
         };
         let mut batch = Vec::with_capacity(16);
         batch.push(first_cmd);
-        batch.push(second.into_command_args()?);
+        batch.push(second_cmd);
         while batch.len() < MAX_PIPELINE_BATCH {
-            let Some(next) = parser.parse_next()? else {
+            let Some(next_cmd) = parser.parse_command_fast()? else {
                 break;
             };
-            batch.push(next.into_command_args()?);
+            batch.push(next_cmd);
         }
         if !dispatcher.dispatch_pipeline(conn, batch, write_buf).await {
             return Ok(false);

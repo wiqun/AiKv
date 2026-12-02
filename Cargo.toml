@@ -14,7 +14,7 @@ bitfield-lsb = []
 zstd = ["aidb/zstd"]
 
 [dependencies]
-aidb = { git = "https://github.com/wiqun/AiDb.git", rev = "709eead579568ba3cfa8436ca4571aad36278cba" }
+aidb = { git = "https://github.com/wiqun/AiDb.git", branch = "main" }
 arc-swap = "1"
 bytes = { version = "1", features = ["serde"] }
 futures-util = "0.3"
@@ -28,6 +28,7 @@ rustc-hash = "2"
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 toml = "0.8"
@@ -39,3 +40,11 @@ tempfile = "3"
 
 [lints.clippy]
 all = "warn"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

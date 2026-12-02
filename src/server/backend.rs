@@ -23,6 +23,7 @@ pub(crate) fn needs_read_snapshot(meta: &CommandMeta) -> bool {
         meta.name,
         "GET"
             | "HGET"
+            | "HMGET"
             | "HEXISTS"
             | "HLEN"
             | "ZSCORE"
@@ -120,6 +121,35 @@ pub trait ExecutionBackend: Send + Sync + 'static {
 
     fn is_cluster_enabled(&self) -> bool {
         false
+    }
+
+    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行常规读写命令.
+    fn execute_standalone_direct(
+        &self,
+        _engine: &CommandEngine,
+        _route: ExecRoute,
+        _meta: &'static CommandMeta,
+        _args: &[Bytes],
+    ) -> Option<Result<RespValue>> {
+        None
+    }
+
+    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行只读流水线批.
+    fn execute_readonly_batch_direct(
+        &self,
+        _engine: &CommandEngine,
+        _items: &[BatchItem],
+    ) -> Option<Vec<Result<RespValue>>> {
+        None
+    }
+
+    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行写流水线批.
+    fn execute_write_batch_direct(
+        &self,
+        _engine: &CommandEngine,
+        _items: &[BatchItem],
+    ) -> Option<Vec<Result<RespValue>>> {
+        None
     }
 
     fn handle_cluster_command<'a>(
@@ -232,6 +262,39 @@ impl ExecutionBackend for StandaloneBackend {
     fn data_db(&self) -> &Arc<DataDB> {
         &self.db
     }
+
+    fn execute_standalone_direct(
+        &self,
+        engine: &CommandEngine,
+        route: ExecRoute,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Option<Result<RespValue>> {
+        Some(exec_standalone_single(
+            &self.db,
+            engine,
+            route,
+            meta,
+            args,
+            self.sync_wal,
+        ))
+    }
+
+    fn execute_readonly_batch_direct(
+        &self,
+        engine: &CommandEngine,
+        items: &[BatchItem],
+    ) -> Option<Vec<Result<RespValue>>> {
+        Some(run_readonly_batch(&self.db, engine, items))
+    }
+
+    fn execute_write_batch_direct(
+        &self,
+        engine: &CommandEngine,
+        items: &[BatchItem],
+    ) -> Option<Vec<Result<RespValue>>> {
+        Some(run_write_batch(&self.db, engine, items, self.sync_wal))
+    }
 }
 
 fn exec_standalone_single(
@@ -257,7 +320,7 @@ fn exec_standalone_single(
         engine.execute_meta(&snap, meta, args)?
     };
     if !batch.is_empty() {
-        db.apply_batch(&batch, sync_wal)?;
+        db.apply_batch_owned(batch, sync_wal)?;
     }
     Ok(resp)
 }
@@ -300,7 +363,7 @@ pub(crate) fn run_write_batch(
     }
     let batch = batch_ov.into_batch();
     if !batch.is_empty()
-        && let Err(err) = db.apply_batch(&batch, sync_wal)
+        && let Err(err) = db.apply_batch_owned(batch, sync_wal)
     {
         let msg = err.to_string();
         for res in &mut results {
