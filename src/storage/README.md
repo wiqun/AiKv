@@ -24,6 +24,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md).
+- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md), [ADR-0007](../../.agents/adr/0007-standalone-hotpath-and-2c-memory-governance.md).
 - 实例装配, 过滤器与槽快照规约: [specs/data-db-and-filters.md](./specs/data-db-and-filters.md) | 对应组件白盒: [specs/data-db-and-filters-test.md](./specs/data-db-and-filters-test.md)
 - 读写视图, 覆盖层与脏段缓存规约: [specs/view-overlay-and-segments.md](./specs/view-overlay-and-segments.md) | 对应组件白盒: [specs/view-overlay-and-segments-test.md](./specs/view-overlay-and-segments-test.md)

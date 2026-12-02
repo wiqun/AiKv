@@ -6,3 +6,5 @@ __pycache__/
 .DS_Store
 /issues/
 .cargo/config.toml
+
+.claude/settings.local.json
