@@ -32,7 +32,7 @@ SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 HEADING_EN_PAREN_RE = re.compile(r"^#{1,6}\s+.*[\u4e00-\u9fff].*\([A-Za-z][A-Za-z0-9\s_/-]*\)\s*$")
 # 全角中文标点 (保留 「」 和 《》)
 CN_PUNCT_RE = re.compile(r"[，。；：？！、（）【】“”‘’]")
-LOCAL_ABS_PATH_RE = re.compile(r"(?:file://|(?<![A-Za-z0-9._-])/(?:Users|home)/|\b[A-Za-z]:\\)")
+LOCAL_ABS_PATH_RE = re.compile(r"(?:file://|(?<![A-Za-z0-9._-])/(?:Users|home|root)/|\b[A-Za-z]:\\)")
 TEST_FN_PATH_RE = re.compile(r"(?:所在测试函数|\b[a-z_][a-z0-9_]*::tests(?:_[a-z0-9_]+)?::[a-z0-9_]+)")
 TEST_NUM_ID_RE = re.compile(r"^`?[A-Z]{2,5}-[A-Z0-9-]+`?$")
 TEST_SEMANTIC_PREFIX_RE = re.compile(r"^`?\[(?:W|B|FC|FB|RF|RS|PG|PB)\]\s+")
@@ -45,6 +45,24 @@ DEFAULT_FORBIDDEN_PATHS: dict[str, str] = {
     "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md (黑盒增量见 .agents/tests/GLOSSARY.md)",
     "CODING_STANDARDS.md": "开发与评审规范统一收敛于 AGENTS.md 或确定性门禁脚本",
 }
+
+
+def _is_ignored(rel_path: Path, ignore_dirs: set[str]) -> bool:
+    """判断相对路径是否命中 ignore_dirs (支持单段目录名与多级相对路径前缀)."""
+    if not ignore_dirs:
+        return False
+    parts = set(rel_path.parts)
+    rel_posix = rel_path.as_posix()
+    for raw in ignore_dirs:
+        entry = raw.strip().strip("/")
+        if not entry:
+            continue
+        if "/" in entry:
+            if rel_posix == entry or rel_posix.startswith(f"{entry}/"):
+                return True
+        elif entry in parts:
+            return True
+    return False
 
 
 def strip_fenced_code_blocks(text: str) -> list[tuple[int, str]]:
@@ -109,7 +127,7 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
         p
         for p in root.rglob("*.md")
         if not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
     )
 
     for md_file in md_files:
@@ -160,7 +178,7 @@ def check_links_and_style(root: Path, manifest: dict) -> list[str]:
                 raw_url = match.group(1).strip()
                 if not raw_url or raw_url.startswith("#"):
                     continue
-                if raw_url.startswith("file://") or raw_url.startswith("/Users/") or raw_url.startswith("/home/"):
+                if raw_url.startswith("file://") or raw_url.startswith(("/Users/", "/home/", "/root/")):
                     errors.append(f"禁止绝对路径: {rel_file}:{line_no} -> {raw_url} (请改用相对路径)")
                     continue
                 if raw_url.startswith("//") or raw_url.startswith("/") or SCHEME_RE.match(raw_url):
@@ -414,7 +432,7 @@ def check_glossary_synonyms(root: Path, manifest: dict) -> list[str]:
         p for p in root.rglob("*.md")
         if p != glossary_path
         and not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
         and not p.relative_to(root).as_posix().startswith(adr_prefixes)
     )
     errors = _scan_forbidden_in_files(root, md_files, root_pairs) if root_pairs else []
@@ -463,7 +481,7 @@ def check_cn_punctuation(root: Path, manifest: dict) -> list[str]:
     md_files = sorted(
         p for p in root.rglob("*.md")
         if not (skip_dirs & set(p.relative_to(root).parts))
-        and not (ignore_dirs & set(p.relative_to(root).parts))
+        and not _is_ignored(p.relative_to(root), ignore_dirs)
         and not p.relative_to(root).as_posix().startswith(adr_prefixes)
     )
     errors: list[str] = []

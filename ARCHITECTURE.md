@@ -52,12 +52,12 @@ flowchart TD
 
 | 组件名称 | 类型 | 所在路径 | 核心职责边界 | 契约入口 |
 | :--- | :--- | :--- | :--- | :--- |
-| `common` | 基础组件 | `src/common/` | 类型化错误, 配置模型, `Slot` 与 `HashTag` 计算, 命令元数据表, 原子指标与编译期开关 | `src/common/README.md` |
-| `protocol` | 原子组件 | `src/protocol/` | 零 `$O(N^2)$` 拷贝的 `RESP2` / `RESP3` 流式增量解析器与编码器 | `src/protocol/README.md` |
-| `codec` | 原子组件 | `src/codec/` | `MetaKey`, `Subkey`, 9B 定长头, `CollectionVersion`, `InlineString`/`ChunkedString`, `DUMP`/`RESTORE` 与边界校验 | `src/codec/README.md` |
-| `pubsub` | 原子组件 | `src/pubsub/` | 轻量非持久化 `PubSubHub` 频道订阅管理与本地实时分发 | `src/pubsub/README.md` |
-| `storage` | 原子组件 | `src/storage/` | `DataDB` 三列族装配, `StoreView`, `TxOverlay`, `SegmentCache`, `CompactionFilter` 异步 GC 与 `Slot` 快照读写 | `src/storage/README.md` |
-| `engine` | 协同组件 | `src/engine/` | 唯一同步 `CommandEngine` (`String`/`Bitmap`, `Hash`, `Set`, `ZSet`, `List`, `Streams`, `JSON.*`, `Key`, `ATOM.EXEC`) | `src/engine/README.md` |
-| `script` | 协同组件 | `src/script/` | 线程独占 `Lua 5.1` VM 池, `LuaSandbox`, `cjson`/`bit` 内置库与 `EVALSHA` LRU 缓存 (复用 `engine`) | `src/script/README.md` |
-| `cluster` | 协同组件 | `src/cluster/` | `OpenRaft` `MetaRaft` + `DataGroup`, `RaftLogDB`, 异步刷盘与心跳合批, `RpcTransport`, `RouteSnapshot` 与 `SlotMigration` | `src/cluster/README.md` |
-| `server` | 编排组件 | `src/server/` | `tokio` TCP 接入, Pipeline 调度, `SlotLock`/`KeyLock` 并发控制, 工作线程池与单机/集群 `ExecutionBackend` | `src/server/README.md` |
+| `common` | 基础组件 | `src/common/` | 类型化错误, 配置模型, `Slot` 与 `HashTag` 计算, 命令元数据表, 原子指标与编译期开关 | [README.md](./src/common/README.md) |
+| `protocol` | 原子组件 | `src/protocol/` | 零 `$O(N^2)$` 拷贝的 `RESP2` / `RESP3` 流式增量解析器与编码器 | [README.md](./src/protocol/README.md) |
+| `codec` | 原子组件 | `src/codec/` | `MetaKey`, `Subkey`, 9B 定长头, `CollectionVersion`, `InlineString`/`ChunkedString`, `DUMP`/`RESTORE` 与边界校验 | [README.md](./src/codec/README.md) |
+| `pubsub` | 原子组件 | `src/pubsub/` | 轻量非持久化 `PubSubHub` 频道订阅管理与本地实时分发 | [README.md](./src/pubsub/README.md) |
+| `storage` | 原子组件 | `src/storage/` | `DataDB` 三列族装配, `StoreView`, `TxOverlay`, `SegmentCache`, `CompactionFilter` 异步 GC 与 `Slot` 快照读写 | [README.md](./src/storage/README.md) |
+| `engine` | 协同组件 | `src/engine/` | 唯一同步 `CommandEngine` (`String`/`Bitmap`, `Hash`, `Set`, `ZSet`, `List`, `Streams`, `JSON.*`, `Key`, `ATOM.EXEC`) | [README.md](./src/engine/README.md) |
+| `script` | 协同组件 | `src/script/` | 线程独占 `Lua 5.1` VM 池, `LuaSandbox`, `cjson`/`bit` 内置库与 `EVALSHA` LRU 缓存 (复用 `engine`) | [README.md](./src/script/README.md) |
+| `cluster` | 协同组件 | `src/cluster/` | `OpenRaft` `MetaRaft` + `DataGroup`, `RaftLogDB`, 异步刷盘与心跳合批, `RpcTransport`, `RouteSnapshot` 与 `SlotMigration` | [README.md](./src/cluster/README.md) |
+| `server` | 编排组件 | `src/server/` | `tokio` TCP 接入, Pipeline 调度, `SlotLock`/`KeyLock` 并发控制, 工作线程池与单机/集群 `ExecutionBackend` | [README.md](./src/server/README.md) |

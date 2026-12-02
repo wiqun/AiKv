@@ -4,7 +4,7 @@
 
 ## 0. 上游前置条件 (`AiDb` / 本地联调 `../aidb`)
 
-- **P0 前置必做 (编写 `src/storage/` 前同批落地)**:
+- **P0 前置依赖 (已在 `AiDb` 上游基线落地)**:
   1. 修复 `CompactionRemovalListener` 回调对长度 `>= 8` 字节 `UserKey` 的二次截断缺陷;
   2. 修复单次 `Subcompaction` 切分多 `SSTable` 时 `RangeTombstone` 全部落入最后一个文件导致 `L1+` 键范围重叠的隐患;
   3. 补齐 `CompactionPointReader::get_cf(&self, cf_id: u32, user_key: &[u8])` (支撑 `SubkeyFilter` 跨 CF 无锁点查 `MetaCF`);
@@ -64,11 +64,11 @@ flowchart TD
 
 ## 2. 重构更优判定标准
 
-重构全部装配完成后, 对照旧版基线 (`reference/aikv-origin/src/` `53,235` 行 + `reference/aidb-origin/src/cluster/` `16,779` 行, 详见 `issues/reports/BeelinkWsl-1130-00.md`) 完成以下四维综合评估:
+重构全部装配完成后, 对照旧版基线 (`reference/aikv-origin/src/` `53,235` 行 + `reference/aidb-origin/src/cluster/` `16,779` 行) 完成以下四维综合评估:
 
-| 评估维度 | 验收标准与对比项 | 重构前基线 | 重构后目标 |
+| 评估维度 | 验收标准与对比项 | 重构前基线 | 重构后结果 / 目标 |
 | :--- | :--- | :--- | :--- |
 | **1. 重构目的达成度** | 彻底消除跨仓倒挂, 双套适配层, `13,635` 行 Lua 复写, 全局锁与 `12` 项 P0 缺陷 | 存储引擎内嵌 `16,779` 行集群代码; `in-flight = 1` + 共享 DB 写放大 + `6` 份路由源 + `12` 项 P0 缺陷 | `9` 组件严格无环 DAG; 单一同步 `CommandEngine` 复用三入口; 节点级双库隔离 + 3 CF; `12` 项 P0 缺陷清零 |
 | **2. 功能与容错等价性** | `.agents/tests/functional/` (`core/` + `37` 条 `business/`) 与 `.agents/tests/resilience/` 全通过 | 缺失 `Streams` / `Pub/Sub`; 大 List 集群损坏; `SETRANGE`/`BITFIELD` 丢 TTL; 快照安装丢过滤器与毁库风险 | 单机与集群 `functional/` 与 `resilience/` 通过率均 `100%`; 大集合 `DEL`/重建, 快照安装与迁槽零丢数零串槽 |
 | **3. 服务性能与尾延迟** | 同硬件运行 `.agents/tests/benchmark/` 对比单机与集群吞吐及 P99 / P999 | 集群写衰减 `0.53x~0.79x`; `ZADD` 集群 P999 `1,261.57 ms`, `ZREM` `156.67 ms`; 集群 6 节点内存峰值 `11.3~12.2 GB` | 集群/单机写比显著提升 (`>= 0.85x` 目标); 消除 `ZADD`/`ZREM` 百毫秒~秒级尾延迟毛刺; `1.5 MiB` 局部读写零整块拷贝 |
-| **4. 架构与代码精简度** | 组件边界清晰度, 非测试代码零 `unwrap`/`expect`/`panic`, 单文件 `<= 800` 行与依赖瘦身 | 合计 `70,014` 行 (`aikv` `53,235` + `aidb` cluster `16,779`); `Cargo.lock` `362` crate; `5` 套序列化 | 核心非测试代码控制在旧版 `50%` 以内 (`<= 30,000` 行); 砍掉 `tonic`/`prost`/`opentelemetry` 默认重依赖; 统一二进制帧 |
+| **4. 架构与代码精简度** | 组件边界清晰度, 非测试代码零 `unwrap`/`expect`/`panic`, 单文件 `<= 800` 行与依赖瘦身 | 合计 `70,014` 行 (`aikv` `53,235` + `aidb` cluster `16,779`); `Cargo.lock` `362` crate; `5` 套序列化 | 核心非测试源码 `19,160` 行 (达成 `<= 30,000` 行目标, 单文件全部 `<= 800` 行); 零 `tonic`/`prost`/`opentelemetry` 重依赖; 统一二进制帧 |
