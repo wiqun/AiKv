@@ -346,6 +346,12 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
         cli.send_cmd(&[b"GET", b"info_k1"]).await,
         RespValue::BulkString(Some(Bytes::from_static(b"info_v1")))
     );
+    assert_eq!(
+        cli.send_cmd(&[b"MGET", b"info_k1"]).await,
+        RespValue::Array(Some(vec![RespValue::BulkString(Some(Bytes::from_static(
+            b"info_v1"
+        )))]))
+    );
 
     let RespValue::BulkString(Some(full_raw)) = cli.send_cmd(&[b"INFO"]).await else {
         panic!("expected bulk string for INFO");
@@ -363,7 +369,7 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
         assert!(full.contains(hdr), "missing section {hdr}");
     }
     assert!(full.contains("cmd_latency_write:count=1,"));
-    assert!(full.contains("cmd_latency_read:count=2,"));
+    assert!(full.contains("cmd_latency_read:count=3,"));
     assert!(!full.contains("logical_write_bytes:0\r\n"));
     assert!(!full.contains("wal_written_bytes:0\r\n"));
     assert!(!full.contains("db_op_snapshot:count=0,"));
@@ -394,6 +400,197 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
         cli.send_cmd(&[b"INFO", b"unknown_section"]).await,
         RespValue::BulkString(Some(Bytes::new()))
     );
+
+    srv.shutdown().await.expect("shutdown");
+}
+
+fn encode_cmd(args: &[&[u8]]) -> Vec<u8> {
+    let frame = RespValue::Array(Some(
+        args.iter()
+            .map(|a| RespValue::BulkString(Some(Bytes::copy_from_slice(a))))
+            .collect(),
+    ));
+    encode_bytes(&frame, ProtocolVersion::Resp2).to_vec()
+}
+
+#[tokio::test]
+async fn srv_pipe_01_mixed_batch_error_isolation_and_read_your_writes() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    let mut packet = Vec::new();
+    let cmds: &[&[&[u8]]] = &[
+        &[b"SET", b"p1", b"v1"],
+        &[b"GET", b"p1"],
+        &[b"INCR", b"p1"],
+        &[b"SET", b"p2", b"v2"],
+        &[b"HSET", b"ph", b"f1", b"a"],
+        &[b"HSET", b"ph", b"f2", b"b"],
+        &[b"HLEN", b"ph"],
+        &[b"GET", b"p2"],
+    ];
+    for c in cmds {
+        packet.extend_from_slice(&encode_cmd(c));
+    }
+    cli.stream.write_all(&packet).await.expect("write");
+
+    assert_eq!(cli.read_reply().await, RespValue::SimpleString("OK".into()));
+    assert_eq!(
+        cli.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    assert!(matches!(cli.read_reply().await, RespValue::Error(_)));
+    assert_eq!(cli.read_reply().await, RespValue::SimpleString("OK".into()));
+    assert_eq!(cli.read_reply().await, RespValue::Integer(1));
+    assert_eq!(cli.read_reply().await, RespValue::Integer(1));
+    assert_eq!(cli.read_reply().await, RespValue::Integer(2));
+    assert_eq!(
+        cli.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v2")))
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_coalesce_01_hot_key_concurrent_hset_zadd_incr_and_lua_mutex() {
+    let dir = tempdir().expect("tmp");
+    let srv = Arc::new(start_test_server(dir.path(), None).await);
+    let addr = srv.local_addr();
+
+    let mut tasks = Vec::new();
+    for tid in 0..16usize {
+        tasks.push(tokio::spawn(async move {
+            let mut c = TestRespClient::connect(addr).await;
+            for r in 0..10usize {
+                assert!(matches!(
+                    c.send_cmd(&[b"INCR", b"{hot}:cnt"]).await,
+                    RespValue::Integer(_)
+                ));
+                let f = format!("f_{tid}_{r}");
+                assert_eq!(
+                    c.send_cmd(&[b"HSET", b"{hot}:h", f.as_bytes(), b"v"]).await,
+                    RespValue::Integer(1)
+                );
+                let s = (tid * 10 + r).to_string();
+                assert_eq!(
+                    c.send_cmd(&[b"ZADD", b"{hot}:z", s.as_bytes(), f.as_bytes()])
+                        .await,
+                    RespValue::Integer(1)
+                );
+                if r == 5 {
+                    let _ = c
+                        .send_cmd(&[
+                            b"EVAL",
+                            b"return redis.call('INCR', KEYS[1])",
+                            b"1",
+                            b"{hot}:cnt",
+                        ])
+                        .await;
+                    assert!(matches!(
+                        c.send_cmd(&[b"INCR", b"{hot}:str"]).await,
+                        RespValue::Integer(_)
+                    ));
+                }
+            }
+        }));
+    }
+    // Pre-seed non-integer to test error isolation concurrently
+    let mut seed = TestRespClient::connect(addr).await;
+    assert_eq!(
+        seed.send_cmd(&[b"SET", b"{hot}:bad", b"not_int"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    let bad_task = tokio::spawn(async move {
+        for _ in 0..10 {
+            assert!(matches!(
+                seed.send_cmd(&[b"INCR", b"{hot}:bad"]).await,
+                RespValue::Error(_)
+            ));
+        }
+    });
+
+    bad_task.await.expect("bad_task");
+    for t in tasks {
+        t.await.expect("worker");
+    }
+
+    let mut chk = TestRespClient::connect(addr).await;
+    assert_eq!(
+        chk.send_cmd(&[b"GET", b"{hot}:cnt"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"176")))
+    );
+    assert_eq!(
+        chk.send_cmd(&[b"HLEN", b"{hot}:h"]).await,
+        RespValue::Integer(160)
+    );
+    assert_eq!(
+        chk.send_cmd(&[b"ZCARD", b"{hot}:z"]).await,
+        RespValue::Integer(160)
+    );
+
+    let srv = Arc::try_unwrap(srv).ok().expect("unique");
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_set_01_blind_set_overwrites_collection_and_preserves_options() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"HSET", b"k_ov", b"f1", b"v1"]).await,
+        RespValue::Integer(1)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_ov", b"plain_val"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"k_ov"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"plain_val")))
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_ttl", b"v1", b"EX", b"100"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"TTL", b"k_ttl"]).await,
+        RespValue::Integer(t) if t > 0
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_ttl", b"v2"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"TTL", b"k_ttl"]).await,
+        RespValue::Integer(-1)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_ttl", b"v3", b"NX"]).await,
+        RespValue::BulkString(None)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_ttl", b"v4", b"XX", b"GET"])
+            .await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v2")))
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_keep", b"a", b"EX", b"100"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k_keep", b"b", b"KEEPTTL"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"TTL", b"k_keep"]).await,
+        RespValue::Integer(t) if t > 0
+    ));
 
     srv.shutdown().await.expect("shutdown");
 }

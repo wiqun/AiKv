@@ -8,7 +8,7 @@ mod slot_snapshot;
 mod view;
 
 pub(crate) use batch::{CfKind, StorageBatch, StorageOp};
-pub(crate) use data_db::DataDB;
+pub(crate) use data_db::{DataDB, DataSnapshot};
 pub(crate) use segment_cache::SegmentCache;
 pub(crate) use slot_snapshot::{
     export_slot_range_to_ssts, install_slot_range_from_ssts, scan_live_slot_keys,

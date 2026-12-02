@@ -114,24 +114,57 @@ async fn handle_read_chunk(
     }
 }
 
+const MAX_PIPELINE_BATCH: usize = 64;
+
 async fn drain_parsed_frames(
     parser: &mut RespParser,
     dispatcher: &Dispatcher,
     conn: &mut ConnMeta,
     write_buf: &mut BytesMut,
 ) -> Result<bool> {
-    while let Some(frame) = parser.parse_next()? {
-        let (cmd, args) = frame.into_command_args()?;
-        match dispatcher.dispatch(conn, cmd, args).await {
-            DispatchOutcome::Reply(resp) => encode(&resp, conn.protocol, write_buf),
-            DispatchOutcome::ReplyMany(list) => encode_list(&list, conn.protocol, write_buf),
-            DispatchOutcome::Close(resp) => {
-                encode(&resp, conn.protocol, write_buf);
+    while let Some(first) = parser.parse_next()? {
+        let first_cmd = first.into_command_args()?;
+        let Some(second) = parser.parse_next()? else {
+            if !write_outcome(
+                dispatcher.dispatch(conn, first_cmd.0, first_cmd.1).await,
+                conn.protocol,
+                write_buf,
+            ) {
                 return Ok(false);
             }
+            continue;
+        };
+        let mut batch = Vec::with_capacity(16);
+        batch.push(first_cmd);
+        batch.push(second.into_command_args()?);
+        while batch.len() < MAX_PIPELINE_BATCH {
+            let Some(next) = parser.parse_next()? else {
+                break;
+            };
+            batch.push(next.into_command_args()?);
+        }
+        if !dispatcher.dispatch_pipeline(conn, batch, write_buf).await {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn write_outcome(outcome: DispatchOutcome, ver: ProtocolVersion, write_buf: &mut BytesMut) -> bool {
+    match outcome {
+        DispatchOutcome::Reply(resp) => {
+            encode(&resp, ver, write_buf);
+            true
+        }
+        DispatchOutcome::ReplyMany(list) => {
+            encode_list(&list, ver, write_buf);
+            true
+        }
+        DispatchOutcome::Close(resp) => {
+            encode(&resp, ver, write_buf);
+            false
+        }
+    }
 }
 
 fn encode_list(list: &[RespValue], ver: ProtocolVersion, dst: &mut BytesMut) {

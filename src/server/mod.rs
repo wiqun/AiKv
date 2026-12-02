@@ -24,6 +24,7 @@ mod admin;
 mod backend;
 mod cluster_backend;
 mod cluster_cmd;
+mod coalescer;
 mod connection;
 mod dispatcher;
 mod info;
@@ -37,6 +38,7 @@ mod tests_cluster;
 
 use backend::{ExecutionBackend, StandaloneBackend};
 use cluster_backend::ClusterBackend;
+use coalescer::StandaloneCoalescer;
 use locks::LockManager;
 use worker::StorageWorkerPool;
 
@@ -219,6 +221,13 @@ fn build_dispatcher(
         Some(Arc::clone(metrics)),
     )?);
     let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
+    let coalescer = (!backend.is_cluster_enabled()).then(|| {
+        Arc::new(StandaloneCoalescer::new(
+            Arc::clone(&locks),
+            Arc::clone(&engine),
+            Arc::clone(&backend),
+        ))
+    });
     Ok(Arc::new(Dispatcher {
         config: Arc::new(cfg.clone()),
         engine,
@@ -226,6 +235,7 @@ fn build_dispatcher(
         backend,
         io_pool: Arc::clone(io_pool),
         locks,
+        coalescer,
         pubsub,
         metrics: Arc::clone(metrics),
         shutdown_tx,

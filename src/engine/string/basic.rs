@@ -79,7 +79,12 @@ pub(super) fn cmd_set(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespV
     let key = &args[0];
     let val = &args[1];
     let opts = parse_set_options(&args[2..], ctx.now_ms)?;
-    let existing = load_live_meta(ctx.overlay, key, ctx.now_ms)?;
+    let needs_existing = opts.nx || opts.xx || opts.get || opts.keep_ttl;
+    let existing = if needs_existing {
+        load_live_meta(ctx.overlay, key, ctx.now_ms)?
+    } else {
+        None
+    };
 
     let prev_reply = if opts.get {
         match &existing {

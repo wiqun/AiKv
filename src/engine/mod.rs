@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::codec::VersionGenerator;
-use crate::common::{CommandCategory, CommandMeta, Error, Result, check_arity, lookup_bytes};
+use crate::common::{CommandCategory, CommandMeta, Error, Result, check_arity};
 use crate::engine::context::ExecCtx;
 use crate::protocol::RespValue;
 use crate::storage::{StorageBatch, StoreView, TxOverlay};
@@ -58,13 +58,14 @@ impl CommandEngine {
     }
 
     /// 在已有 `TxOverlay` 中同步执行单条命令 (供 `LuaSandbox` 与 `ATOM.EXEC` 复用).
+    #[cfg(test)]
     pub fn execute_in_overlay(
         &self,
         overlay: &mut TxOverlay<'_>,
         cmd: &str,
         args: &[Bytes],
     ) -> Result<RespValue> {
-        let Some(meta) = lookup_bytes(cmd.as_bytes()) else {
+        let Some(meta) = crate::common::lookup_bytes(cmd.as_bytes()) else {
             return Err(Error::UnknownCommand(cmd.to_string()));
         };
         self.execute_meta_in_overlay(overlay, meta, args)
@@ -103,6 +104,7 @@ impl CommandEngine {
     }
 
     /// 独立执行单条命令并返回 `(RespValue, StorageBatch)`.
+    #[cfg(test)]
     pub fn execute(
         &self,
         view: &dyn StoreView,
@@ -112,6 +114,29 @@ impl CommandEngine {
         let mut overlay = TxOverlay::new(view);
         let resp = self.execute_in_overlay(&mut overlay, cmd, args)?;
         Ok((resp, overlay.into_batch()))
+    }
+
+    /// 按已解析的静态命令元数据独立执行单条命令并返回 `(RespValue, StorageBatch)`.
+    pub fn execute_meta(
+        &self,
+        view: &dyn StoreView,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<(RespValue, StorageBatch)> {
+        let mut overlay = TxOverlay::new(view);
+        let resp = self.execute_meta_in_overlay(&mut overlay, meta, args)?;
+        Ok((resp, overlay.into_batch()))
+    }
+
+    /// 按已解析的静态命令元数据直接执行只读命令, 不构造 `StorageBatch`.
+    pub fn execute_readonly_meta(
+        &self,
+        view: &dyn StoreView,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
+        let mut overlay = TxOverlay::new(view);
+        self.execute_meta_in_overlay(&mut overlay, meta, args)
     }
 }
 

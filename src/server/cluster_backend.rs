@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::cluster::{ClusterNode, GroupId, data_group_id};
-use crate::common::Result;
+use crate::common::{CommandMeta, Result};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::server::backend::{BoxFuture, ExecRoute, ExecutionBackend};
@@ -91,7 +91,7 @@ impl ExecutionBackend for ClusterBackend {
         &self,
         engine: Arc<CommandEngine>,
         route: ExecRoute,
-        cmd: String,
+        meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>> {
         Box::pin(async move {
@@ -118,7 +118,7 @@ impl ExecutionBackend for ClusterBackend {
                 .io_pool
                 .run(move || {
                     let snap = db.snapshot();
-                    engine.execute(&snap, &cmd, &args)
+                    engine.execute_meta(&snap, meta, &args)
                 })
                 .await??;
             if !batch.is_empty() {
