@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{oneshot, watch};
 
 use crate::common::{
@@ -11,11 +11,12 @@ use crate::common::{
     check_arity, extract_keys, key_slot, lookup_bytes, single_slot,
 };
 use crate::engine::{CommandEngine, extract_atom_exec_keys};
-use crate::protocol::RespValue;
+use crate::protocol::{RespValue, encode};
 use crate::pubsub::{PubSubHub, SubscriberId};
 use crate::script::{EvalRequest, ScriptRuntime};
 use crate::server::admin::{AdminCtx, ConnMeta, dispatch_admin};
-use crate::server::backend::{ExecRoute, ExecutionBackend};
+use crate::server::backend::{BatchItem, ExecRoute, ExecutionBackend};
+use crate::server::coalescer::StandaloneCoalescer;
 use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
 
@@ -32,6 +33,7 @@ pub(crate) struct Dispatcher {
     pub(crate) backend: Arc<dyn ExecutionBackend>,
     pub(crate) io_pool: Arc<StorageWorkerPool>,
     pub(crate) locks: Arc<LockManager>,
+    pub(crate) coalescer: Option<Arc<StandaloneCoalescer>>,
     pub(crate) pubsub: Arc<PubSubHub>,
     pub(crate) metrics: Arc<ServerMetrics>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
@@ -149,7 +151,9 @@ impl Dispatcher {
                 self.exec_script_cmd(conn, meta, args, asking, started)
                     .await
             }
-            CommandCategory::Transaction => self.exec_atom_cmd(conn, args, asking, started).await,
+            CommandCategory::Transaction => {
+                self.exec_atom_cmd(conn, meta, args, asking, started).await
+            }
             _ => self.exec_data_cmd(conn, meta, args, asking, started).await,
         }
     }
@@ -282,6 +286,7 @@ impl Dispatcher {
     async fn exec_atom_cmd(
         &self,
         conn: &ConnMeta,
+        meta: &'static CommandMeta,
         args: Vec<Bytes>,
         asking: bool,
         started: Instant,
@@ -298,7 +303,7 @@ impl Dispatcher {
         };
         let resp = self
             .backend
-            .execute_and_commit(Arc::clone(&self.engine), route, "ATOM.EXEC".into(), args)
+            .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
             .await?;
         self.record_metric(MetricOp::AtomExec, started);
         Ok(DispatchOutcome::Reply(resp))
@@ -316,21 +321,28 @@ impl Dispatcher {
         let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         let keys = extract_keys(meta, &arg_slices)?;
         let slot = self.resolve_slot_and_route(&keys, !is_ro, asking, conn.readonly)?;
-        let _guard = if is_ro {
-            None
+        let resp = if !is_ro
+            && keys.len() == 1
+            && let (Some(coalescer), Some(s)) = (&self.coalescer, slot)
+        {
+            let key = Bytes::copy_from_slice(keys[0]);
+            coalescer.submit(key, s, meta, args).await?
         } else {
-            Some(self.locks.lock_keys_write(&keys).await)
+            let _guard = if is_ro {
+                None
+            } else {
+                Some(self.locks.lock_keys_write(&keys).await)
+            };
+            let route = ExecRoute {
+                slot,
+                is_write: !is_ro,
+                asking,
+                readonly_conn: conn.readonly,
+            };
+            self.backend
+                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                .await?
         };
-        let route = ExecRoute {
-            slot,
-            is_write: !is_ro,
-            asking,
-            readonly_conn: conn.readonly,
-        };
-        let resp = self
-            .backend
-            .execute_and_commit(Arc::clone(&self.engine), route, meta.name.to_string(), args)
-            .await?;
         self.record_metric(
             if is_ro {
                 MetricOp::Read
@@ -367,6 +379,218 @@ impl Dispatcher {
         self.metrics
             .record_op(op, started.elapsed().as_micros() as u64);
     }
+
+    pub(crate) async fn dispatch_pipeline(
+        &self,
+        conn: &mut ConnMeta,
+        frames: Vec<(Bytes, Vec<Bytes>)>,
+        write_buf: &mut BytesMut,
+    ) -> bool {
+        if self.backend.is_cluster_enabled()
+            || !conn.authenticated
+            || !conn.subscribed_channels.is_empty()
+        {
+            for (cmd, args) in frames {
+                if !self.dispatch_and_encode(conn, cmd, args, write_buf).await {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let mut pending: Vec<BatchItem> = Vec::with_capacity(frames.len());
+        let mut has_write = false;
+        for (cmd, args) in frames {
+            if let Some((meta, is_write)) = try_batch_meta(&cmd, &args) {
+                conn.asking = false;
+                has_write |= is_write;
+                pending.push((meta, args));
+                continue;
+            }
+            self.flush_pipeline_run(conn, &mut pending, &mut has_write, write_buf)
+                .await;
+            if !self.dispatch_and_encode(conn, cmd, args, write_buf).await {
+                return false;
+            }
+        }
+        self.flush_pipeline_run(conn, &mut pending, &mut has_write, write_buf)
+            .await;
+        true
+    }
+
+    async fn dispatch_and_encode(
+        &self,
+        conn: &mut ConnMeta,
+        cmd: Bytes,
+        args: Vec<Bytes>,
+        write_buf: &mut BytesMut,
+    ) -> bool {
+        match self.dispatch(conn, cmd, args).await {
+            DispatchOutcome::Reply(resp) => {
+                encode(&resp, conn.protocol, write_buf);
+                true
+            }
+            DispatchOutcome::ReplyMany(list) => {
+                for item in &list {
+                    encode(item, conn.protocol, write_buf);
+                }
+                true
+            }
+            DispatchOutcome::Close(resp) => {
+                encode(&resp, conn.protocol, write_buf);
+                false
+            }
+        }
+    }
+
+    async fn flush_pipeline_run(
+        &self,
+        conn: &ConnMeta,
+        pending: &mut Vec<BatchItem>,
+        has_write: &mut bool,
+        write_buf: &mut BytesMut,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let was_write = std::mem::replace(has_write, false);
+        if pending.len() == 1
+            && let Some((meta, args)) = pending.pop()
+        {
+            let started = Instant::now();
+            let outcome = self.exec_data_cmd(conn, meta, args, false, started).await;
+            self.encode_single_result(outcome, conn.protocol, write_buf);
+            return;
+        }
+        let items = std::mem::take(pending);
+        let ops: Vec<MetricOp> = items
+            .iter()
+            .map(|(m, _)| {
+                if m.flags.contains(CommandFlags::READONLY) {
+                    MetricOp::Read
+                } else {
+                    MetricOp::Write
+                }
+            })
+            .collect();
+        let started = Instant::now();
+        let batch_res = if was_write {
+            self.run_locked_write_batch(items).await
+        } else {
+            self.backend
+                .execute_readonly_batch(Arc::clone(&self.engine), items)
+                .await
+        };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        self.encode_batch_results(batch_res, &ops, elapsed_us, conn.protocol, write_buf);
+    }
+
+    async fn run_locked_write_batch(
+        &self,
+        items: Vec<BatchItem>,
+    ) -> Result<Vec<Result<RespValue>>> {
+        let mut write_keys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        for (meta, args) in &items {
+            if !meta.flags.contains(CommandFlags::READONLY) {
+                let slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
+                for k in extract_keys(meta, &slices)? {
+                    write_keys.push(k.to_vec());
+                }
+            }
+        }
+        let key_refs: Vec<&[u8]> = write_keys.iter().map(Vec::as_slice).collect();
+        let _guard = self.locks.lock_keys_write(&key_refs).await;
+        self.backend
+            .execute_write_batch(Arc::clone(&self.engine), items)
+            .await
+    }
+
+    fn encode_single_result(
+        &self,
+        res: Result<DispatchOutcome>,
+        ver: crate::protocol::ProtocolVersion,
+        write_buf: &mut BytesMut,
+    ) {
+        match res {
+            Ok(DispatchOutcome::Reply(resp)) => encode(&resp, ver, write_buf),
+            Ok(DispatchOutcome::ReplyMany(list)) => {
+                for item in &list {
+                    encode(item, ver, write_buf);
+                }
+            }
+            Ok(DispatchOutcome::Close(resp)) => encode(&resp, ver, write_buf),
+            Err(err) => {
+                self.metrics.record_error();
+                encode(&RespValue::Error(err.to_resp_error()), ver, write_buf);
+            }
+        }
+    }
+
+    fn encode_batch_results(
+        &self,
+        batch_res: Result<Vec<Result<RespValue>>>,
+        ops: &[MetricOp],
+        total_us: u64,
+        ver: crate::protocol::ProtocolVersion,
+        write_buf: &mut BytesMut,
+    ) {
+        let per_cmd_us = total_us / (ops.len().max(1) as u64);
+        match batch_res {
+            Ok(results) => {
+                for (res, &op) in results.into_iter().zip(ops) {
+                    match res {
+                        Ok(resp) => {
+                            self.metrics.record_op(op, per_cmd_us);
+                            encode(&resp, ver, write_buf);
+                        }
+                        Err(err) => {
+                            self.metrics.record_error();
+                            encode(&RespValue::Error(err.to_resp_error()), ver, write_buf);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let resp = RespValue::Error(err.to_resp_error());
+                for _ in ops {
+                    self.metrics.record_error();
+                    encode(&resp, ver, write_buf);
+                }
+            }
+        }
+    }
+}
+
+fn try_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<(&'static CommandMeta, bool)> {
+    let meta = lookup_bytes(raw_cmd)?;
+    if !is_pipeline_batchable(meta) || check_arity(meta, args.len() + 1).is_err() {
+        return None;
+    }
+    let is_ro = meta.flags.contains(CommandFlags::READONLY);
+    if !is_ro {
+        let slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
+        if extract_keys(meta, &slices)
+            .ok()
+            .is_none_or(|k| k.is_empty())
+        {
+            return None;
+        }
+    }
+    Some((meta, !is_ro))
+}
+
+fn is_pipeline_batchable(meta: &CommandMeta) -> bool {
+    matches!(
+        meta.category,
+        CommandCategory::String
+            | CommandCategory::Bitmap
+            | CommandCategory::Hash
+            | CommandCategory::List
+            | CommandCategory::Set
+            | CommandCategory::ZSet
+            | CommandCategory::Stream
+            | CommandCategory::Json
+            | CommandCategory::Key
+    ) && !matches!(meta.name, "KEYS" | "SCAN")
 }
 
 fn is_engine_server_cmd(name: &str) -> bool {

@@ -6,10 +6,24 @@ use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWrite
 
 use crate::common::{SLOT_COUNT, key_slot};
 
+#[allow(dead_code)]
+enum SlotReadGuards {
+    None,
+    One(OwnedRwLockReadGuard<()>),
+    Many(Vec<OwnedRwLockReadGuard<()>>),
+}
+
+#[allow(dead_code)]
+enum KeyGuards {
+    None,
+    One(OwnedMutexGuard<()>),
+    Many(Vec<OwnedMutexGuard<()>>),
+}
+
 /// 写锁守卫; 字段顺序确保析构时先释放 `KeyLock`, 再释放 `SlotLock`.
 pub struct WriteLockGuard {
-    _key_guards: Vec<OwnedMutexGuard<()>>,
-    _slot_read_guards: Vec<OwnedRwLockReadGuard<()>>,
+    _key_guards: KeyGuards,
+    _slot_read_guards: SlotReadGuards,
     _slot_write_guards: Vec<OwnedRwLockWriteGuard<()>>,
 }
 
@@ -34,10 +48,27 @@ impl LockManager {
         }
     }
 
+    pub(crate) fn stripe_index(&self, key: &[u8]) -> usize {
+        fnv1a_64(key) as usize & self.stripe_mask
+    }
+
     /// 显式目标键写: 获取去重升序 `SlotLock::read`, 再获取去重升序 `KeyLock`.
     pub async fn lock_keys_write(&self, keys: &[&[u8]]) -> WriteLockGuard {
         if keys.is_empty() {
             return empty_guard();
+        }
+        if let [single] = keys {
+            let slot_guard = Arc::clone(&self.slot_locks[key_slot(single) as usize])
+                .read_owned()
+                .await;
+            let key_guard = Arc::clone(&self.key_locks[self.stripe_index(single)])
+                .lock_owned()
+                .await;
+            return WriteLockGuard {
+                _key_guards: KeyGuards::One(key_guard),
+                _slot_read_guards: SlotReadGuards::One(slot_guard),
+                _slot_write_guards: Vec::new(),
+            };
         }
         let slots = sorted_unique_slots(keys);
         let mut slot_read_guards = Vec::with_capacity(slots.len());
@@ -50,8 +81,8 @@ impl LockManager {
             key_guards.push(Arc::clone(&self.key_locks[idx]).lock_owned().await);
         }
         WriteLockGuard {
-            _key_guards: key_guards,
-            _slot_read_guards: slot_read_guards,
+            _key_guards: KeyGuards::Many(key_guards),
+            _slot_read_guards: SlotReadGuards::Many(slot_read_guards),
             _slot_write_guards: Vec::new(),
         }
     }
@@ -67,8 +98,8 @@ impl LockManager {
             slot_write_guards.push(Arc::clone(&self.slot_locks[s as usize]).write_owned().await);
         }
         WriteLockGuard {
-            _key_guards: Vec::new(),
-            _slot_read_guards: Vec::new(),
+            _key_guards: KeyGuards::None,
+            _slot_read_guards: SlotReadGuards::None,
             _slot_write_guards: slot_write_guards,
         }
     }
@@ -76,8 +107,8 @@ impl LockManager {
 
 fn empty_guard() -> WriteLockGuard {
     WriteLockGuard {
-        _key_guards: Vec::new(),
-        _slot_read_guards: Vec::new(),
+        _key_guards: KeyGuards::None,
+        _slot_read_guards: SlotReadGuards::None,
         _slot_write_guards: Vec::new(),
     }
 }

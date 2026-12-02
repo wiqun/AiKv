@@ -6,14 +6,42 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::common::{Error, Result};
+use crate::common::{CommandMeta, Error, Result};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::pubsub::PubSubHub;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{DataDB, StorageBatch, StoreView};
+use crate::storage::{DataDB, DataSnapshot, StorageBatch, StoreView, TxOverlay};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) type BatchItem = (&'static CommandMeta, Vec<Bytes>);
+
+/// 判断只读命令是否需要一致性 `DataSnapshot` (多键, 范围扫描或分块读取需要).
+pub(crate) fn needs_read_snapshot(meta: &CommandMeta) -> bool {
+    !matches!(
+        meta.name,
+        "GET"
+            | "HGET"
+            | "HEXISTS"
+            | "HLEN"
+            | "ZSCORE"
+            | "ZCARD"
+            | "LLEN"
+            | "LINDEX"
+            | "SCARD"
+            | "SISMEMBER"
+            | "STRLEN"
+            | "TTL"
+            | "PTTL"
+            | "TYPE"
+            | "GETBIT"
+            | "XLEN"
+            | "JSON.GET"
+            | "PING"
+            | "ECHO"
+    )
+}
 
 /// 命令执行路由上下文.
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,9 +79,33 @@ pub trait ExecutionBackend: Send + Sync + 'static {
         &self,
         engine: Arc<CommandEngine>,
         route: ExecRoute,
-        cmd: String,
+        meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>>;
+
+    fn execute_readonly_batch(
+        &self,
+        _engine: Arc<CommandEngine>,
+        _items: Vec<BatchItem>,
+    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
+        Box::pin(async {
+            Err(Error::Command(
+                "readonly batch not supported on this backend".into(),
+            ))
+        })
+    }
+
+    fn execute_write_batch(
+        &self,
+        _engine: Arc<CommandEngine>,
+        _items: Vec<BatchItem>,
+    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
+        Box::pin(async {
+            Err(Error::Command(
+                "write batch not supported on this backend".into(),
+            ))
+        })
+    }
 
     fn commit_batch(
         &self,
@@ -115,23 +167,43 @@ impl ExecutionBackend for StandaloneBackend {
     fn execute_and_commit(
         &self,
         engine: Arc<CommandEngine>,
-        _route: ExecRoute,
-        cmd: String,
+        route: ExecRoute,
+        meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> BoxFuture<'_, Result<RespValue>> {
         let db = Arc::clone(&self.db);
         let sync_wal = self.sync_wal;
         Box::pin(async move {
             self.io_pool
-                .run(move || {
-                    let snap = db.snapshot();
-                    let (resp, batch) = engine.execute(&snap, &cmd, &args)?;
-                    if !batch.is_empty() {
-                        db.apply_batch(&batch, sync_wal)?;
-                    }
-                    Ok(resp)
-                })
+                .run(move || exec_standalone_single(&db, &engine, route, meta, &args, sync_wal))
                 .await?
+        })
+    }
+
+    fn execute_readonly_batch(
+        &self,
+        engine: Arc<CommandEngine>,
+        items: Vec<BatchItem>,
+    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
+        let db = Arc::clone(&self.db);
+        Box::pin(async move {
+            self.io_pool
+                .run(move || run_readonly_batch(&db, &engine, &items))
+                .await
+        })
+    }
+
+    fn execute_write_batch(
+        &self,
+        engine: Arc<CommandEngine>,
+        items: Vec<BatchItem>,
+    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
+        let db = Arc::clone(&self.db);
+        let sync_wal = self.sync_wal;
+        Box::pin(async move {
+            self.io_pool
+                .run(move || run_write_batch(&db, &engine, &items, sync_wal))
+                .await
         })
     }
 
@@ -160,4 +232,82 @@ impl ExecutionBackend for StandaloneBackend {
     fn data_db(&self) -> &Arc<DataDB> {
         &self.db
     }
+}
+
+fn exec_standalone_single(
+    db: &DataDB,
+    engine: &CommandEngine,
+    route: ExecRoute,
+    meta: &'static CommandMeta,
+    args: &[Bytes],
+    sync_wal: bool,
+) -> Result<RespValue> {
+    if !route.is_write {
+        return if needs_read_snapshot(meta) {
+            let snap = db.snapshot();
+            engine.execute_readonly_meta(&snap, meta, args)
+        } else {
+            engine.execute_readonly_meta(db, meta, args)
+        };
+    }
+    let (resp, batch) = if route.slot.is_some() {
+        engine.execute_meta(db, meta, args)?
+    } else {
+        let snap = db.snapshot();
+        engine.execute_meta(&snap, meta, args)?
+    };
+    if !batch.is_empty() {
+        db.apply_batch(&batch, sync_wal)?;
+    }
+    Ok(resp)
+}
+
+fn run_readonly_batch(
+    db: &DataDB,
+    engine: &CommandEngine,
+    items: &[BatchItem],
+) -> Vec<Result<RespValue>> {
+    let mut snap: Option<DataSnapshot<'_>> = None;
+    let mut out = Vec::with_capacity(items.len());
+    for (meta, args) in items {
+        let res = if needs_read_snapshot(meta) {
+            let s = snap.get_or_insert_with(|| db.snapshot());
+            engine.execute_readonly_meta(s, meta, args)
+        } else {
+            engine.execute_readonly_meta(db, meta, args)
+        };
+        out.push(res);
+    }
+    out
+}
+
+pub(crate) fn run_write_batch(
+    db: &DataDB,
+    engine: &CommandEngine,
+    items: &[BatchItem],
+    sync_wal: bool,
+) -> Vec<Result<RespValue>> {
+    let mut batch_ov = TxOverlay::new(db);
+    let mut results = Vec::with_capacity(items.len());
+    for (meta, args) in items {
+        let mut cmd_ov = TxOverlay::new(&batch_ov);
+        let res = engine.execute_meta_in_overlay(&mut cmd_ov, meta, args);
+        let delta = cmd_ov.into_delta();
+        if res.is_ok() {
+            batch_ov.merge_delta(delta);
+        }
+        results.push(res);
+    }
+    let batch = batch_ov.into_batch();
+    if !batch.is_empty()
+        && let Err(err) = db.apply_batch(&batch, sync_wal)
+    {
+        let msg = err.to_string();
+        for res in &mut results {
+            if res.is_ok() {
+                *res = Err(Error::Command(msg.clone()));
+            }
+        }
+    }
+    results
 }

@@ -45,6 +45,12 @@ enum OverlayEntry {
     Delete,
 }
 
+/// 无生命周期绑定的 `TxOverlay` 增量写集, 供单批多命令隔离执行后合并.
+#[derive(Debug, Default)]
+pub struct OverlayDelta {
+    cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
+}
+
 pub struct TxOverlay<'a> {
     base: &'a dyn StoreView,
     cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
@@ -68,6 +74,18 @@ impl<'a> TxOverlay<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.cfs.iter().all(BTreeMap::is_empty)
+    }
+
+    /// 导出无生命周期绑定的增量写集 (用于多命令合批时释放对基底 `TxOverlay` 的借用).
+    pub fn into_delta(self) -> OverlayDelta {
+        OverlayDelta { cfs: self.cfs }
+    }
+
+    /// 将子命令产出的 `OverlayDelta` 合并入当前覆盖层.
+    pub fn merge_delta(&mut self, delta: OverlayDelta) {
+        for (dst, src) in self.cfs.iter_mut().zip(delta.cfs) {
+            dst.extend(src);
+        }
     }
 
     pub fn into_batch(self) -> StorageBatch {
@@ -341,5 +359,36 @@ pub(crate) mod tests {
             base.get_pinned(CfKind::Meta, b"k1").expect("base"),
             Some(Bytes::from_static(b"v1"))
         );
+    }
+
+    #[test]
+    fn tx_overlay_delta_merge_and_drop_isolation() {
+        let base = MemStoreView::default();
+        base.insert(CfKind::Meta, b"k1", b"v1");
+        let mut batch_ov = TxOverlay::new(&base);
+
+        // 第一条命令成功并合入
+        let mut cmd1 = TxOverlay::new(&batch_ov);
+        cmd1.put(CfKind::Meta, b"k1".to_vec(), b"v1_next".to_vec());
+        cmd1.put(CfKind::Subkey, b"s1".to_vec(), b"sv1".to_vec());
+        let d1 = cmd1.into_delta();
+        batch_ov.merge_delta(d1);
+
+        // 第二条命令读取到前一条的修改, 但随后丢弃 delta 模拟报错回滚
+        let mut cmd2 = TxOverlay::new(&batch_ov);
+        assert_eq!(
+            cmd2.get_pinned(CfKind::Meta, b"k1").expect("read1"),
+            Some(Bytes::from_static(b"v1_next"))
+        );
+        cmd2.put(CfKind::Meta, b"k1".to_vec(), b"bad".to_vec());
+        let d2 = cmd2.into_delta();
+        drop(d2);
+
+        assert_eq!(
+            batch_ov.get_pinned(CfKind::Meta, b"k1").expect("still1"),
+            Some(Bytes::from_static(b"v1_next"))
+        );
+        let batch = batch_ov.into_batch();
+        assert_eq!(batch.len(), 2);
     }
 }
