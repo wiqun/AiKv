@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use crate::common::{CommandMeta, Error, Result};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
-use crate::server::backend::{BatchItem, ExecutionBackend};
+use crate::server::backend::{BatchItem, ExecRoute, ExecutionBackend};
 use crate::server::locks::LockManager;
 
 const STRIPE_COUNT: usize = 1024;
@@ -116,31 +116,83 @@ impl StandaloneCoalescer {
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> Result<RespValue> {
+        enum SubmitRole {
+            Leader(Bytes, &'static CommandMeta, Vec<Bytes>),
+            Follower(oneshot::Receiver<Result<RespValue>>),
+        }
+
         let lock_stripe = self.locks.stripe_index(&key);
         let q_idx = lock_stripe & (STRIPE_COUNT - 1);
-        let (tx, rx) = oneshot::channel();
-        let become_leader = {
+        let role = {
             let mut q = self.stripes[q_idx].lock();
-            q.queue.push_back(PendingWrite {
-                slot,
-                lock_stripe,
-                key,
-                meta,
-                args,
-                tx,
-            });
-            if q.in_flight {
-                false
-            } else {
+            if !q.in_flight {
                 q.in_flight = true;
-                true
+                SubmitRole::Leader(key, meta, args)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                q.queue.push_back(PendingWrite {
+                    slot,
+                    lock_stripe,
+                    key,
+                    meta,
+                    args,
+                    tx,
+                });
+                SubmitRole::Follower(rx)
             }
         };
-        if become_leader {
-            self.drain_queue(q_idx).await;
+        match role {
+            SubmitRole::Leader(k, m, a) => {
+                self.run_leader_fast_path(k, slot, lock_stripe, q_idx, m, a)
+                    .await
+            }
+            SubmitRole::Follower(rx) => rx
+                .await
+                .map_err(|_| Error::Command("write coalescer dropped before completion".into()))?,
         }
-        rx.await
-            .map_err(|_| Error::Command("write coalescer dropped before completion".into()))?
+    }
+
+    async fn run_leader_fast_path(
+        &self,
+        key: Bytes,
+        slot: u16,
+        lock_stripe: usize,
+        q_idx: usize,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+    ) -> Result<RespValue> {
+        let mut guard = LeaderGuard::new(self.clone(), q_idx);
+        let lock_guard = self.locks.lock_keys_write(&[key.as_ref()]).await;
+        let followers = self.pop_matching_batch(q_idx, slot, lock_stripe, MAX_COALESCE_BATCH - 1);
+        if followers.is_empty() {
+            let route = ExecRoute {
+                slot: Some(slot),
+                is_write: true,
+                asking: false,
+                readonly_conn: false,
+            };
+            let res = self
+                .backend
+                .execute_and_commit(Arc::clone(&self.engine), route, meta, args)
+                .await;
+            drop(lock_guard);
+            self.try_complete_if_empty(q_idx, &mut guard);
+            return res;
+        }
+        let mut items = Vec::with_capacity(1 + followers.len());
+        let mut txs = Vec::with_capacity(followers.len());
+        items.push((meta, args));
+        for p in followers {
+            items.push((p.meta, p.args));
+            txs.push(p.tx);
+        }
+        let exec_res = self
+            .backend
+            .execute_write_batch(Arc::clone(&self.engine), items)
+            .await;
+        drop(lock_guard);
+        self.try_complete_if_empty(q_idx, &mut guard);
+        deliver_leader_batch(exec_res, txs)
     }
 
     async fn drain_queue(&self, q_idx: usize) {
@@ -151,7 +203,7 @@ impl StandaloneCoalescer {
                 return;
             };
             let lock_guard = self.locks.lock_keys_write(&[first_key.as_ref()]).await;
-            let batch = self.pop_matching_batch(q_idx, slot, lock_stripe);
+            let batch = self.pop_matching_batch(q_idx, slot, lock_stripe, MAX_COALESCE_BATCH);
             if batch.is_empty() {
                 drop(lock_guard);
                 continue;
@@ -177,10 +229,16 @@ impl StandaloneCoalescer {
             .map(|front| (front.slot, front.lock_stripe, front.key.clone()))
     }
 
-    fn pop_matching_batch(&self, q_idx: usize, slot: u16, lock_stripe: usize) -> Vec<PendingWrite> {
+    fn pop_matching_batch(
+        &self,
+        q_idx: usize,
+        slot: u16,
+        lock_stripe: usize,
+        limit: usize,
+    ) -> Vec<PendingWrite> {
         let mut q = self.stripes[q_idx].lock();
-        let mut batch = Vec::with_capacity(q.queue.len().min(MAX_COALESCE_BATCH));
-        while batch.len() < MAX_COALESCE_BATCH {
+        let mut batch = Vec::with_capacity(q.queue.len().min(limit));
+        while batch.len() < limit {
             let matches = q
                 .queue
                 .front()
@@ -208,6 +266,31 @@ impl StandaloneCoalescer {
             true
         } else {
             false
+        }
+    }
+}
+
+fn deliver_leader_batch(
+    exec_res: Result<Vec<Result<RespValue>>>,
+    txs: Vec<oneshot::Sender<Result<RespValue>>>,
+) -> Result<RespValue> {
+    match exec_res {
+        Ok(results) => {
+            let mut it = results.into_iter();
+            let first = it
+                .next()
+                .unwrap_or_else(|| Err(Error::Command("missing coalesced batch result".into())));
+            for (tx, res) in txs.into_iter().zip(it) {
+                let _ = tx.send(res);
+            }
+            first
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for tx in txs {
+                let _ = tx.send(Err(Error::Command(msg.clone())));
+            }
+            Err(err)
         }
     }
 }

@@ -650,3 +650,90 @@ async fn srv_script_01_standalone_evalsha_single_hop_commit_and_rollback() {
 
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn round3_fast_paths_and_coalescer_correctness() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let addr = srv.local_addr();
+    let mut cli = TestRespClient::connect(addr).await;
+
+    // 1. Inline / Chunked GET & MGET + WRONGTYPE
+    let big = vec![b'x'; 256 * 1024];
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"s1", b"v1"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"s_big", &big]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"HSET", b"hk", b"f1", b"hv1", b"f2", b"hv2"])
+            .await,
+        RespValue::Integer(2)
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"s1"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"s_big"]).await,
+        RespValue::BulkString(Some(Bytes::from(big)))
+    );
+    assert!(matches!(
+        cli.send_cmd(&[b"GET", b"hk"]).await,
+        RespValue::Error(_)
+    ));
+    assert_eq!(
+        cli.send_cmd(&[b"MGET", b"s1", b"hk", b"missing"]).await,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"v1"))),
+            RespValue::BulkString(None),
+            RespValue::BulkString(None),
+        ]))
+    );
+
+    // 2. HMGET & HGETALL
+    assert_eq!(
+        cli.send_cmd(&[b"HMGET", b"hk", b"f1", b"nope", b"f2"])
+            .await,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"hv1"))),
+            RespValue::BulkString(None),
+            RespValue::BulkString(Some(Bytes::from_static(b"hv2"))),
+        ]))
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"HGETALL", b"hk"]).await,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"f1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"hv1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"f2"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"hv2"))),
+        ]))
+    );
+
+    // 3. Concurrent contended writes on same key through StandaloneCoalescer
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        handles.push(tokio::spawn(async move {
+            let mut c = TestRespClient::connect(addr).await;
+            let field = format!("cf_{i}");
+            assert_eq!(
+                c.send_cmd(&[b"HSET", b"hot_coalesce", field.as_bytes(), b"1"])
+                    .await,
+                RespValue::Integer(1)
+            );
+        }));
+    }
+    for h in handles {
+        h.await.expect("join");
+    }
+    assert_eq!(
+        cli.send_cmd(&[b"HLEN", b"hot_coalesce"]).await,
+        RespValue::Integer(16)
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}

@@ -8,7 +8,7 @@ use crate::codec::{
     prefix_upper_bound,
 };
 use crate::common::{Error, Result};
-use crate::engine::context::{ExecCtx, bulk_vec, format_f64, parse_f64_allow_inf, parse_i64};
+use crate::engine::context::{ExecCtx, bulk_vec, format_f64_bytes, parse_f64_allow_inf, parse_i64};
 use crate::protocol::RespValue;
 use crate::storage::{CfKind, StoreView};
 
@@ -200,7 +200,7 @@ fn format_pairs(items: Vec<(Vec<u8>, f64)>, with_scores: bool) -> RespValue {
     for (member, score) in items {
         out.push(bulk_vec(member));
         if with_scores {
-            out.push(bulk_vec(format_f64(score).into_bytes()));
+            out.push(RespValue::BulkString(Some(format_f64_bytes(score))));
         }
     }
     RespValue::Array(Some(out))
@@ -280,17 +280,15 @@ fn collect_entries(
     collect_rank_entries(ctx, key, version, reverse, 0, usize::MAX)
 }
 
-fn score_scan_bounds(
-    key: &[u8],
-    version: u64,
-    min_v: f64,
-    max_v: f64,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let prefix = encode_subkey_prefix(key, version, SubkeyTag::ZSetScore);
-    let mut start = prefix.clone();
-    start.extend_from_slice(&encode_sortable_score(min_v)?);
-    let mut max_prefix = prefix;
-    max_prefix.extend_from_slice(&encode_sortable_score(max_v)?);
+fn score_scan_bounds(prefix: &[u8], min_v: f64, max_v: f64) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let min_bytes = encode_sortable_score(min_v)?;
+    let max_bytes = encode_sortable_score(max_v)?;
+    let mut start = Vec::with_capacity(prefix.len() + 8);
+    start.extend_from_slice(prefix);
+    start.extend_from_slice(&min_bytes);
+    let mut max_prefix = Vec::with_capacity(prefix.len() + 8);
+    max_prefix.extend_from_slice(prefix);
+    max_prefix.extend_from_slice(&max_bytes);
     Ok((start, prefix_upper_bound(&max_prefix)))
 }
 
@@ -309,28 +307,46 @@ fn exec_score_range(
     if min_b.val > max_b.val {
         return Ok(RespValue::Array(Some(Vec::new())));
     }
-    let Some((_, version, _)) = load_zset_meta(ctx.overlay, key, ctx.now_ms)? else {
+    let Some((_, version, size)) = load_zset_meta(ctx.overlay, key, ctx.now_ms)? else {
         return Ok(RespValue::Array(Some(Vec::new())));
     };
-    let (start, end) = score_scan_bounds(key, version, min_b.val, max_b.val)?;
-    let cap = limit.map_or(usize::MAX, |(off, cnt)| off.saturating_add(cnt));
-    let mut matched = Vec::new();
-    if cap > 0 {
-        ctx.overlay.scan_range(
-            CfKind::Subkey,
-            &start,
-            end.as_deref(),
-            reverse,
-            &mut |k, _| {
-                let (sc, member) = decode_zscore_payload(decode_subkey(k)?.payload)?;
-                if min_b.matches(sc, true) && max_b.matches(sc, false) {
-                    matched.push((member.to_vec(), sc));
-                }
-                Ok(matched.len() < cap)
-            },
-        )?;
+    let (offset, count) = limit.unwrap_or((0, usize::MAX));
+    if count == 0 {
+        return Ok(RespValue::Array(Some(Vec::new())));
     }
-    Ok(format_pairs(slice_with_limit(matched, limit), with_scores))
+    let prefix = encode_subkey_prefix(key, version, SubkeyTag::ZSetScore);
+    let prefix_len = prefix.len();
+    let (start, end) = score_scan_bounds(&prefix, min_b.val, max_b.val)?;
+    let est = count.min(size as usize).min(4096);
+    let mut out = Vec::with_capacity(if with_scores { est * 2 } else { est });
+    let mut matched = 0usize;
+    let mut emitted = 0usize;
+    ctx.overlay.scan_range(
+        CfKind::Subkey,
+        &start,
+        end.as_deref(),
+        reverse,
+        &mut |k, _| {
+            let payload = if k.len() >= prefix_len {
+                &k[prefix_len..]
+            } else {
+                decode_subkey(k)?.payload
+            };
+            let (sc, member) = decode_zscore_payload(payload)?;
+            if min_b.matches(sc, true) && max_b.matches(sc, false) {
+                if matched >= offset {
+                    out.push(RespValue::BulkString(Some(Bytes::copy_from_slice(member))));
+                    if with_scores {
+                        out.push(RespValue::BulkString(Some(format_f64_bytes(sc))));
+                    }
+                    emitted += 1;
+                }
+                matched += 1;
+            }
+            Ok(emitted < count)
+        },
+    )?;
+    Ok(RespValue::Array(Some(out)))
 }
 
 fn cmd_zrange_lex(ctx: &ExecCtx<'_, '_>, args: &[Bytes], reverse: bool) -> Result<RespValue> {
@@ -549,6 +565,65 @@ mod tests {
             base.get_pinned(CfKind::Meta, &encode_meta_key(b"lex"))
                 .expect("get")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn zadd_idempotent_and_score_update_skip_meta_write() {
+        let engine = CommandEngine::new(1).expect("engine");
+        let base = MemStoreView::default();
+        exec(&engine, &base, "ZADD", &[b"zk", b"10", b"m1", b"20", b"m2"]).expect("init");
+
+        let mut overlay = crate::storage::TxOverlay::new(&base);
+        let mut ctx = ExecCtx {
+            engine: &engine,
+            overlay: &mut overlay,
+            now_ms: 1000,
+        };
+        let args = vec![
+            Bytes::from_static(b"zk"),
+            Bytes::from_static(b"10"),
+            Bytes::from_static(b"m1"),
+        ];
+        assert_eq!(
+            super::super::dispatch(&mut ctx, "ZADD", &args).expect("idem"),
+            RespValue::Integer(0)
+        );
+        let args_upd = vec![
+            Bytes::from_static(b"zk"),
+            Bytes::from_static(b"15.5"),
+            Bytes::from_static(b"m1"),
+        ];
+        assert_eq!(
+            super::super::dispatch(&mut ctx, "ZADD", &args_upd).expect("upd"),
+            RespValue::Integer(0)
+        );
+        let has_meta_write = overlay.into_batch().ops().iter().any(|op| {
+            matches!(
+                op,
+                crate::storage::StorageOp::Put {
+                    cf: CfKind::Meta,
+                    ..
+                }
+            )
+        });
+        assert!(!has_meta_write);
+
+        exec(&engine, &base, "ZADD", &[b"zk", b"15.5", b"m1"]).expect("commit upd");
+        assert_eq!(
+            exec(
+                &engine,
+                &base,
+                "ZRANGEBYSCORE",
+                &[b"zk", b"-inf", b"+inf", b"WITHSCORES", b"LIMIT", b"0", b"2"]
+            )
+            .expect("zrangebyscore"),
+            RespValue::Array(Some(vec![
+                bulk_vec(b"m1".to_vec()),
+                bulk_vec(b"15.5".to_vec()),
+                bulk_vec(b"m2".to_vec()),
+                bulk_vec(b"20".to_vec()),
+            ]))
         );
     }
 }

@@ -2,21 +2,22 @@
 
 use bytes::Bytes;
 
-use crate::codec::{DataType, MetaValue, encode_meta_key};
+use crate::codec::{DataType, encode_meta_key};
 use crate::common::{Error, Result};
 use crate::engine::context::{
     ExecCtx, bulk_vec, load_live_meta, load_typed_meta, meta_expire_ms, nil_bulk, ok_resp,
-    parse_i64, read_blob, write_blob,
+    parse_i64, read_blob, read_string_bytes, write_blob,
 };
 use crate::protocol::RespValue;
 use crate::storage::CfKind;
 
 pub(super) fn cmd_get(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let Some(meta) = load_typed_meta(ctx.overlay, &args[0], ctx.now_ms, DataType::String)? else {
-        return Ok(nil_bulk());
-    };
-    let data = read_blob(ctx.overlay, &args[0], &meta)?;
-    Ok(bulk_vec(data))
+    Ok(RespValue::BulkString(read_string_bytes(
+        ctx.overlay,
+        &args[0],
+        ctx.now_ms,
+        false,
+    )?))
 }
 
 #[derive(Default)]
@@ -187,18 +188,12 @@ pub(super) fn cmd_getset(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
 pub(super) fn cmd_mget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let mut out = Vec::with_capacity(args.len());
     for key in args {
-        match load_live_meta(ctx.overlay, key, ctx.now_ms)? {
-            Some(meta)
-                if matches!(
-                    meta,
-                    MetaValue::InlineString { .. } | MetaValue::ChunkedString { .. }
-                ) =>
-            {
-                let data = read_blob(ctx.overlay, key, &meta)?;
-                out.push(bulk_vec(data));
-            }
-            _ => out.push(nil_bulk()),
-        }
+        out.push(RespValue::BulkString(read_string_bytes(
+            ctx.overlay,
+            key,
+            ctx.now_ms,
+            true,
+        )?));
     }
     Ok(RespValue::Array(Some(out)))
 }

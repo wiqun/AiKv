@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::codec::{
-    DataType, MetaValue, VersionGenerator, encode_meta_key, should_promote_chunked,
+    DataType, META_HEADER_SIZE, MetaValue, VersionGenerator, decode_meta_header,
+    encode_inline_meta, encode_meta_key, should_promote_chunked, with_meta_key,
 };
 use crate::common::{Error, Result};
 use crate::engine::CommandEngine;
@@ -126,8 +127,7 @@ pub(crate) fn load_live_meta(
     key: &[u8],
     now_ms: u64,
 ) -> Result<Option<MetaValue>> {
-    let mk = encode_meta_key(key);
-    let Some(raw) = view.get_pinned(CfKind::Meta, &mk)? else {
+    let Some(raw) = with_meta_key(key, |mk| view.get_pinned(CfKind::Meta, mk))? else {
         return Ok(None);
     };
     let meta = MetaValue::decode(&raw)?;
@@ -135,6 +135,34 @@ pub(crate) fn load_live_meta(
         return Ok(None);
     }
     Ok(Some(meta))
+}
+
+/// 零拷贝读取未过期 String 字节 (`InlineString` 直接切片 `Bytes`, `ChunkedString` 回退段读).
+pub(crate) fn read_string_bytes(
+    view: &dyn StoreView,
+    key: &[u8],
+    now_ms: u64,
+    wrong_type_as_nil: bool,
+) -> Result<Option<Bytes>> {
+    let Some(raw) = with_meta_key(key, |mk| view.get_pinned(CfKind::Meta, mk))? else {
+        return Ok(None);
+    };
+    let hdr = decode_meta_header(&raw)?;
+    if is_expired(hdr.expire_ms, now_ms) {
+        return Ok(None);
+    }
+    if hdr.data_type != DataType::String {
+        return if wrong_type_as_nil {
+            Ok(None)
+        } else {
+            Err(Error::WrongType)
+        };
+    }
+    if !hdr.is_chunked {
+        return Ok(Some(raw.slice(META_HEADER_SIZE..)));
+    }
+    let meta = MetaValue::decode(&raw)?;
+    Ok(Some(Bytes::from(read_blob(view, key, &meta)?)))
 }
 
 pub(crate) fn load_typed_meta(
@@ -183,18 +211,14 @@ pub(crate) fn write_blob(
 ) -> Result<()> {
     let mk = encode_meta_key(key);
     if !should_promote_chunked(data.len()) {
-        let meta = match data_type {
-            DataType::String => MetaValue::InlineString {
-                expire_ms,
-                data: data.to_vec(),
-            },
-            DataType::Json => MetaValue::InlineJson {
-                expire_ms,
-                data: data.to_vec(),
-            },
-            _ => return Err(Error::Codec("write_blob expects String or Json".into())),
-        };
-        overlay.put(CfKind::Meta, mk, meta.encode());
+        if !matches!(data_type, DataType::String | DataType::Json) {
+            return Err(Error::Codec("write_blob expects String or Json".into()));
+        }
+        overlay.put(
+            CfKind::Meta,
+            mk,
+            encode_inline_meta(data_type, expire_ms, data),
+        );
         return Ok(());
     }
 
@@ -425,20 +449,45 @@ pub(crate) fn parse_f64_allow_inf(raw: &[u8]) -> Result<f64> {
     if s.is_empty() || s.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(Error::NotFloat);
     }
-    let lower = s.to_ascii_lowercase();
-    match lower.as_str() {
-        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
-        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
-        "nan" => Err(Error::NotFloat),
-        _ => {
-            let val: f64 = s.parse().map_err(|_| Error::NotFloat)?;
-            if val.is_nan() {
-                Err(Error::NotFloat)
-            } else {
-                Ok(val)
-            }
-        }
+    if s.eq_ignore_ascii_case("inf")
+        || s.eq_ignore_ascii_case("+inf")
+        || s.eq_ignore_ascii_case("infinity")
+        || s.eq_ignore_ascii_case("+infinity")
+    {
+        return Ok(f64::INFINITY);
     }
+    if s.eq_ignore_ascii_case("-inf") || s.eq_ignore_ascii_case("-infinity") {
+        return Ok(f64::NEG_INFINITY);
+    }
+    if s.eq_ignore_ascii_case("nan") {
+        return Err(Error::NotFloat);
+    }
+    let val: f64 = s.parse().map_err(|_| Error::NotFloat)?;
+    if val.is_nan() {
+        Err(Error::NotFloat)
+    } else {
+        Ok(val)
+    }
+}
+
+pub(crate) fn format_f64_bytes(val: f64) -> Bytes {
+    if val == 0.0 {
+        return Bytes::from_static(b"0");
+    }
+    if val.is_infinite() {
+        return if val.is_sign_positive() {
+            Bytes::from_static(b"inf")
+        } else {
+            Bytes::from_static(b"-inf")
+        };
+    }
+    if val.fract() == 0.0 && val.abs() <= ((1u64 << 53) as f64) {
+        let mut buf = itoa::Buffer::new();
+        return Bytes::copy_from_slice(buf.format(val as i64).as_bytes());
+    }
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format_finite(val);
+    Bytes::copy_from_slice(s.strip_suffix(".0").unwrap_or(s).as_bytes())
 }
 
 pub(crate) fn format_f64(val: f64) -> String {

@@ -113,6 +113,19 @@ pub fn encode_meta_key(user_key: &[u8]) -> Vec<u8> {
     out
 }
 
+pub fn with_meta_key<R>(user_key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let total = 2 + user_key.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        let slot = key_slot(user_key).to_be_bytes();
+        buf[..2].copy_from_slice(&slot);
+        buf[2..total].copy_from_slice(user_key);
+        return f(&buf[..total]);
+    }
+    let mk = encode_meta_key(user_key);
+    f(&mk)
+}
+
 pub fn decode_meta_key(raw: &[u8]) -> Result<(u16, &[u8])> {
     if raw.len() < 2 {
         return Err(Error::Codec("meta key shorter than 2 bytes".into()));
@@ -121,22 +134,67 @@ pub fn decode_meta_key(raw: &[u8]) -> Result<(u16, &[u8])> {
     Ok((slot, &raw[2..]))
 }
 
-pub fn encode_subkey_prefix(user_key: &[u8], version: u64, tag: SubkeyTag) -> Vec<u8> {
+fn write_subkey_prefix(out: &mut Vec<u8>, user_key: &[u8], version: u64, tag: SubkeyTag) {
     let slot = key_slot(user_key);
     let key_len = user_key.len() as u32;
-    let mut out = Vec::with_capacity(15 + user_key.len());
     out.extend_from_slice(&slot.to_be_bytes());
     out.extend_from_slice(&key_len.to_be_bytes());
     out.extend_from_slice(user_key);
     out.extend_from_slice(&version.to_be_bytes());
     out.push(tag as u8);
+}
+
+pub fn encode_subkey_prefix(user_key: &[u8], version: u64, tag: SubkeyTag) -> Vec<u8> {
+    let mut out = Vec::with_capacity(15 + user_key.len());
+    write_subkey_prefix(&mut out, user_key, version, tag);
     out
 }
 
 pub fn encode_subkey(user_key: &[u8], version: u64, tag: SubkeyTag, payload: &[u8]) -> Vec<u8> {
-    let mut out = encode_subkey_prefix(user_key, version, tag);
+    let mut out = Vec::with_capacity(15 + user_key.len() + payload.len());
+    write_subkey_prefix(&mut out, user_key, version, tag);
     out.extend_from_slice(payload);
     out
+}
+
+pub fn encode_subkey_parts(
+    user_key: &[u8],
+    version: u64,
+    tag: SubkeyTag,
+    p1: &[u8],
+    p2: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(15 + user_key.len() + p1.len() + p2.len());
+    write_subkey_prefix(&mut out, user_key, version, tag);
+    out.extend_from_slice(p1);
+    out.extend_from_slice(p2);
+    out
+}
+
+pub fn with_subkey<R>(
+    user_key: &[u8],
+    version: u64,
+    tag: SubkeyTag,
+    payload: &[u8],
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    let prefix_len = 15 + user_key.len();
+    let total = prefix_len + payload.len();
+    if total <= 128 {
+        let mut buf = [0u8; 128];
+        let slot = key_slot(user_key).to_be_bytes();
+        let klen = (user_key.len() as u32).to_be_bytes();
+        buf[..2].copy_from_slice(&slot);
+        buf[2..6].copy_from_slice(&klen);
+        buf[6..6 + user_key.len()].copy_from_slice(user_key);
+        let ver_pos = 6 + user_key.len();
+        buf[ver_pos..ver_pos + 8].copy_from_slice(&version.to_be_bytes());
+        buf[ver_pos + 8] = tag as u8;
+        buf[prefix_len..total].copy_from_slice(payload);
+        return f(&buf[..total]);
+    }
+    let sk = encode_subkey(user_key, version, tag, payload);
+    f(&sk)
 }
 
 pub fn decode_subkey(raw: &[u8]) -> Result<DecodedSubkey<'_>> {

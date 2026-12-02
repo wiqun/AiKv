@@ -42,6 +42,7 @@ fi
 exec /usr/local/bin/aikv "$@"
 EOF
 RUN chmod 755 /usr/local/bin/docker-entrypoint /usr/local/bin/aikv
+ENV MALLOC_ARENA_MAX=8
 EXPOSE 6379 16379
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]
 HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=12 \

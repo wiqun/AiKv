@@ -97,7 +97,15 @@ pub enum MetaValue {
 
 impl MetaValue {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
+        let cap = match self {
+            Self::InlineString { data, .. } | Self::InlineJson { data, .. } => {
+                META_HEADER_SIZE + data.len()
+            }
+            Self::Stream { .. } => META_HEADER_SIZE + 56,
+            Self::List { .. } => META_HEADER_SIZE + 32,
+            _ => META_HEADER_SIZE + 16,
+        };
+        let mut out = Vec::with_capacity(cap);
         match self {
             Self::InlineString { expire_ms, data } => {
                 encode_inline(&mut out, DataType::String, *expire_ms, data);
@@ -159,6 +167,12 @@ impl MetaValue {
             _ => Err(Error::Codec("invalid MetaValue flags combination".into())),
         }
     }
+}
+
+pub fn encode_inline_meta(dt: DataType, expire_ms: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(META_HEADER_SIZE + data.len());
+    encode_inline(&mut out, dt, expire_ms, data);
+    out
 }
 
 fn encode_inline(out: &mut Vec<u8>, dt: DataType, expire_ms: u64, data: &[u8]) {
