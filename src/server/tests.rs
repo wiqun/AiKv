@@ -369,7 +369,9 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
     ] {
         assert!(full.contains(hdr), "missing section {hdr}");
     }
+    assert!(full.contains("used_memory_rss:"));
     assert!(full.contains("used_memory_rss_human:"));
+    #[cfg(target_os = "linux")]
     assert!(!full.contains("used_memory_rss:0\r\n"));
     assert!(full.contains("cmd_latency_write:count=1,"));
     assert!(full.contains("cmd_latency_read:count=3,"));
