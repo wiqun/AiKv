@@ -360,6 +360,7 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
     for hdr in [
         "# Server",
         "# Clients",
+        "# Memory",
         "# Stats",
         "# Latency",
         "# Storage",
@@ -368,6 +369,8 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
     ] {
         assert!(full.contains(hdr), "missing section {hdr}");
     }
+    assert!(full.contains("used_memory_rss_human:"));
+    assert!(!full.contains("used_memory_rss:0\r\n"));
     assert!(full.contains("cmd_latency_write:count=1,"));
     assert!(full.contains("cmd_latency_read:count=3,"));
     assert!(!full.contains("logical_write_bytes:0\r\n"));
@@ -377,6 +380,13 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
         !full.contains("block_cache_data_hits:0\r\n")
             || !full.contains("block_cache_data_misses:0\r\n")
     );
+
+    let RespValue::BulkString(Some(mem_raw)) = cli.send_cmd(&[b"INFO", b"memory"]).await else {
+        panic!("expected bulk string for INFO memory");
+    };
+    let mem = String::from_utf8_lossy(&mem_raw);
+    assert!(mem.contains("# Memory"));
+    assert!(!mem.contains("# Server"));
 
     let RespValue::BulkString(Some(st_raw)) = cli.send_cmd(&[b"INFO", b"storage"]).await else {
         panic!("expected bulk string for INFO storage");

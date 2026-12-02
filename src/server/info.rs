@@ -14,6 +14,7 @@ use crate::server::backend::ExecutionBackend;
 struct InfoSections {
     server: bool,
     clients: bool,
+    memory: bool,
     stats: bool,
     latency: bool,
     storage: bool,
@@ -26,6 +27,7 @@ impl InfoSections {
         Self {
             server: true,
             clients: true,
+            memory: true,
             stats: true,
             latency: true,
             storage: true,
@@ -45,6 +47,7 @@ impl InfoSections {
                 "all" | "default" | "everything" => return Self::all(),
                 "server" => out.server = true,
                 "clients" => out.clients = true,
+                "memory" => out.memory = true,
                 "stats" => out.stats = true,
                 "latency" => out.latency = true,
                 "storage" => out.storage = true,
@@ -72,6 +75,9 @@ pub(crate) fn handle_info(
     }
     if sec.clients {
         write_clients_section(&mut out, &snap);
+    }
+    if sec.memory {
+        write_memory_section(&mut out);
     }
     if sec.stats {
         write_stats_section(&mut out, backend, &snap);
@@ -111,6 +117,55 @@ fn write_clients_section(out: &mut String, snap: &MetricsSnapshot) {
         "# Clients\r\nconnected_clients:{}\r\ntotal_connections_received:{}\r\n",
         snap.active_connections, snap.total_connections,
     );
+}
+
+fn write_memory_section(out: &mut String) {
+    let rss = read_process_rss_bytes();
+    let human = format_bytes_human(rss);
+    let _ = write!(
+        out,
+        "# Memory\r\nused_memory_rss:{rss}\r\nused_memory_rss_human:{human}\r\n"
+    );
+}
+
+fn read_process_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return kb.saturating_mul(1024);
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes}B")
+    } else if b < MIB {
+        format!("{:.2}K", b / KIB)
+    } else if b < GIB {
+        format!("{:.2}M", b / MIB)
+    } else {
+        format!("{:.2}G", b / GIB)
+    }
 }
 
 fn write_stats_section(
