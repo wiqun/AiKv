@@ -60,6 +60,7 @@ pub(super) fn cmd_expire(
     ctx: &mut ExecCtx<'_, '_>,
     args: &[Bytes],
     absolute: bool,
+    millis: bool,
 ) -> Result<RespValue> {
     let val = parse_i64(&args[1])?;
     let flags = parse_expire_flags(&args[2..])?;
@@ -71,12 +72,17 @@ pub(super) fn cmd_expire(
     if is_expired(hdr.expire_ms, ctx.now_ms) {
         return Ok(RespValue::Integer(0));
     }
+    let unit_ms = if millis {
+        val as u64
+    } else {
+        (val as u64).saturating_mul(1000)
+    };
     let new_exp = if val <= 0 {
         1
     } else if absolute {
-        (val as u64).saturating_mul(1000)
+        unit_ms
     } else {
-        ctx.now_ms.saturating_add((val as u64).saturating_mul(1000))
+        ctx.now_ms.saturating_add(unit_ms)
     };
     if !should_apply_expire(&flags, hdr.expire_ms, new_exp) {
         return Ok(RespValue::Integer(0));

@@ -7,8 +7,10 @@ use crate::codec::{
     prefix_upper_bound,
 };
 use crate::common::{Error, Result};
-use crate::engine::context::{ExecCtx, load_typed_meta};
+use crate::engine::context::{ExecCtx, bulk_vec, load_typed_meta, parse_u64};
+use crate::engine::key::scan::parse_scan_options;
 use crate::protocol::RespValue;
+use crate::pubsub::glob_match;
 use crate::storage::{CfKind, StoreView};
 
 mod basic;
@@ -24,8 +26,41 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> 
         "SCARD" => basic::cmd_scard(ctx, args),
         "SPOP" => sample::cmd_spop(ctx, args),
         "SRANDMEMBER" => sample::cmd_srandmember(ctx, args),
+        "SSCAN" => cmd_sscan(ctx, args),
         _ => Err(Error::UnknownCommand(cmd.to_string())),
     }
+}
+
+fn cmd_sscan(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    let cursor = parse_u64(&args[1])? as usize;
+    let (pattern, count, _) = parse_scan_options(&args[2..], false)?;
+    let Some((_, version, _)) = load_set_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
+        return Ok(RespValue::Array(Some(vec![
+            bulk_vec(b"0".to_vec()),
+            RespValue::Array(Some(Vec::new())),
+        ])));
+    };
+    let members: Vec<Vec<u8>> = scan_members(ctx.overlay, &args[0], version)?
+        .into_iter()
+        .filter(|m| {
+            pattern
+                .as_deref()
+                .is_none_or(|pat| glob_match(pat, m.as_slice()))
+        })
+        .collect();
+    if cursor >= members.len() {
+        return Ok(RespValue::Array(Some(vec![
+            bulk_vec(b"0".to_vec()),
+            RespValue::Array(Some(Vec::new())),
+        ])));
+    }
+    let end = cursor.saturating_add(count).min(members.len());
+    let next_cursor = if end >= members.len() { 0 } else { end };
+    let batch = members[cursor..end].iter().cloned().map(bulk_vec).collect();
+    Ok(RespValue::Array(Some(vec![
+        bulk_vec(next_cursor.to_string().into_bytes()),
+        RespValue::Array(Some(batch)),
+    ])))
 }
 
 pub(super) fn load_set_meta(
@@ -131,5 +166,48 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn eng_set_02_sscan_pagination_and_match() {
+        let engine = CommandEngine::new(1).expect("engine");
+        let base = MemStoreView::default();
+
+        for i in 0..35 {
+            let m = format!("m:{i:02}");
+            exec(&engine, &base, "SADD", &[b"ss", m.as_bytes()]).expect("sadd");
+        }
+
+        let mut cursor = b"0".to_vec();
+        let mut collected = std::collections::HashSet::new();
+        loop {
+            let RespValue::Array(Some(parts)) = exec(
+                &engine,
+                &base,
+                "SSCAN",
+                &[b"ss", &cursor, b"MATCH", b"m:*", b"COUNT", b"10"],
+            )
+            .expect("sscan")
+            else {
+                panic!("sscan array");
+            };
+            let RespValue::BulkString(Some(next_cur)) = &parts[0] else {
+                panic!("cursor");
+            };
+            let RespValue::Array(Some(items)) = &parts[1] else {
+                panic!("items");
+            };
+            for item in items {
+                let RespValue::BulkString(Some(m)) = item else {
+                    panic!("member");
+                };
+                collected.insert(m.to_vec());
+            }
+            if next_cur.as_ref() == b"0" {
+                break;
+            }
+            cursor = next_cur.to_vec();
+        }
+        assert_eq!(collected.len(), 35);
     }
 }

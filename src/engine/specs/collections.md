@@ -23,7 +23,7 @@ flowchart LR
 ## 2. Hash, Set 与 List
 
 - `Hash` (`HSET`/`HMSET`/`HSETNX`/`HGET`/`HMGET`/`HDEL`/`HEXISTS`/`HLEN`/`HKEYS`/`HVALS`/`HGETALL`/`HINCRBY`/`HINCRBYFLOAT`): 无序协议语义, `SubkeyTag::Hash` 载荷为 `field`;
-- `Set` (`SADD`/`SREM`/`SISMEMBER`/`SMISMEMBER`/`SMEMBERS`/`SCARD`/`SPOP`/`SRANDMEMBER`): 无序协议语义, `SubkeyTag::Set` 载荷为 `member`, 支持正负 `count`;
+- `Set` (`SADD`/`SREM`/`SISMEMBER`/`SMISMEMBER`/`SMEMBERS`/`SCARD`/`SPOP`/`SRANDMEMBER`/`SSCAN`): 无序协议语义, `SubkeyTag::Set` 载荷为 `member`, 支持正负 `count` 与游标分页扫描;
 - `List` (`LPUSH`/`LPUSHX`/`RPUSH`/`RPUSHX`/`LPOP`/`RPOP`/`LLEN`/`LRANGE`/`LINDEX`/`LSET`/`LREM`/`LTRIM`/`LINSERT`): 初始游标 `u64::MAX / 2`, 保持 `[head, tail)` 严格连续 (`tail - head == size`); `LTRIM` 仅删裁剪端 `Subkey`, `LREM`/`LINSERT` 变更后分配新 `CollectionVersion` 紧凑重排.
 
 ## 3. ZSet 与 Streams

@@ -148,7 +148,7 @@ impl CommandEngine {
 fn supports_direct_write(name: &str, args: &[Bytes]) -> bool {
     match name {
         "SET" | "SETEX" | "PSETEX" | "SETNX" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
-        | "INCRBYFLOAT" | "APPEND" | "GETSET" | "GETDEL" | "SETRANGE" | "EXPIRE" | "PEXPIRE"
+        | "INCRBYFLOAT" | "APPEND" | "GETSET" | "SETRANGE" | "EXPIRE" | "PEXPIRE"
         | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "ZINCRBY" => true,
         "DEL" | "UNLINK" => args.len() == 1,
         "HSET" | "HSETNX" | "ZADD" => args.len() == 3,
@@ -291,5 +291,50 @@ pub(crate) mod tests {
             panic!("bulk");
         };
         assert!(String::from_utf8_lossy(&j1_raw).contains("\"V\":1"));
+    }
+
+    #[test]
+    fn supports_direct_write_cmds_registered() {
+        const DIRECT_CMDS: &[&str] = &[
+            "SET",
+            "SETEX",
+            "PSETEX",
+            "SETNX",
+            "INCR",
+            "DECR",
+            "INCRBY",
+            "DECRBY",
+            "INCRBYFLOAT",
+            "APPEND",
+            "GETSET",
+            "SETRANGE",
+            "EXPIRE",
+            "PEXPIRE",
+            "EXPIREAT",
+            "PEXPIREAT",
+            "PERSIST",
+            "HINCRBY",
+            "HINCRBYFLOAT",
+            "ZINCRBY",
+            "DEL",
+            "UNLINK",
+            "HSET",
+            "HSETNX",
+            "ZADD",
+            "HDEL",
+            "ZREM",
+            "SADD",
+            "SREM",
+            "LPUSH",
+            "RPUSH",
+            "LPOP",
+            "RPOP",
+        ];
+        for name in DIRECT_CMDS {
+            assert!(
+                crate::common::lookup_bytes(name.as_bytes()).is_some(),
+                "direct-write command {name} missing from command registry"
+            );
+        }
     }
 }

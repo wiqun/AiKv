@@ -187,6 +187,7 @@ static COMMAND_TABLE: &[CommandMeta] = &[
     cmd("SCARD", CommandCategory::Set, 2, RO_FAST, K1),
     cmd("SPOP", CommandCategory::Set, -2, WR_FAST, K1),
     cmd("SRANDMEMBER", CommandCategory::Set, -2, RO, K1),
+    cmd("SSCAN", CommandCategory::Set, -3, RO, K1),
     // ZSet
     cmd("ZADD", CommandCategory::ZSet, -4, WR_OOM_FAST, K1),
     cmd("ZREM", CommandCategory::ZSet, -3, WR_FAST, K1),
@@ -254,7 +255,9 @@ static COMMAND_TABLE: &[CommandMeta] = &[
     cmd("EXISTS", CommandCategory::Key, -2, RO_FAST, K_ALL),
     cmd("TYPE", CommandCategory::Key, 2, RO_FAST, K1),
     cmd("EXPIRE", CommandCategory::Key, -3, WR_FAST, K1),
+    cmd("PEXPIRE", CommandCategory::Key, -3, WR_FAST, K1),
     cmd("EXPIREAT", CommandCategory::Key, -3, WR_FAST, K1),
+    cmd("PEXPIREAT", CommandCategory::Key, -3, WR_FAST, K1),
     cmd("TTL", CommandCategory::Key, 2, RO_FAST, K1),
     cmd("PTTL", CommandCategory::Key, 2, RO_FAST, K1),
     cmd("PERSIST", CommandCategory::Key, 2, WR_FAST, K1),

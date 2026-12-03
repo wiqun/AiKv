@@ -8,7 +8,7 @@ use crate::protocol::RespValue;
 
 mod basic;
 mod dump;
-mod scan;
+pub(crate) mod scan;
 mod ttl;
 
 pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
@@ -16,8 +16,10 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> 
         "DEL" | "UNLINK" => basic::cmd_del(ctx, args),
         "EXISTS" => basic::cmd_exists(ctx, args),
         "TYPE" => basic::cmd_type(ctx, args),
-        "EXPIRE" => ttl::cmd_expire(ctx, args, false),
-        "EXPIREAT" => ttl::cmd_expire(ctx, args, true),
+        "EXPIRE" => ttl::cmd_expire(ctx, args, false, false),
+        "PEXPIRE" => ttl::cmd_expire(ctx, args, false, true),
+        "EXPIREAT" => ttl::cmd_expire(ctx, args, true, false),
+        "PEXPIREAT" => ttl::cmd_expire(ctx, args, true, true),
         "TTL" => ttl::cmd_ttl(ctx, args, false),
         "PTTL" => ttl::cmd_ttl(ctx, args, true),
         "PERSIST" => ttl::cmd_persist(ctx, args),
@@ -173,5 +175,70 @@ mod tests {
         );
         assert!(exec(&engine, &base, "OBJECT", &[b"BOGUS", b"ok"]).is_err());
         assert!(exec(&engine, &base, "OBJECT", &[b"ENCODING"]).is_err());
+    }
+
+    #[test]
+    fn eng_key_02_scan_delete_during_iteration_and_pexpire() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+
+        for i in 0..120 {
+            let k = format!("k:{i:03}");
+            exec(&engine, &base, "SET", &[k.as_bytes(), b"v"]).expect("set");
+        }
+
+        let mut cursor = b"0".to_vec();
+        let mut deleted = 0usize;
+        loop {
+            let RespValue::Array(Some(parts)) = exec(
+                &engine,
+                &base,
+                "SCAN",
+                &[&cursor, b"MATCH", b"k:*", b"COUNT", b"25"],
+            )
+            .expect("scan")
+            else {
+                panic!("scan array");
+            };
+            let RespValue::BulkString(Some(next_cur)) = &parts[0] else {
+                panic!("cursor");
+            };
+            let RespValue::Array(Some(items)) = &parts[1] else {
+                panic!("items");
+            };
+            for item in items {
+                let RespValue::BulkString(Some(k)) = item else {
+                    panic!("key");
+                };
+                exec(&engine, &base, "DEL", &[k]).expect("del");
+                deleted += 1;
+            }
+            if next_cur.as_ref() == b"0" {
+                break;
+            }
+            cursor = next_cur.to_vec();
+        }
+        assert_eq!(deleted, 120);
+        assert_eq!(
+            exec(&engine, &base, "DBSIZE", &[]).expect("dbsize"),
+            RespValue::Integer(0)
+        );
+
+        exec(&engine, &base, "SET", &[b"pk", b"v"]).expect("set pk");
+        assert_eq!(
+            exec(&engine, &base, "PEXPIRE", &[b"pk", b"500"]).expect("pexpire"),
+            RespValue::Integer(1)
+        );
+        clock.advance_ms(400);
+        assert_eq!(
+            exec(&engine, &base, "EXISTS", &[b"pk"]).expect("exists"),
+            RespValue::Integer(1)
+        );
+        clock.advance_ms(101);
+        assert_eq!(
+            exec(&engine, &base, "EXISTS", &[b"pk"]).expect("expired"),
+            RespValue::Integer(0)
+        );
     }
 }

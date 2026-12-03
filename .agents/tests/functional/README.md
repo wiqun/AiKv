@@ -23,7 +23,7 @@ BLACKBOX_MANAGED=cluster uv run --project .agents/tests pytest .agents/tests/fun
 | `[FC] 协议握手与 RESP3 线格式` | `PING`/`ECHO`/`HELLO 2/3`/`SUBSCRIBE` | 客户端协议协商与推送帧校验 | 原生 TCP socket 往返 `HELLO 2/3`, 缺失 `GET` 与 `SUBSCRIBE` | `HELLO 3` 返回 `%` Map 与 `_\r\n` 空值, `SUBSCRIBE` 返回 `>` Push |
 | `[FC] 二进制字符串与分块局部读写` | 二进制安全, `64 KiB` 与 `1.5 MiB` `ChunkedString` | 载荷保真, 稀疏状态表与计数 TTL | `\x00`/`\r\n`/空值, `1.5 MiB` `SETRANGE`/`GETRANGE`, `INCR`, `MSETNX` | 字节零损坏, 局部读写与计数保留 TTL, `MSETNX` 原子互斥 |
 | `[FC] 四大集合 CRUD 范围与空键清理` | `Hash`/`Set`/`List`/`ZSet` 完整操作 | 集合读写删与空清理 | 写入多元素, 执行区间/列表修改后逐一移除至空 | 读写有序或内容一致, 移除最后元素后 `EXISTS == 0` |
-| `[FC] 键过期, SCAN 游标与错误语义` | `EXPIRE`/`PTTL`/`PERSIST`/`UNLINK`/`SCAN` | 过期控制, 游标遍历与异常拦截 | 过期续期, 前缀 `SCAN`, `WRONGTYPE`, 错参/未知命令 | TTL 切换准确, `SCAN` 命中全集, 异常返回标准 RESP 错误 |
+| `[FC] 键过期, SCAN 游标与错误语义` | `EXPIRE`/`PEXPIRE`/`PTTL`/`PERSIST`/`UNLINK`/`SCAN`/`SSCAN` | 过期控制, 游标遍历与异常拦截 | 过期续期, 跨批 `SCAN` 并发 `DEL`, Lua `SSCAN`, `WRONGTYPE`, 未知命令 | TTL 切换准确, 边扫边删零残留, `SSCAN` 完整遍历, 异常返回标准 RESP 错误 |
 | `[FC] 集群拓扑查询与跨槽多键拦截` | `CLUSTER *` 拓扑与跨槽 `MGET` | 集群节点发现与路由边界校验 | 集群模式执行拓扑指令与跨槽 `MGET` | 拓扑格式合法, 跨槽请求返回 `CROSSSLOT` |
 | `[FC] 非主节点 MOVED 与 READONLY 副本读` | `MOVED` 重定向与 `READONLY` 副本读 | 客户端路由刷新与读写分离 | 直连非 Leader 槽节点与发送 `READONLY` 查副本 | 非主节点返回 `MOVED`, `READONLY` 允许读取副本数据 |
 | `[FB] 文档 XE/NN 互斥与 TTL 过期` | `JSON.SET` 条件写与到期清理 | 文档生命周期管理 | 单元素 `[doc]` 包装, `XE`/`NN`, TTL `2s` | `XE` 重复写报错, `NN` 对缺失键不创建, 到期不可读 |
