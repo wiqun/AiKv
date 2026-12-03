@@ -11,7 +11,7 @@ RUN mkdir src \
     && printf '\n' > src/lib.rs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release --locked
+    cargo build --release
 
 FROM deps AS build
 COPY src ./src
@@ -20,7 +20,7 @@ COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     find src -type f -exec touch {} + \
-    && cargo build --release --locked
+    && cargo build --release
 
 FROM debian:bookworm-slim AS runtime
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin aikv \
