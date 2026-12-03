@@ -7,7 +7,7 @@ use crate::common::{Error, Result};
 use crate::engine::context::{
     ExecCtx, bulk_vec, is_expired, load_live_meta, meta_data_type, ok_resp,
 };
-use crate::engine::key::scan::collect_live_keys;
+use crate::engine::key::scan::count_live_keys;
 use crate::protocol::RespValue;
 use crate::storage::{CfKind, StoreView};
 
@@ -71,8 +71,8 @@ pub(super) fn cmd_time(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
 }
 
 pub(super) fn cmd_dbsize(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
-    let keys = collect_live_keys(ctx.overlay, ctx.now_ms, None, None)?;
-    Ok(RespValue::Integer(keys.len() as i64))
+    let count = count_live_keys(ctx.overlay, ctx.now_ms)?;
+    Ok(RespValue::Integer(count as i64))
 }
 
 pub(super) fn cmd_flush(ctx: &mut ExecCtx<'_, '_>) -> Result<RespValue> {
