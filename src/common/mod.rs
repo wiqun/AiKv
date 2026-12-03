@@ -1,6 +1,7 @@
 //! 基础公共组件: 错误类型, 分层配置, 编译期开关, 槽位路由, 命令元数据与实例级原子指标.
 
 mod command;
+mod command_table;
 mod config;
 mod error;
 mod metrics;

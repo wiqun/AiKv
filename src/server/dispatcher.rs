@@ -124,7 +124,7 @@ impl Dispatcher {
         started: Instant,
     ) -> Result<DispatchOutcome> {
         match meta.category {
-            CommandCategory::Server if is_engine_server_cmd(meta.name) => {
+            CommandCategory::Server if meta.is_engine_server_cmd() => {
                 self.exec_data_cmd(conn, meta, args, asking, started).await
             }
             CommandCategory::Server | CommandCategory::Cluster => {
@@ -491,7 +491,7 @@ impl Dispatcher {
 
 fn try_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<(&'static CommandMeta, bool)> {
     let meta = lookup_bytes(raw_cmd)?;
-    if !is_pipeline_batchable(meta) || check_arity(meta, args.len() + 1).is_err() {
+    if !meta.is_pipeline_batchable() || check_arity(meta, args.len() + 1).is_err() {
         return None;
     }
     let is_ro = meta.flags.contains(CommandFlags::READONLY);
@@ -505,28 +505,6 @@ fn try_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<(&'static CommandMe
         }
     }
     Some((meta, !is_ro))
-}
-
-fn is_pipeline_batchable(meta: &CommandMeta) -> bool {
-    matches!(
-        meta.category,
-        CommandCategory::String
-            | CommandCategory::Bitmap
-            | CommandCategory::Hash
-            | CommandCategory::List
-            | CommandCategory::Set
-            | CommandCategory::ZSet
-            | CommandCategory::Stream
-            | CommandCategory::Json
-            | CommandCategory::Key
-    ) && !matches!(meta.name, "KEYS" | "SCAN")
-}
-
-fn is_engine_server_cmd(name: &str) -> bool {
-    matches!(
-        name,
-        "PING" | "ECHO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL" | "OBJECT"
-    )
 }
 
 fn pubsub_ack(kind: &'static str, channel: Option<Bytes>, total: usize) -> RespValue {

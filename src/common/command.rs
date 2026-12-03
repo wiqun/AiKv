@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
 
+use crate::common::command_table::COMMAND_TABLE;
 use crate::common::error::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,9 @@ impl CommandFlags {
     pub const PUBSUB: Self = Self(1 << 6);
     pub const MOVABLEKEYS: Self = Self(1 << 7);
     pub const ALLOW_STALE: Self = Self(1 << 8);
+    pub const NO_READ_SNAPSHOT: Self = Self(1 << 9);
+    pub const OFFLOAD_BLOCKING: Self = Self(1 << 10);
+    pub const ENGINE_SERVER: Self = Self(1 << 11);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -62,6 +66,15 @@ pub enum KeySpec {
     Dynamic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DirectWritePolicy {
+    #[default]
+    Never,
+    Always,
+    ExactArgs(usize),
+    MaxArgs(usize),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandMeta {
     pub name: &'static str,
@@ -69,412 +82,51 @@ pub struct CommandMeta {
     pub arity: isize,
     pub flags: CommandFlags,
     pub key_spec: KeySpec,
+    pub direct_write: DirectWritePolicy,
 }
 
-const RO: CommandFlags = CommandFlags::READONLY;
-const RO_FAST: CommandFlags = CommandFlags::READONLY.union(CommandFlags::FAST);
-const WR: CommandFlags = CommandFlags::WRITE;
-const WR_OOM: CommandFlags = CommandFlags::WRITE.union(CommandFlags::DENYOOM);
-const WR_FAST: CommandFlags = CommandFlags::WRITE.union(CommandFlags::FAST);
-const WR_OOM_FAST: CommandFlags = WR_OOM.union(CommandFlags::FAST);
-const ADMIN_STALE: CommandFlags = CommandFlags::ADMIN.union(CommandFlags::ALLOW_STALE);
+impl CommandMeta {
+    pub(super) const fn with_flag(mut self, flag: CommandFlags) -> Self {
+        self.flags = self.flags.union(flag);
+        self
+    }
 
-const fn cmd(
-    name: &'static str,
-    category: CommandCategory,
-    arity: isize,
-    flags: CommandFlags,
-    key_spec: KeySpec,
-) -> CommandMeta {
-    CommandMeta {
-        name,
-        category,
-        arity,
-        flags,
-        key_spec,
+    pub const fn needs_read_snapshot(&self) -> bool {
+        !self.flags.contains(CommandFlags::NO_READ_SNAPSHOT)
+    }
+
+    pub const fn is_blocking_offload(&self) -> bool {
+        self.flags.contains(CommandFlags::OFFLOAD_BLOCKING)
+    }
+
+    pub const fn is_engine_server_cmd(&self) -> bool {
+        self.flags.contains(CommandFlags::ENGINE_SERVER)
+    }
+
+    pub const fn is_pipeline_batchable(&self) -> bool {
+        matches!(
+            self.category,
+            CommandCategory::String
+                | CommandCategory::Bitmap
+                | CommandCategory::Hash
+                | CommandCategory::List
+                | CommandCategory::Set
+                | CommandCategory::ZSet
+                | CommandCategory::Stream
+                | CommandCategory::Json
+                | CommandCategory::Key
+        ) && !self.is_blocking_offload()
+    }
+
+    pub const fn supports_direct_write(&self, arg_count: usize) -> bool {
+        match self.direct_write {
+            DirectWritePolicy::Never => false,
+            DirectWritePolicy::Always => true,
+            DirectWritePolicy::ExactArgs(n) => arg_count == n,
+            DirectWritePolicy::MaxArgs(n) => arg_count <= n,
+        }
     }
 }
-
-const K1: KeySpec = KeySpec::Range {
-    first: 1,
-    last: 1,
-    step: 1,
-};
-const K_ALL: KeySpec = KeySpec::Range {
-    first: 1,
-    last: -1,
-    step: 1,
-};
-const K_STEP2: KeySpec = KeySpec::Range {
-    first: 1,
-    last: -1,
-    step: 2,
-};
-
-static COMMAND_TABLE: &[CommandMeta] = &[
-    // String
-    cmd("GET", CommandCategory::String, 2, RO_FAST, K1),
-    cmd("SET", CommandCategory::String, -3, WR_OOM, K1),
-    cmd("SETNX", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    cmd("SETEX", CommandCategory::String, 4, WR_OOM, K1),
-    cmd("PSETEX", CommandCategory::String, 4, WR_OOM, K1),
-    cmd("GETSET", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    cmd("MGET", CommandCategory::String, -2, RO_FAST, K_ALL),
-    cmd("MSET", CommandCategory::String, -3, WR_OOM, K_STEP2),
-    cmd("MSETNX", CommandCategory::String, -3, WR_OOM, K_STEP2),
-    cmd("STRLEN", CommandCategory::String, 2, RO_FAST, K1),
-    cmd("GETRANGE", CommandCategory::String, 4, RO_FAST, K1),
-    cmd("SUBSTR", CommandCategory::String, 4, RO_FAST, K1),
-    cmd("SETRANGE", CommandCategory::String, 4, WR_OOM, K1),
-    cmd("APPEND", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    cmd("INCR", CommandCategory::String, 2, WR_OOM_FAST, K1),
-    cmd("DECR", CommandCategory::String, 2, WR_OOM_FAST, K1),
-    cmd("INCRBY", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    cmd("DECRBY", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    cmd("INCRBYFLOAT", CommandCategory::String, 3, WR_OOM_FAST, K1),
-    // Bitmap
-    cmd("SETBIT", CommandCategory::Bitmap, 4, WR_OOM, K1),
-    cmd("GETBIT", CommandCategory::Bitmap, 3, RO_FAST, K1),
-    cmd("BITCOUNT", CommandCategory::Bitmap, -2, RO, K1),
-    cmd("BITPOS", CommandCategory::Bitmap, -3, RO, K1),
-    cmd(
-        "BITOP",
-        CommandCategory::Bitmap,
-        -4,
-        WR_OOM,
-        KeySpec::Range {
-            first: 2,
-            last: -1,
-            step: 1,
-        },
-    ),
-    cmd("BITFIELD", CommandCategory::Bitmap, -2, WR_OOM, K1),
-    cmd("BITFIELD_RO", CommandCategory::Bitmap, -2, RO_FAST, K1),
-    // Hash
-    cmd("HSET", CommandCategory::Hash, -4, WR_OOM_FAST, K1),
-    cmd("HMSET", CommandCategory::Hash, -4, WR_OOM_FAST, K1),
-    cmd("HSETNX", CommandCategory::Hash, 4, WR_OOM_FAST, K1),
-    cmd("HGET", CommandCategory::Hash, 3, RO_FAST, K1),
-    cmd("HMGET", CommandCategory::Hash, -3, RO_FAST, K1),
-    cmd("HDEL", CommandCategory::Hash, -3, WR_FAST, K1),
-    cmd("HEXISTS", CommandCategory::Hash, 3, RO_FAST, K1),
-    cmd("HLEN", CommandCategory::Hash, 2, RO_FAST, K1),
-    cmd("HKEYS", CommandCategory::Hash, 2, RO, K1),
-    cmd("HVALS", CommandCategory::Hash, 2, RO, K1),
-    cmd("HGETALL", CommandCategory::Hash, 2, RO, K1),
-    cmd("HINCRBY", CommandCategory::Hash, 4, WR_OOM_FAST, K1),
-    cmd("HINCRBYFLOAT", CommandCategory::Hash, 4, WR_OOM_FAST, K1),
-    // List
-    cmd("LPUSH", CommandCategory::List, -3, WR_OOM_FAST, K1),
-    cmd("LPUSHX", CommandCategory::List, -3, WR_OOM_FAST, K1),
-    cmd("RPUSH", CommandCategory::List, -3, WR_OOM_FAST, K1),
-    cmd("RPUSHX", CommandCategory::List, -3, WR_OOM_FAST, K1),
-    cmd("LPOP", CommandCategory::List, -2, WR_FAST, K1),
-    cmd("RPOP", CommandCategory::List, -2, WR_FAST, K1),
-    cmd("LLEN", CommandCategory::List, 2, RO_FAST, K1),
-    cmd("LRANGE", CommandCategory::List, 4, RO, K1),
-    cmd("LINDEX", CommandCategory::List, 3, RO, K1),
-    cmd("LSET", CommandCategory::List, 4, WR_OOM, K1),
-    cmd("LREM", CommandCategory::List, 4, WR, K1),
-    cmd("LTRIM", CommandCategory::List, 4, WR, K1),
-    cmd("LINSERT", CommandCategory::List, 5, WR_OOM, K1),
-    // Set
-    cmd("SADD", CommandCategory::Set, -3, WR_OOM_FAST, K1),
-    cmd("SREM", CommandCategory::Set, -3, WR_FAST, K1),
-    cmd("SISMEMBER", CommandCategory::Set, 3, RO_FAST, K1),
-    cmd("SMISMEMBER", CommandCategory::Set, -3, RO_FAST, K1),
-    cmd("SMEMBERS", CommandCategory::Set, 2, RO, K1),
-    cmd("SCARD", CommandCategory::Set, 2, RO_FAST, K1),
-    cmd("SPOP", CommandCategory::Set, -2, WR_FAST, K1),
-    cmd("SRANDMEMBER", CommandCategory::Set, -2, RO, K1),
-    cmd("SSCAN", CommandCategory::Set, -3, RO, K1),
-    // ZSet
-    cmd("ZADD", CommandCategory::ZSet, -4, WR_OOM_FAST, K1),
-    cmd("ZREM", CommandCategory::ZSet, -3, WR_FAST, K1),
-    cmd("ZSCORE", CommandCategory::ZSet, 3, RO_FAST, K1),
-    cmd("ZMSCORE", CommandCategory::ZSet, -3, RO_FAST, K1),
-    cmd("ZRANK", CommandCategory::ZSet, 3, RO_FAST, K1),
-    cmd("ZREVRANK", CommandCategory::ZSet, 3, RO_FAST, K1),
-    cmd("ZRANGE", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZREVRANGE", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZRANGEBYSCORE", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZREVRANGEBYSCORE", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZRANGEBYLEX", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZREVRANGEBYLEX", CommandCategory::ZSet, -4, RO, K1),
-    cmd("ZLEXCOUNT", CommandCategory::ZSet, 4, RO_FAST, K1),
-    cmd("ZCARD", CommandCategory::ZSet, 2, RO_FAST, K1),
-    cmd("ZCOUNT", CommandCategory::ZSet, 4, RO_FAST, K1),
-    cmd("ZINCRBY", CommandCategory::ZSet, 4, WR_OOM_FAST, K1),
-    cmd("ZPOPMIN", CommandCategory::ZSet, -2, WR_FAST, K1),
-    cmd("ZPOPMAX", CommandCategory::ZSet, -2, WR_FAST, K1),
-    cmd("ZREMRANGEBYLEX", CommandCategory::ZSet, 4, WR_FAST, K1),
-    cmd("ZREMRANGEBYRANK", CommandCategory::ZSet, 4, WR_FAST, K1),
-    cmd("ZREMRANGEBYSCORE", CommandCategory::ZSet, 4, WR_FAST, K1),
-    // Streams
-    cmd("XADD", CommandCategory::Stream, -5, WR_OOM_FAST, K1),
-    cmd("XDEL", CommandCategory::Stream, -3, WR_FAST, K1),
-    cmd("XRANGE", CommandCategory::Stream, -4, RO, K1),
-    cmd("XREVRANGE", CommandCategory::Stream, -4, RO, K1),
-    cmd("XLEN", CommandCategory::Stream, 2, RO_FAST, K1),
-    // JSON
-    cmd("JSON.GET", CommandCategory::Json, -2, RO, K1),
-    cmd(
-        "JSON.MGET",
-        CommandCategory::Json,
-        -3,
-        RO,
-        KeySpec::Range {
-            first: 1,
-            last: -2,
-            step: 1,
-        },
-    ),
-    cmd("JSON.SET", CommandCategory::Json, -4, WR_OOM, K1),
-    cmd("JSON.DEL", CommandCategory::Json, -2, WR, K1),
-    cmd("JSON.UPDATE", CommandCategory::Json, -4, WR_OOM, K1),
-    cmd("JSON.NUMINCRBY", CommandCategory::Json, -3, WR, K1),
-    cmd("JSON.ARRAPPEND", CommandCategory::Json, -3, WR_OOM, K1),
-    cmd(
-        "JSON.MSET",
-        CommandCategory::Json,
-        -4,
-        WR_OOM,
-        KeySpec::Range {
-            first: 1,
-            last: -1,
-            step: 3,
-        },
-    ),
-    cmd("JSON.TYPE", CommandCategory::Json, -2, RO, K1),
-    cmd("JSON.STRLEN", CommandCategory::Json, -2, RO, K1),
-    cmd("JSON.ARRLEN", CommandCategory::Json, -2, RO, K1),
-    cmd("JSON.OBJLEN", CommandCategory::Json, -2, RO, K1),
-    // Key
-    cmd("DEL", CommandCategory::Key, -2, WR, K_ALL),
-    cmd("UNLINK", CommandCategory::Key, -2, WR, K_ALL),
-    cmd("EXISTS", CommandCategory::Key, -2, RO_FAST, K_ALL),
-    cmd("TYPE", CommandCategory::Key, 2, RO_FAST, K1),
-    cmd("EXPIRE", CommandCategory::Key, -3, WR_FAST, K1),
-    cmd("PEXPIRE", CommandCategory::Key, -3, WR_FAST, K1),
-    cmd("EXPIREAT", CommandCategory::Key, -3, WR_FAST, K1),
-    cmd("PEXPIREAT", CommandCategory::Key, -3, WR_FAST, K1),
-    cmd("TTL", CommandCategory::Key, 2, RO_FAST, K1),
-    cmd("PTTL", CommandCategory::Key, 2, RO_FAST, K1),
-    cmd("PERSIST", CommandCategory::Key, 2, WR_FAST, K1),
-    cmd("KEYS", CommandCategory::Key, 2, RO, KeySpec::None),
-    cmd("SCAN", CommandCategory::Key, -2, RO, KeySpec::None),
-    cmd("DUMP", CommandCategory::Key, 2, RO_FAST, K1),
-    cmd("RESTORE", CommandCategory::Key, -4, WR_OOM, K1),
-    // Script
-    cmd(
-        "EVAL",
-        CommandCategory::Script,
-        -3,
-        WR_OOM.union(CommandFlags::NOSCRIPT),
-        KeySpec::Counted {
-            count_arg: 2,
-            first_key: 3,
-        },
-    ),
-    cmd(
-        "EVALSHA",
-        CommandCategory::Script,
-        -3,
-        WR_OOM.union(CommandFlags::NOSCRIPT),
-        KeySpec::Counted {
-            count_arg: 2,
-            first_key: 3,
-        },
-    ),
-    cmd(
-        "EVAL_RO",
-        CommandCategory::Script,
-        -3,
-        RO.union(CommandFlags::NOSCRIPT),
-        KeySpec::Counted {
-            count_arg: 2,
-            first_key: 3,
-        },
-    ),
-    cmd(
-        "EVALSHA_RO",
-        CommandCategory::Script,
-        -3,
-        RO.union(CommandFlags::NOSCRIPT),
-        KeySpec::Counted {
-            count_arg: 2,
-            first_key: 3,
-        },
-    ),
-    cmd(
-        "SCRIPT",
-        CommandCategory::Script,
-        -2,
-        WR.union(CommandFlags::NOSCRIPT),
-        KeySpec::None,
-    ),
-    // Transaction
-    cmd(
-        "ATOM.EXEC",
-        CommandCategory::Transaction,
-        2,
-        WR,
-        KeySpec::Dynamic,
-    ),
-    // PubSub
-    cmd(
-        "PUBLISH",
-        CommandCategory::PubSub,
-        3,
-        CommandFlags::PUBSUB.union(CommandFlags::FAST),
-        KeySpec::None,
-    ),
-    cmd(
-        "SUBSCRIBE",
-        CommandCategory::PubSub,
-        -2,
-        CommandFlags::PUBSUB.union(CommandFlags::NOSCRIPT),
-        KeySpec::None,
-    ),
-    cmd(
-        "UNSUBSCRIBE",
-        CommandCategory::PubSub,
-        -1,
-        CommandFlags::PUBSUB.union(CommandFlags::NOSCRIPT),
-        KeySpec::None,
-    ),
-    // Server & Connection
-    cmd(
-        "PING",
-        CommandCategory::Server,
-        -1,
-        RO_FAST.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd("ECHO", CommandCategory::Server, 2, RO_FAST, KeySpec::None),
-    cmd(
-        "TIME",
-        CommandCategory::Server,
-        1,
-        RO_FAST.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd(
-        "AUTH",
-        CommandCategory::Server,
-        -2,
-        RO_FAST.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd(
-        "HELLO",
-        CommandCategory::Server,
-        -1,
-        RO_FAST.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd("QUIT", CommandCategory::Server, 1, RO_FAST, KeySpec::None),
-    cmd("SELECT", CommandCategory::Server, 2, RO_FAST, KeySpec::None),
-    cmd("DBSIZE", CommandCategory::Server, 1, RO_FAST, KeySpec::None),
-    cmd("FLUSHDB", CommandCategory::Server, -1, WR, KeySpec::None),
-    cmd("FLUSHALL", CommandCategory::Server, -1, WR, KeySpec::None),
-    cmd(
-        "INFO",
-        CommandCategory::Server,
-        -1,
-        RO_FAST.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd(
-        "CONFIG",
-        CommandCategory::Server,
-        -2,
-        ADMIN_STALE,
-        KeySpec::None,
-    ),
-    cmd(
-        "COMMAND",
-        CommandCategory::Server,
-        -1,
-        RO.union(CommandFlags::ALLOW_STALE),
-        KeySpec::None,
-    ),
-    cmd(
-        "CLIENT",
-        CommandCategory::Server,
-        -2,
-        ADMIN_STALE,
-        KeySpec::None,
-    ),
-    cmd(
-        "SLOWLOG",
-        CommandCategory::Server,
-        -2,
-        ADMIN_STALE,
-        KeySpec::None,
-    ),
-    cmd(
-        "OBJECT",
-        CommandCategory::Server,
-        -2,
-        RO_FAST,
-        KeySpec::Range {
-            first: 2,
-            last: 2,
-            step: 1,
-        },
-    ),
-    cmd(
-        "SAVE",
-        CommandCategory::Server,
-        1,
-        CommandFlags::ADMIN,
-        KeySpec::None,
-    ),
-    cmd(
-        "BGSAVE",
-        CommandCategory::Server,
-        1,
-        CommandFlags::ADMIN,
-        KeySpec::None,
-    ),
-    cmd(
-        "SHUTDOWN",
-        CommandCategory::Server,
-        -1,
-        CommandFlags::ADMIN,
-        KeySpec::None,
-    ),
-    // Cluster
-    cmd(
-        "CLUSTER",
-        CommandCategory::Cluster,
-        -2,
-        RO.union(CommandFlags::MOVABLEKEYS),
-        KeySpec::None,
-    ),
-    cmd(
-        "READONLY",
-        CommandCategory::Cluster,
-        1,
-        RO_FAST,
-        KeySpec::None,
-    ),
-    cmd(
-        "READWRITE",
-        CommandCategory::Cluster,
-        1,
-        RO_FAST,
-        KeySpec::None,
-    ),
-    cmd(
-        "ASKING",
-        CommandCategory::Cluster,
-        1,
-        RO_FAST,
-        KeySpec::None,
-    ),
-];
 
 static COMMAND_INDEX: OnceLock<FxHashMap<&'static str, &'static CommandMeta>> = OnceLock::new();
 
@@ -690,5 +342,34 @@ mod tests {
             extract_keys(eval, &[b"return 1", b"3", b"k1"]),
             Err(Error::WrongArity(_)) | Err(Error::Syntax(_))
         ));
+    }
+
+    #[test]
+    fn command_meta_execution_policies() {
+        let get = lookup("GET").expect("GET");
+        assert!(!get.needs_read_snapshot());
+        assert!(get.is_pipeline_batchable());
+        assert!(!get.is_blocking_offload());
+        assert!(!get.supports_direct_write(1));
+
+        let mget = lookup("MGET").expect("MGET");
+        assert!(mget.needs_read_snapshot());
+
+        let keys = lookup("KEYS").expect("KEYS");
+        assert!(keys.is_blocking_offload());
+        assert!(!keys.is_pipeline_batchable());
+
+        let hset = lookup("HSET").expect("HSET");
+        assert!(hset.supports_direct_write(3));
+        assert!(!hset.supports_direct_write(5));
+
+        let lpush = lookup("LPUSH").expect("LPUSH");
+        assert!(lpush.supports_direct_write(2));
+        assert!(!lpush.supports_direct_write(3));
+
+        let ping = lookup("PING").expect("PING");
+        assert!(ping.is_engine_server_cmd());
+        assert!(!ping.needs_read_snapshot());
+        assert!(!ping.is_pipeline_batchable());
     }
 }

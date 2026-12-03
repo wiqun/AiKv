@@ -56,7 +56,14 @@ pub enum CommandCategory {
     Cluster,
 }
 
-pub struct CommandFlags(u16); // READONLY, WRITE, FAST, ADMIN, DENYOOM, NOSCRIPT, PUBSUB, MOVABLEKEYS, ALLOW_STALE
+pub struct CommandFlags(u16); // READONLY, WRITE, FAST, ADMIN, DENYOOM, NOSCRIPT, PUBSUB, MOVABLEKEYS, ALLOW_STALE, NO_READ_SNAPSHOT, OFFLOAD_BLOCKING, ENGINE_SERVER
+
+pub enum DirectWritePolicy {
+    Never,
+    Always,
+    ExactArgs(usize),
+    MaxArgs(usize),
+}
 
 pub enum KeySpec {
     None,
@@ -71,6 +78,7 @@ pub struct CommandMeta {
     pub arity: isize,
     pub flags: CommandFlags,
     pub key_spec: KeySpec,
+    pub direct_write: DirectWritePolicy,
 }
 
 pub fn lookup(name: &str) -> Option<&'static CommandMeta>;
