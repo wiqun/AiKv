@@ -66,6 +66,8 @@ pub struct ServerConfig {
     pub tcp_nodelay: bool,
     pub tcp_keepalive_secs: u64,
     pub requirepass: Option<String>,
+    pub slowlog_log_slower_than: i64,
+    pub slowlog_max_len: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +141,8 @@ impl Default for ServerConfig {
             tcp_nodelay: true,
             tcp_keepalive_secs: 60,
             requirepass: None,
+            slowlog_log_slower_than: 5_000,
+            slowlog_max_len: 2048,
         }
     }
 }

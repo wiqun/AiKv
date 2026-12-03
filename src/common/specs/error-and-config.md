@@ -91,6 +91,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `tcp_nodelay` | `bool` | `true` | - |
 | `tcp_keepalive_secs` | `u64` | `60` | - |
 | `requirepass` | `Option<String>` | `None` | 若为 `Some("")` 报错 |
+| `slowlog_log_slower_than` | `i64` | `5_000` | 微秒阈值 (`< 0` 禁用, `0` 全量记录; 支持 `CONFIG SET`) |
+| `slowlog_max_len` | `usize` | `2048` | 环形队列最大条数 (`0` 不保留; 支持 `CONFIG SET`) |
 
 ### `StorageConfig`
 

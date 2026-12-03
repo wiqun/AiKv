@@ -151,13 +151,9 @@ pub(super) fn cmd_scan(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValu
     let mut has_more = false;
     ctx.overlay
         .scan_range(CfKind::Meta, &start, None, false, &mut |k, v| {
-            let Some(user_key) = match_live_meta_key(
-                k,
-                v,
-                ctx.now_ms,
-                pattern.as_deref(),
-                type_filter.as_deref(),
-            ) else {
+            let Some(user_key) =
+                match_live_meta_key(k, v, ctx.now_ms, pattern.as_deref(), type_filter.as_deref())
+            else {
                 return Ok(true);
             };
             if batch.len() >= count {

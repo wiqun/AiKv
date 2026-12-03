@@ -14,11 +14,13 @@ use crate::protocol::{ProtocolVersion, RespValue};
 use crate::pubsub::{SubscriberId, glob_match};
 use crate::server::backend::ExecutionBackend;
 use crate::server::info;
+use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
 
 /// 单条 TCP 连接的会话元信息.
 pub(crate) struct ConnMeta {
     pub(crate) id: u64,
+    pub(crate) peer_addr: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) protocol: ProtocolVersion,
     pub(crate) authenticated: bool,
@@ -29,9 +31,10 @@ pub(crate) struct ConnMeta {
 }
 
 impl ConnMeta {
-    pub(crate) fn new(id: u64, require_auth: bool) -> Self {
+    pub(crate) fn new(id: u64, peer_addr: Option<String>, require_auth: bool) -> Self {
         Self {
             id,
+            peer_addr,
             name: None,
             protocol: ProtocolVersion::Resp2,
             authenticated: !require_auth,
@@ -48,6 +51,7 @@ pub(crate) struct AdminCtx<'a> {
     pub(crate) backend: &'a Arc<dyn ExecutionBackend>,
     pub(crate) io_pool: &'a Arc<StorageWorkerPool>,
     pub(crate) metrics: &'a Arc<ServerMetrics>,
+    pub(crate) slowlog: &'a Arc<SlowLog>,
     pub(crate) shutdown_tx: &'a watch::Sender<bool>,
     pub(crate) now_ms: u64,
 }
@@ -64,8 +68,9 @@ pub(crate) async fn dispatch_admin(
         "QUIT" => return Ok((RespValue::SimpleString("OK".into()), true)),
         "SELECT" => handle_select(args)?,
         "CLIENT" => handle_client(conn, args)?,
+        "SLOWLOG" => handle_slowlog(ctx.slowlog, args)?,
         "INFO" => info::handle_info(ctx.config, ctx.backend, ctx.metrics, args),
-        "CONFIG" => handle_config(ctx.config, args)?,
+        "CONFIG" => handle_config(ctx.config, ctx.slowlog, args)?,
         "COMMAND" => handle_command(args)?,
         "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool).await?,
         "SHUTDOWN" => return handle_shutdown(ctx, args).await,
@@ -213,34 +218,123 @@ fn handle_client(conn: &mut ConnMeta, args: &[Bytes]) -> Result<RespValue> {
     }
 }
 
-fn handle_config(cfg: &AiKvConfig, args: &[Bytes]) -> Result<RespValue> {
+fn handle_slowlog(slowlog: &SlowLog, args: &[Bytes]) -> Result<RespValue> {
     let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
-    if sub != "GET" || args.len() != 2 {
-        return Err(Error::Command(format!(
-            "Unsupported CONFIG subcommand '{sub}'"
-        )));
-    }
-    let pat = &args[1];
-    let pairs = [
-        ("bind", cfg.server.bind.clone()),
-        ("maxclients", cfg.server.max_clients.to_string()),
-        (
-            "requirepass",
-            cfg.server.requirepass.clone().unwrap_or_default(),
-        ),
-        ("databases", "1".to_string()),
-        ("timeout", (cfg.server.idle_timeout_ms / 1000).to_string()),
-        ("save", "".to_string()),
-        ("appendonly", "yes".to_string()),
-    ];
-    let mut out = Vec::new();
-    for (k, v) in pairs {
-        if glob_match(pat, k.as_bytes()) {
-            out.push(RespValue::BulkString(Some(Bytes::from(k))));
-            out.push(RespValue::BulkString(Some(Bytes::from(v))));
+    match sub.as_str() {
+        "GET" => {
+            if args.len() > 2 {
+                return Err(Error::WrongArity("slowlog|get".into()));
+            }
+            let count = if let Some(raw) = args.get(1) {
+                let n: isize = std::str::from_utf8(raw)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(Error::NotInteger)?;
+                if n < 0 {
+                    return Err(Error::Command(
+                        "count can't be negative in SLOWLOG GET".into(),
+                    ));
+                }
+                Some(n as usize)
+            } else {
+                None
+            };
+            let list = slowlog
+                .get(count)
+                .into_iter()
+                .map(|e| e.to_resp())
+                .collect();
+            Ok(RespValue::Array(Some(list)))
         }
+        "LEN" => {
+            if args.len() != 1 {
+                return Err(Error::WrongArity("slowlog|len".into()));
+            }
+            Ok(RespValue::Integer(slowlog.len() as i64))
+        }
+        "RESET" => {
+            if args.len() != 1 {
+                return Err(Error::WrongArity("slowlog|reset".into()));
+            }
+            slowlog.reset();
+            Ok(RespValue::SimpleString("OK".into()))
+        }
+        _ => Err(Error::Command(format!(
+            "Unknown subcommand or wrong number of arguments for '{sub}'"
+        ))),
     }
-    Ok(RespValue::Array(Some(out)))
+}
+
+fn handle_config(cfg: &AiKvConfig, slowlog: &SlowLog, args: &[Bytes]) -> Result<RespValue> {
+    let sub = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    match sub.as_str() {
+        "GET" if args.len() == 2 => {
+            let pat = &args[1];
+            let pairs = [
+                ("bind", cfg.server.bind.clone()),
+                ("maxclients", cfg.server.max_clients.to_string()),
+                (
+                    "requirepass",
+                    cfg.server.requirepass.clone().unwrap_or_default(),
+                ),
+                ("databases", "1".to_string()),
+                ("timeout", (cfg.server.idle_timeout_ms / 1000).to_string()),
+                ("save", "".to_string()),
+                ("appendonly", "yes".to_string()),
+                (
+                    "slowlog-log-slower-than",
+                    slowlog.slower_than_us().to_string(),
+                ),
+                ("slowlog-max-len", slowlog.max_len().to_string()),
+            ];
+            let mut out = Vec::new();
+            for (k, v) in pairs {
+                if glob_match(pat, k.as_bytes()) {
+                    out.push(RespValue::BulkString(Some(Bytes::from(k))));
+                    out.push(RespValue::BulkString(Some(Bytes::from(v))));
+                }
+            }
+            Ok(RespValue::Array(Some(out)))
+        }
+        "SET" if args.len() >= 3 && (args.len() - 1).is_multiple_of(2) => {
+            let mut updates: Vec<(bool, i64)> = Vec::with_capacity((args.len() - 1) / 2);
+            for [k_raw, v_raw] in args[1..].as_chunks::<2>().0 {
+                let key = String::from_utf8_lossy(k_raw).to_ascii_lowercase();
+                let val_str = std::str::from_utf8(v_raw)
+                    .map_err(|_| Error::Command(format!("Invalid CONFIG value for '{key}'")))?;
+                match key.as_str() {
+                    "slowlog-log-slower-than" => {
+                        let v: i64 = val_str.parse().map_err(|_| {
+                            Error::Command(format!("Invalid argument '{val_str}' for '{key}'"))
+                        })?;
+                        updates.push((true, v));
+                    }
+                    "slowlog-max-len" => {
+                        let v: usize = val_str.parse().map_err(|_| {
+                            Error::Command(format!("Invalid argument '{val_str}' for '{key}'"))
+                        })?;
+                        updates.push((false, v as i64));
+                    }
+                    _ => {
+                        return Err(Error::Command(format!(
+                            "Unsupported CONFIG SET parameter '{key}'"
+                        )));
+                    }
+                }
+            }
+            for (is_threshold, val) in updates {
+                if is_threshold {
+                    slowlog.set_slower_than_us(val);
+                } else {
+                    slowlog.set_max_len(val as usize);
+                }
+            }
+            Ok(RespValue::SimpleString("OK".into()))
+        }
+        _ => Err(Error::Command(format!(
+            "Unsupported CONFIG subcommand '{sub}'"
+        ))),
+    }
 }
 
 fn handle_command(args: &[Bytes]) -> Result<RespValue> {

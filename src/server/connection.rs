@@ -42,7 +42,11 @@ pub(crate) async fn serve_connection(
         max_buffer_size: srv_cfg.proto_max_buffer_size,
         max_parse_depth: srv_cfg.proto_max_parse_depth,
     });
-    let mut conn = ConnMeta::new(conn_id, srv_cfg.requirepass.is_some());
+    let mut conn = ConnMeta::new(
+        conn_id,
+        stream.peer_addr().ok().map(|a| a.to_string()),
+        srv_cfg.requirepass.is_some(),
+    );
     let (sub_tx, mut sub_rx) = mpsc::channel::<PubSubMessage>(1024);
     conn.subscriber_id = Some(
         dispatcher

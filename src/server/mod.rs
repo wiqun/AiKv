@@ -29,6 +29,7 @@ mod connection;
 mod dispatcher;
 mod info;
 mod locks;
+mod slowlog;
 mod worker;
 
 #[cfg(test)]
@@ -40,6 +41,7 @@ use backend::{ExecutionBackend, StandaloneBackend};
 use cluster_backend::ClusterBackend;
 use coalescer::StandaloneCoalescer;
 use locks::LockManager;
+use slowlog::SlowLog;
 use worker::StorageWorkerPool;
 
 /// 服务端运行生命周期状态 (`Initializing` -> `Recovering` -> `Running` -> `Draining` -> `Closed`).
@@ -254,6 +256,10 @@ fn build_dispatcher(
         coalescer,
         pubsub,
         metrics: Arc::clone(metrics),
+        slowlog: Arc::new(SlowLog::new(
+            cfg.server.slowlog_log_slower_than,
+            cfg.server.slowlog_max_len,
+        )),
         shutdown_tx,
     }))
 }

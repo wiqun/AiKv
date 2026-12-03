@@ -189,7 +189,7 @@ flowchart LR
 | `SUBSCRIBE` | ✓ | ✓ | ✓ | ✓ |
 | `UNSUBSCRIBE` | ✓ | ✓ | ✓ | ✓ |
 
-## 12. Server (18 条)
+## 12. Server (19 条)
 
 | 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
@@ -204,7 +204,8 @@ flowchart LR
 | `FLUSHDB` | ✓ | ✓ | ✓ | ✓ |
 | `FLUSHALL` | ✓ | ✓ | ✓ | ✓ |
 | `INFO` | ✓ | ✓ | ✓ | 字段与分段存在差异, 详见 [info-sections.md](../../server/specs/info-sections.md) |
-| `CONFIG` | ✓ | ✓ | ✓ | AiKv 仅支持 `CONFIG GET <pattern>` (7 项只读镜像), 不支持 `CONFIG SET`/`REWRITE` |
+| `CONFIG` | ✓ | ✓ | ✓ | AiKv 支持 `CONFIG GET <pattern>` (9 项只读镜像含 `slowlog-*`) 与 `CONFIG SET slowlog-log-slower-than|slowlog-max-len` |
+| `SLOWLOG` | ✓ | ✓ | ✓ | 支持 `GET [count]` / `LEN` / `RESET` (默认阈值 `5_000 us`, 上限 `2048` 条) |
 | `COMMAND` | ✓ | ✓ | ✓ | ✓ (`COMMAND`/`COUNT`/`DOCS`/`INFO`) |
 | `CLIENT` | ✓ | ✓ | ✓ | AiKv 支持 `SETINFO`/`SETNAME`/`GETNAME`/`ID`/`PING` |
 | `OBJECT` | ✓ | ✓ | ✓ | AiKv 仅提供基础子命令检查 |
