@@ -24,13 +24,9 @@ flowchart LR
 ## 2. `StorageWorkerPool` 与 `ExecutionBackend`
 
 - **专用阻塞工作池**: `StorageWorkerPool` 启动 `ServerConfig::storage_worker_threads` 条专用 OS 线程 (`aikv-io-{idx}`), 通过并发安全任务队列调度阻塞 I/O 并异步唤醒 `tokio` 协程.
-- **统一后端契约 (`ExecutionBackend`)**:
-  - `check_route(slot, is_write, asking, readonly_conn)`: 校验集群路由归属与跨槽约束 (`CROSSSLOT`);
-  - `prepare_read(slot, asking, readonly_conn)`: 读前校验节点路由与线性一致读状态 (透传 `asking` 标志);
-  - `read_snapshot()`: 返回线程安全的 `Arc<dyn StoreView>` 只读快照;
-  - `execute_and_commit(engine, route, cmd, args)`: 执行单条同步命令并原子提交产出的 `StorageBatch`;
-  - `commit_batch(slot, asking, batch)`: 将脚本产出的 `StorageBatch` 原子提交至持久化后端 (透传 `asking` 标志);
-  - `publish_message(channel, payload)`: 投递内存 `PubSubHub` (集群模式下扩展全节点广播).
-- **`StandaloneBackend` 单跳与合批优化**: 在 `StorageWorkerPool` 同一次线程调度内完成命令执行与 `DataDB::apply_batch()`, 对无锁点查与持锁单键写跳过 `DataDB::snapshot()` 全局锁; 面向 `Standalone` 模式支持流水线连段批量调度, 同键并发写合批, 以及持 `SlotLock::write` 写型脚本在脚本工作线程原地单跳提交并跳过无竞争快照锁.
+- **统一后端契约 (`ExecutionBackend`)**: 收敛为闭合 2 变体枚举 (`Standalone` / `Cluster`), 将路由, 锁策略, 合批与提交收口至模式后端内部:
+  - `StandaloneBackend`: 内部持有 `LockManager`, `StandaloneCoalescer` 与 `DataDB`, 承接单键同步直通, 热点键合批, 流水线连段批执行及写型 `Lua` 脚本在脚本工作线程原地单跳提交;
+  - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager` 与 `StorageWorkerPool`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, `SlotLock -> KeyLock`, `LeaseRead` 线性读与 `DataGroup` Raft 提案;
+  - 统一对外暴露 `execute_data_cmd`, `execute_atom_cmd`, `execute_script_eval`, `execute_pipeline_batch`, `handle_cluster_command`, `publish_message` 与 `data_db` 接口.
 
 对应组件白盒测试见 [concurrency-and-backend-test.md](./concurrency-and-backend-test.md).

@@ -4,25 +4,223 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::sync::oneshot;
 
 use crate::cluster::{ClusterNode, GroupId, data_group_id};
-use crate::common::{CommandMeta, Result};
+use crate::common::{CommandFlags, CommandMeta, Error, Result, extract_keys, single_slot};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
-use crate::server::backend::{BoxFuture, ExecRoute, ExecutionBackend};
+use crate::script::{EvalRequest, ScriptOutput, ScriptRuntime};
+use crate::server::backend::{has_single_first_key, submit_script_eval};
 use crate::server::cluster_cmd::dispatch_cluster_cmd;
+use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, StorageBatch, StoreView};
 
-/// 集群模式执行后端: 对接 `ClusterNode` (`MetaRaft` + `DataGroup`) 与 `StorageWorkerPool`.
-pub struct ClusterBackend {
+/// 集群模式执行后端: 对接 `ClusterNode` (`MetaRaft` + `DataGroup`), `LockManager` 与 `StorageWorkerPool`.
+pub(crate) struct ClusterBackend {
     cluster: Arc<ClusterNode>,
     io_pool: Arc<StorageWorkerPool>,
+    engine: Arc<CommandEngine>,
+    locks: Arc<LockManager>,
 }
 
 impl ClusterBackend {
-    pub fn new(cluster: Arc<ClusterNode>, io_pool: Arc<StorageWorkerPool>) -> Self {
-        Self { cluster, io_pool }
+    pub(crate) fn new(
+        cluster: Arc<ClusterNode>,
+        io_pool: Arc<StorageWorkerPool>,
+        engine: Arc<CommandEngine>,
+        locks: Arc<LockManager>,
+    ) -> Self {
+        Self {
+            cluster,
+            io_pool,
+            engine,
+            locks,
+        }
+    }
+
+    pub(crate) fn data_db(&self) -> &Arc<DataDB> {
+        self.cluster.data_db()
+    }
+
+    pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
+        self.cluster.publish_cluster_pubsub(channel, payload)
+    }
+
+    pub(crate) async fn handle_cluster_command(
+        &self,
+        args: &[Bytes],
+        now_ms: u64,
+    ) -> Result<RespValue> {
+        dispatch_cluster_cmd(&self.cluster, &self.io_pool, args, now_ms).await
+    }
+
+    pub(crate) async fn execute_data_cmd(
+        &self,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        let is_ro = meta.flags.contains(CommandFlags::READONLY);
+        let single_key;
+        let arg_slices: Vec<&[u8]>;
+        let multi_keys;
+        let keys: &[&[u8]] = if has_single_first_key(meta, &args) {
+            single_key = [args[0].as_ref()];
+            &single_key
+        } else {
+            arg_slices = args.iter().map(Bytes::as_ref).collect();
+            multi_keys = extract_keys(meta, &arg_slices)?;
+            &multi_keys
+        };
+        let slot = single_slot(keys.iter().copied())?;
+        if let Some(s) = slot {
+            self.cluster
+                .authorize_slot(s, !is_ro, asking, readonly_conn)?;
+        }
+        let _guard = if is_ro {
+            None
+        } else {
+            Some(self.locks.lock_keys_write(keys).await)
+        };
+        self.execute_and_commit(slot, !is_ro, asking, readonly_conn, meta, args)
+            .await
+    }
+
+    pub(crate) async fn execute_atom_cmd(
+        &self,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+        keys: &[Vec<u8>],
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let slot = single_slot(key_refs.iter().copied())?;
+        if let Some(s) = slot {
+            self.cluster
+                .authorize_slot(s, true, asking, readonly_conn)?;
+        }
+        let _guard = self.locks.lock_keys_write(&key_refs).await;
+        self.execute_and_commit(slot, true, asking, readonly_conn, meta, args)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_script_eval(
+        &self,
+        scripts: &ScriptRuntime,
+        cmd_name: &str,
+        head: &Bytes,
+        keys: Vec<Bytes>,
+        argv: Vec<Bytes>,
+        read_only: bool,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
+        let slot = single_slot(key_refs.iter().copied())?;
+        if let Some(s) = slot {
+            self.cluster
+                .authorize_slot(s, !read_only, asking, readonly_conn)?;
+        }
+        let _guard = if read_only {
+            None
+        } else {
+            Some(self.locks.lock_slots_exclusive(&key_refs).await)
+        };
+        if let Some(s) = slot
+            && !(read_only && readonly_conn)
+        {
+            let gid = self.cluster.authorize_slot(s, false, asking, false)?;
+            self.cluster
+                .ensure_linearizable_read_for_slot(s, gid)
+                .await?;
+        }
+        let view: Arc<dyn StoreView> = Arc::new(self.cluster.data_db().owned_snapshot());
+        let (tx, rx) = oneshot::channel();
+        let req = EvalRequest {
+            view,
+            keys,
+            argv,
+            read_only,
+        };
+        submit_script_eval(scripts, cmd_name, head, req, move |res| {
+            let _ = tx.send(res);
+        })?;
+        let out: ScriptOutput = rx
+            .await
+            .map_err(|_| Error::Script("script worker dropped before completion".into()))??;
+        if !read_only && !out.batch.is_empty() {
+            self.commit_batch(slot, asking, out.batch).await?;
+        }
+        Ok(out.value)
+    }
+
+    async fn execute_and_commit(
+        &self,
+        slot: Option<u16>,
+        is_write: bool,
+        asking: bool,
+        readonly_conn: bool,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+    ) -> Result<RespValue> {
+        let gid = if let Some(s) = slot {
+            let g = self
+                .cluster
+                .authorize_slot(s, is_write, asking, readonly_conn)?;
+            if is_write {
+                if !self.cluster.ensure_write_leader_ready(s, g)? {
+                    self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
+                }
+            } else if !readonly_conn {
+                self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
+            }
+            Some((s, g))
+        } else {
+            None
+        };
+        let db = Arc::clone(self.cluster.data_db());
+        let engine = Arc::clone(&self.engine);
+        let (resp, batch) = self
+            .io_pool
+            .run(move || {
+                let snap = db.snapshot();
+                engine.execute_meta(&snap, meta, &args)
+            })
+            .await??;
+        if !batch.is_empty() {
+            match gid {
+                Some((s, g)) => {
+                    self.cluster
+                        .propose_data_batch_for_slot(s, g, batch)
+                        .await?
+                }
+                None => self.commit_unslotted_batch(batch).await?,
+            }
+        }
+        Ok(resp)
+    }
+
+    async fn commit_batch(
+        &self,
+        slot: Option<u16>,
+        asking: bool,
+        batch: StorageBatch,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let Some(s) = slot.or_else(|| batch.ops().iter().find_map(|op| op.single_slot())) else {
+            return self.commit_unslotted_batch(batch).await;
+        };
+        let gid = self.cluster.authorize_slot(s, true, asking, false)?;
+        self.cluster
+            .propose_data_batch_for_slot(s, gid, batch)
+            .await
     }
 
     async fn commit_unslotted_batch(&self, batch: StorageBatch) -> Result<()> {
@@ -47,134 +245,5 @@ impl ClusterBackend {
             self.cluster.propose_data_batch(gid, sub).await?;
         }
         Ok(())
-    }
-}
-
-impl ExecutionBackend for ClusterBackend {
-    fn check_route(
-        &self,
-        slot: Option<u16>,
-        is_write: bool,
-        asking: bool,
-        readonly_conn: bool,
-    ) -> Result<()> {
-        if let Some(s) = slot {
-            self.cluster
-                .authorize_slot(s, is_write, asking, readonly_conn)?;
-        }
-        Ok(())
-    }
-
-    fn prepare_read(
-        &self,
-        slot: Option<u16>,
-        asking: bool,
-        readonly_conn: bool,
-    ) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let Some(s) = slot else {
-                return Ok(());
-            };
-            if readonly_conn {
-                return Ok(());
-            }
-            let gid = self.cluster.authorize_slot(s, false, asking, false)?;
-            self.cluster.ensure_linearizable_read_for_slot(s, gid).await
-        })
-    }
-
-    fn read_snapshot(&self) -> Arc<dyn StoreView> {
-        Arc::new(self.cluster.data_db().owned_snapshot())
-    }
-
-    fn execute_and_commit(
-        &self,
-        engine: Arc<CommandEngine>,
-        route: ExecRoute,
-        meta: &'static CommandMeta,
-        args: Vec<Bytes>,
-    ) -> BoxFuture<'_, Result<RespValue>> {
-        Box::pin(async move {
-            let gid = if let Some(s) = route.slot {
-                let g = self.cluster.authorize_slot(
-                    s,
-                    route.is_write,
-                    route.asking,
-                    route.readonly_conn,
-                )?;
-                if route.is_write {
-                    if !self.cluster.ensure_write_leader_ready(s, g)? {
-                        self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
-                    }
-                } else if !route.readonly_conn {
-                    self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
-                }
-                Some((s, g))
-            } else {
-                None
-            };
-            let db = Arc::clone(self.cluster.data_db());
-            let (resp, batch) = self
-                .io_pool
-                .run(move || {
-                    let snap = db.snapshot();
-                    engine.execute_meta(&snap, meta, &args)
-                })
-                .await??;
-            if !batch.is_empty() {
-                match gid {
-                    Some((s, g)) => {
-                        self.cluster
-                            .propose_data_batch_for_slot(s, g, batch)
-                            .await?
-                    }
-                    None => self.commit_unslotted_batch(batch).await?,
-                }
-            }
-            Ok(resp)
-        })
-    }
-
-    fn commit_batch(
-        &self,
-        slot: Option<u16>,
-        asking: bool,
-        batch: StorageBatch,
-    ) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let Some(s) = slot.or_else(|| batch.ops().iter().find_map(|op| op.single_slot()))
-            else {
-                return self.commit_unslotted_batch(batch).await;
-            };
-            let gid = self.cluster.authorize_slot(s, true, asking, false)?;
-            self.cluster
-                .propose_data_batch_for_slot(s, gid, batch)
-                .await
-        })
-    }
-
-    fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
-        self.cluster.publish_cluster_pubsub(channel, payload)
-    }
-
-    fn data_db(&self) -> &Arc<DataDB> {
-        self.cluster.data_db()
-    }
-
-    fn is_cluster_enabled(&self) -> bool {
-        true
-    }
-
-    fn handle_cluster_command<'a>(
-        &'a self,
-        args: &'a [Bytes],
-        now_ms: u64,
-    ) -> BoxFuture<'a, Result<RespValue>> {
-        Box::pin(
-            async move { dispatch_cluster_cmd(&self.cluster, &self.io_pool, args, now_ms).await },
-        )
     }
 }

@@ -62,7 +62,7 @@ impl InfoSections {
 
 pub(crate) fn handle_info(
     cfg: &AiKvConfig,
-    backend: &Arc<dyn ExecutionBackend>,
+    backend: &ExecutionBackend,
     metrics: &Arc<ServerMetrics>,
     args: &[Bytes],
 ) -> RespValue {
@@ -168,11 +168,7 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-fn write_stats_section(
-    out: &mut String,
-    backend: &Arc<dyn ExecutionBackend>,
-    snap: &MetricsSnapshot,
-) {
+fn write_stats_section(out: &mut String, backend: &ExecutionBackend, snap: &MetricsSnapshot) {
     let cache = backend.data_db().block_cache_stats();
     let _ = write!(
         out,
@@ -226,7 +222,7 @@ fn write_latency_section(out: &mut String, snap: &MetricsSnapshot) {
     }
 }
 
-fn write_storage_section(out: &mut String, backend: &Arc<dyn ExecutionBackend>) {
+fn write_storage_section(out: &mut String, backend: &ExecutionBackend) {
     let db = backend.data_db();
     let st = db.statistics_snapshot();
     let tc = db.table_cache_stats();
