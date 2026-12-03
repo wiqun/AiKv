@@ -11,7 +11,7 @@
 | 递进层级 | 测试分类 | 所在目录 | 适用场景与触发时机 | 执行命令 |
 | :--- | :--- | :--- | :--- | :--- |
 | **第 1 级** | 常规功能黑盒 | [functional/](./functional/README.md) | 在线安全执行; 涵盖核心契约 (`6` 条 `[FC]`) 与业务剧本 (`37` 条 `[FB]`) | `uv run --project .agents/tests pytest .agents/tests/functional/` |
-| **第 2 级** | 容错稳定性黑盒 | [resilience/](./resilience/README.md) | 危险运维, `SIGKILL` 切主, 并发迁槽与热键/随机状态机 (`3` `[RF]` + `2` `[RS]`) | `uv run --project .agents/tests pytest .agents/tests/resilience/` |
+| **第 2 级** | 容错稳定性黑盒 | [resilience/](./resilience/README.md) | 危险运维, `SIGKILL` 切主, 并发迁槽, 在线扩缩容与热键/随机状态机 (`4` `[RF]` + `2` `[RS]`) | `uv run --project .agents/tests pytest .agents/tests/resilience/` |
 | **第 3 级** | 性能基准 | [benchmark/](./benchmark/README.md) | 已停用. 吞吐只认 `lab` 的 `CampaignSpec` | 见 `lab` 的 `bench --spec v3` |
 
 ## 2. 环境变量配置

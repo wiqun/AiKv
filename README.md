@@ -6,7 +6,7 @@
 
 - **单一同步命令引擎**: 普通命令, `Lua 5.1` (`redis.call`) 与 `ATOM.EXEC` 100% 复用唯一一套同步 `CommandEngine` (`StoreView` + `TxOverlay` -> `WriteBatch`), 单机与集群仅在异步 `ExecutionBackend` 分流.
 - **节点级双库物理隔离**: 节点级 `DataDB` (`MetaCF` / `SubkeyCF` / `RaftMetaCF`) 与 `RaftLogDB` 物理隔离并各自独立 `WriteBufferManager` 与 `BlockCache` (仅按需共享 `TableCache`), 隔离共识刷盘与业务 `WriteStall` 故障域; 集合统一 `MetaKey` + `CollectionVersion` + `Subkey` 实现 O(1) `DEL`, String 支持 `32 KiB` 阈值 `InlineString` / `4 KiB` 稀疏 `ChunkedString` 局部读写.
-- **异步网络与阻塞计算解耦**: `tokio` 网络层零 `$O(N^2)$` 拷贝增量解析. 单机常规命令在 `WorkerRuntime` 内直通执行. `LuaSandbox` 仍使用独立脚本线程. 集群写走共识提交.
+- **异步网络与阻塞计算解耦**: `tokio` 网络层零 `$O(N^2)$` 拷贝增量解析. 单机与集群非阻塞常规命令均在 `WorkerRuntime` 内直通执行. `LuaSandbox` 仍使用独立脚本线程. 集群写走共识提交.
 - **独立黑盒持续验收**: 协议级功能与容错黑盒与 `src/` 物理隔离. 吞吐基准由 `lab` 的 `CampaignSpec` 承接.
 
 ## 架构分层
@@ -48,7 +48,7 @@ cargo test
 ### 容器
 
 ```sh
-docker build -t aikv:dev .
+docker build -t aikv:dev .   # 仅适用于独立 git 源; 开发期联调 ../aidb 请经 lab 执行 build aikv --local-aidb
 ```
 
 ## 文档导航
