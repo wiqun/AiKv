@@ -52,6 +52,12 @@ pub(crate) async fn dispatch_cluster_cmd(
         "SETSLOT" if args.len() == 3 || args.len() == 4 => {
             handle_setslot(cluster, &args[1..]).await
         }
+        "ADDNODE" if args.len() == 4 => handle_addnode(cluster, &args[1..]).await,
+        "DELNODE" if args.len() == 2 => handle_delnode(cluster, &args[1]).await,
+        "REBALANCE" if args.len() == 1 => handle_rebalance(cluster, None).await,
+        "REBALANCE" if args.len() == 3 && args[1].eq_ignore_ascii_case(b"DRAIN") => {
+            handle_rebalance(cluster, Some(&args[2])).await
+        }
         "HELP" => Ok(cluster_help()),
         _ => Err(Error::Command(format!(
             "Unknown subcommand or wrong number of arguments for 'cluster|{sub}'"
@@ -292,8 +298,58 @@ fn cluster_help() -> RespValue {
         "CLUSTER MIGRATE <slot> [<end_slot>] <group_id|node_id>",
         "CLUSTER MIGRATION [STATUS]",
         "CLUSTER SETSLOT <slot> <MIGRATING|IMPORTING|STABLE|NODE> [<group_id|node_id>]",
+        "CLUSTER ADDNODE <node_id> <client_addr> <raft_addr>",
+        "CLUSTER DELNODE <node_id>",
+        "CLUSTER REBALANCE [DRAIN <node_id>]",
     ];
     RespValue::Array(Some(items.into_iter().map(bulk_str).collect()))
+}
+
+fn parse_node_id_arg(raw: &Bytes) -> Result<NodeId> {
+    let s = std::str::from_utf8(raw).map_err(|_| Error::Command("Invalid node_id".into()))?;
+    let id = if s.len() == 40 {
+        u64::from_str_radix(s, 16)
+    } else {
+        s.parse::<NodeId>()
+    }
+    .map_err(|_| Error::Command(format!("Invalid node_id '{s}'")))?;
+    if id == 0 {
+        return Err(Error::Command("node_id must be >= 1".into()));
+    }
+    Ok(id)
+}
+
+async fn handle_addnode(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespValue> {
+    let node_id = parse_node_id_arg(&args[0])?;
+    let client_addr = std::str::from_utf8(&args[1])
+        .map_err(|_| Error::Command("Invalid client_addr".into()))?
+        .to_string();
+    let raft_addr = std::str::from_utf8(&args[2])
+        .map_err(|_| Error::Command("Invalid raft_addr".into()))?
+        .to_string();
+    cluster
+        .add_node(NodeEndpoint {
+            node_id,
+            client_addr,
+            raft_addr,
+        })
+        .await?;
+    Ok(RespValue::SimpleString("OK".into()))
+}
+
+async fn handle_delnode(cluster: &ClusterNode, raw_id: &Bytes) -> Result<RespValue> {
+    let node_id = parse_node_id_arg(raw_id)?;
+    cluster.remove_node(node_id).await?;
+    Ok(RespValue::SimpleString("OK".into()))
+}
+
+async fn handle_rebalance(cluster: &ClusterNode, raw_drain: Option<&Bytes>) -> Result<RespValue> {
+    let drain_node = match raw_drain {
+        Some(raw) => Some(parse_node_id_arg(raw)?),
+        None => None,
+    };
+    let scheduled = cluster.rebalance(drain_node).await?;
+    Ok(RespValue::Integer(scheduled as i64))
 }
 
 async fn handle_migrate(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespValue> {

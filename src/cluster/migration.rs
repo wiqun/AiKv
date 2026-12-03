@@ -7,9 +7,9 @@ use std::time::Duration;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{LinearizableReadError, RaftError};
 use parking_lot::RwLock as SyncRwLock;
-use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
 
+use crate::cluster::group_registry::GroupRegistry;
 use crate::cluster::node::{ClusterRaft, lease_or_read_index_option};
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
@@ -70,7 +70,7 @@ pub(crate) struct MigrationManager {
     snap_dir: PathBuf,
     snap_receiver: Arc<SnapshotReceiver>,
     route_store: RouteStore,
-    groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
+    registry: Arc<GroupRegistry>,
     rpc_pool: Arc<RpcClientPool>,
     write_gate: SlotWriteGate,
     op_lock: AsyncMutex<()>,
@@ -84,7 +84,7 @@ impl MigrationManager {
         snap_dir: PathBuf,
         snap_receiver: Arc<SnapshotReceiver>,
         route_store: RouteStore,
-        groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
+        registry: Arc<GroupRegistry>,
         rpc_pool: Arc<RpcClientPool>,
     ) -> Self {
         Self {
@@ -93,7 +93,7 @@ impl MigrationManager {
             snap_dir,
             snap_receiver,
             route_store,
-            groups,
+            registry,
             rpc_pool,
             write_gate: SlotWriteGate::new(),
             op_lock: AsyncMutex::new(()),
@@ -152,11 +152,21 @@ impl MigrationManager {
                 "target group {target_group} has no leader"
             )));
         }
+        if target_topo.pending_change.is_some() {
+            return Err(Error::TryAgain(format!(
+                "target group {target_group} membership change in progress"
+            )));
+        }
         let source_group = validate_source_slots(&route, slot_start, slot_end, target_group)?;
         let src_topo = route
             .groups
             .get(&source_group)
             .ok_or_else(|| Error::ClusterDown("source group missing".into()))?;
+        if src_topo.pending_change.is_some() {
+            return Err(Error::TryAgain(format!(
+                "source group {source_group} membership change in progress"
+            )));
+        }
         if src_topo.leader.is_none() {
             return Err(Error::TryAgain(format!(
                 "source group {source_group} has no leader"
@@ -294,7 +304,7 @@ impl MigrationManager {
         for _ in 0..10 {
             match propose_meta_via_leader(
                 self.node_id,
-                &self.groups,
+                &self.registry,
                 &self.route_store,
                 &self.rpc_pool,
                 cmd.clone(),
@@ -446,7 +456,7 @@ impl MigrationManager {
 
     fn group_leader(&self, group_id: GroupId) -> Result<NodeId> {
         let route = self.route_store.load();
-        if let Some(raft) = self.groups.get(&group_id)
+        if let Some(raft) = self.registry.get(group_id)
             && let Some(lid) = raft.metrics().borrow_watched().current_leader
         {
             return Ok(lid);
@@ -469,12 +479,12 @@ impl MigrationManager {
     ) -> Result<StagedMigrationManifest> {
         self.wait_route_version(min_route_version).await?;
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
-        ensure_linearizable_read_raft(raft).await?;
+        ensure_linearizable_read_raft(&raft).await?;
         self.write_gate.drain_range(slot_start, slot_end).await;
-        ensure_linearizable_read_raft(raft).await?;
+        ensure_linearizable_read_raft(&raft).await?;
 
         let transfer_id = self.snap_receiver.alloc_transfer_id(self.node_id);
         let dir = self.snap_dir.join(format!("mig-export-{transfer_id}"));
@@ -537,8 +547,8 @@ impl MigrationManager {
         manifest: StagedMigrationManifest,
     ) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.client_write(RaftPayload::InstallSlotRange {
             migration_version,
@@ -601,7 +611,7 @@ impl MigrationManager {
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
-        if let Some(raft) = self.groups.get(&group_id) {
+        if let Some(raft) = self.registry.get(group_id) {
             let _ = raft.trigger().snapshot().await;
         }
         res
@@ -616,8 +626,8 @@ impl MigrationManager {
         migration_version: u64,
     ) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.client_write(RaftPayload::PurgeMigratedSlot {
             slot_start,

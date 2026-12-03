@@ -37,7 +37,7 @@ struct PersistedDataMeta {
     last_membership: ClusterMembership,
 }
 
-fn data_meta_key(group_id: GroupId) -> Vec<u8> {
+pub(crate) fn data_meta_key(group_id: GroupId) -> Vec<u8> {
     format!("data:{group_id}:meta").into_bytes()
 }
 

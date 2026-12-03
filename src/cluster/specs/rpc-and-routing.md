@@ -14,8 +14,8 @@ flowchart LR
     Raft["MultiRaft RPC / 心跳合批"] -->|"三通道 TCP"| Rpc["RpcTransport"]
 ```
 
-- `RouteSnapshot` 覆盖全部 `16384` `Slot` 与 `SlotState` (`Stable`, `Migrating`, `Importing`, `CuttingOver`) 以及各组 `GroupTopology` (`members`, `leader`).
-- `RouteStore` 以无锁原子方式发布仅由 `MetaRaft` 状态机更新的 `RouteSnapshot`, 读路径零锁读取.
+- `RouteSnapshot` 覆盖全部 `16384` `Slot` 与 `SlotState` (`Stable`, `Migrating`, `Importing`, `CuttingOver`) 以及各组 `GroupTopology` (`members`, `leader`, `pending_change`).
+- `RouteStore` 以无锁原子方式发布仅由 `MetaRaft` 状态机更新的 `RouteSnapshot`, 读路径零锁读取; `RpcClientPool` 以 `RouteStore` 作为唯一节点地址源, 在节点摘除后通过 `evict_peer` 自动清理失效连接.
 - `ClusterNode::authorize_slot(slot, is_write, asking, readonly_conn)` 统一结合 `RouteSnapshot` 与实时 `DataGroup` 活跃 Leader 状态裁决槽位归属: 若目标归属组正处于切主窗口 (`ForwardReason::LeadershipTransfer` 或 `LeaseExpired`), 返回 `Error::TryAgain` 避免跨节点 `MOVED` 乒乓; 其余场景按 `SlotState` 与 `READONLY`/`ASKING` 精确返回 `Ok(group_id)`, `Error::Moved`, `Error::Ask`, `Error::TryAgain` 或 `Error::ClusterDown`.
 
 ## 2. 通道隔离 `RpcTransport` 与 `AppendBatcher`

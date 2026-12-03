@@ -17,3 +17,4 @@ cargo test --lib cluster::
 | [W] `AppendBatcher` 多组心跳合批 | 多组并发提交空 `AppendEntries` 心跳请求 | 统计满足 `requests > batches`, 且每条调用均准确收到对应响应结果 |
 | [W] 集群 `PubSub` 跨节点广播 | 节点 1 调用 `publish_cluster_pubsub` 发布频道消息 | 节点 2 本地 `PubSubHub` 订阅者通过 `RpcTransport` 实时收到完整载荷 |
 | [W] `RpcTransport` 并发大小帧混合多路复用 [Regression] | 同一连接通道并发发送大帧与小帧请求 | 无帧错位, 无 `RPC frame exceeds max size` 或超时错误 |
+| [W] `RpcClientPool` 单源路由解析与节点摘除淘汰 | `RouteStore` 发布新节点地址并随后执行 `RemoveNode` | 热更新后请求直连新地址, 节点摘除后连接池立即淘汰残留端点 |
