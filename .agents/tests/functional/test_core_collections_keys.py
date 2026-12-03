@@ -83,6 +83,40 @@ def test_key_ttl_scan_and_error_semantics(
     assert c.unlink(k1) == 1
     assert c.exists(k1) == 0
 
+    # 回归: 超过单批 COUNT 的多键边 SCAN 边 DEL 不得漏删
+    scan_del_prefix = ns.k("scandel_")
+    expected_keys = {f"{scan_del_prefix}{idx:04d}" for idx in range(320)}
+    for k in expected_keys:
+        c.set(k, "1")
+    deleted = 0
+    for k in c.scan_iter(match=f"{scan_del_prefix}*", count=50):
+        deleted += c.delete(k)
+    assert deleted == len(expected_keys)
+    assert list(c.scan_iter(match=f"{scan_del_prefix}*", count=50)) == []
+
+    # 回归: PEXPIRE 与 Lua 内 SSCAN
+    pk = ns.k("pexp")
+    c.set(pk, "v")
+    assert c.pexpire(pk, 5000) is True
+    assert c.pttl(pk) > 0
+
+    sk = ns.k("sscan_lua")
+    c.sadd(sk, *[str(i) for i in range(150)])
+    lua_sscan = """
+    local out = {}
+    local cur = '0'
+    repeat
+        local r = redis.call('SSCAN', KEYS[1], cur, 'COUNT', 40)
+        cur = r[1]
+        for _, v in ipairs(r[2]) do
+            out[#out + 1] = v
+        end
+    until cur == '0'
+    return out
+    """
+    members = target.eval_sha(lua_sscan, [sk], [])
+    assert set(members) == {str(i) for i in range(150)}
+
     with pytest.raises(redis.ResponseError, match="WRONGTYPE"):
         c.hset(k2, "f", "v")
         c.get(k2)
