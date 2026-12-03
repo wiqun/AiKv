@@ -3,61 +3,55 @@
 use std::sync::Arc;
 
 use openraft::Snapshot;
-use rustc_hash::FxHashMap;
 
 use crate::cluster::append_worker::AppendWorkerPool;
+use crate::cluster::group_registry::GroupRegistry;
+use crate::cluster::membership::{MetaMembershipCtx, add_cluster_node, remove_cluster_node};
 use crate::cluster::migration::MigrationManager;
-use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{MetaCommand, RouteStore};
-use crate::cluster::rpc::{RpcDispatchFn, RpcRequest, RpcResponse};
+use crate::cluster::rpc::{RpcClientPool, RpcDispatchFn, RpcRequest, RpcResponse};
 use crate::cluster::snapshot_transfer::{CommittedTransfer, SnapshotReceiver, StagedSnapshot};
 use crate::cluster::types::{
-    AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, RaftPayload, RaftResponse,
+    AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, NodeId, RaftPayload, RaftResponse,
 };
 use crate::pubsub::PubSubHub;
 
-pub(crate) fn build_rpc_router(
-    groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
-    append_workers: &Arc<AppendWorkerPool>,
-    pubsub: &Arc<PubSubHub>,
-    route_store: &RouteStore,
-    migration: &Arc<MigrationManager>,
-    snap_receiver: &Arc<SnapshotReceiver>,
-) -> RpcDispatchFn {
-    let groups = Arc::clone(groups);
-    let workers = Arc::clone(append_workers);
-    let ps = Arc::clone(pubsub);
-    let rs = route_store.clone();
-    let mig = Arc::clone(migration);
-    let srec = Arc::clone(snap_receiver);
+pub(crate) struct RpcRouterCtx {
+    pub(crate) node_id: NodeId,
+    pub(crate) meta_voter_cap: u16,
+    pub(crate) registry: Arc<GroupRegistry>,
+    pub(crate) append_workers: Arc<AppendWorkerPool>,
+    pub(crate) pubsub: Arc<PubSubHub>,
+    pub(crate) route_store: RouteStore,
+    pub(crate) rpc_pool: Arc<RpcClientPool>,
+    pub(crate) migration: Arc<MigrationManager>,
+    pub(crate) snap_receiver: Arc<SnapshotReceiver>,
+}
+
+pub(crate) fn build_rpc_router(ctx: RpcRouterCtx) -> RpcDispatchFn {
+    let ctx = Arc::new(ctx);
     Arc::new(move |req| {
         if let RpcRequest::AppendEntries { group_id, rpc } = req {
-            return workers.enqueue(group_id, rpc);
+            return ctx.append_workers.enqueue(group_id, rpc);
         }
-        let g = Arc::clone(&groups);
-        let p = Arc::clone(&ps);
-        let r = rs.clone();
-        let m = Arc::clone(&mig);
-        let sr = Arc::clone(&srec);
-        Box::pin(async move { dispatch_rpc(&g, &p, &r, &m, &sr, req).await })
+        let c = Arc::clone(&ctx);
+        Box::pin(async move { dispatch_rpc(&c, req).await })
     })
 }
 
-async fn dispatch_rpc(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
-    pubsub: &PubSubHub,
-    route_store: &RouteStore,
-    migration: &MigrationManager,
-    snap_receiver: &SnapshotReceiver,
-    req: RpcRequest,
-) -> RpcResponse {
+async fn dispatch_rpc(ctx: &RpcRouterCtx, req: RpcRequest) -> RpcResponse {
+    let registry = ctx.registry.as_ref();
+    let pubsub = ctx.pubsub.as_ref();
+    let route_store = &ctx.route_store;
+    let migration = ctx.migration.as_ref();
+    let snap_receiver = ctx.snap_receiver.as_ref();
     match req {
-        RpcRequest::AppendBatch { items } => dispatch_append_batch(groups, items).await,
-        RpcRequest::Vote { group_id, rpc } => match groups.get(&group_id) {
+        RpcRequest::AppendBatch { items } => dispatch_append_batch(registry, items).await,
+        RpcRequest::Vote { group_id, rpc } => match registry.get(group_id) {
             Some(r) => RpcResponse::Vote(r.vote(rpc).await.map_err(|e| e.to_string())),
             None => RpcResponse::Err(format!("unknown group {group_id}")),
         },
-        RpcRequest::PreVote { group_id, rpc } => match groups.get(&group_id) {
+        RpcRequest::PreVote { group_id, rpc } => match registry.get(group_id) {
             Some(r) => RpcResponse::Vote(r.pre_vote(rpc).await.map_err(|e| e.to_string())),
             None => RpcResponse::Err(format!("unknown group {group_id}")),
         },
@@ -66,7 +60,7 @@ async fn dispatch_rpc(
             vote,
             meta,
             data,
-        } => dispatch_snapshot(groups, group_id, vote, meta, data).await,
+        } => dispatch_snapshot(registry, group_id, vote, meta, data).await,
         RpcRequest::SnapshotBegin(header) => {
             RpcResponse::SnapshotAck(snap_receiver.begin(header).map_err(|e| e.to_string()))
         }
@@ -82,13 +76,13 @@ async fn dispatch_rpc(
                 .map_err(|e| e.to_string()),
         ),
         RpcRequest::SnapshotCommit { transfer_id } => {
-            dispatch_snapshot_commit(groups, snap_receiver, transfer_id).await
+            dispatch_snapshot_commit(registry, snap_receiver, transfer_id).await
         }
         RpcRequest::SnapshotAbort { transfer_id } => {
             snap_receiver.abort(transfer_id);
             RpcResponse::SnapshotAck(Ok(()))
         }
-        RpcRequest::TransferLeader { group_id, req } => match groups.get(&group_id) {
+        RpcRequest::TransferLeader { group_id, req } => match registry.get(group_id) {
             Some(r) => RpcResponse::TransferLeader(
                 r.handle_transfer_leader(req)
                     .await
@@ -99,20 +93,44 @@ async fn dispatch_rpc(
         RpcRequest::PubSubBroadcast { channel, payload } => {
             RpcResponse::PubSubAck(pubsub.publish(&channel, &payload))
         }
-        RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(groups, route_store, cmd).await,
+        RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(registry, route_store, cmd).await,
+        RpcRequest::AddNode(ep) => {
+            let mctx = MetaMembershipCtx {
+                node_id: ctx.node_id,
+                meta_voter_cap: ctx.meta_voter_cap,
+                registry,
+                route_store,
+                rpc_pool: ctx.rpc_pool.as_ref(),
+            };
+            RpcResponse::AddNode(add_cluster_node(&mctx, ep).await.map_err(|e| e.to_string()))
+        }
+        RpcRequest::RemoveNode(nid) => {
+            let mctx = MetaMembershipCtx {
+                node_id: ctx.node_id,
+                meta_voter_cap: ctx.meta_voter_cap,
+                registry,
+                route_store,
+                rpc_pool: ctx.rpc_pool.as_ref(),
+            };
+            RpcResponse::RemoveNode(
+                remove_cluster_node(&mctx, nid)
+                    .await
+                    .map_err(|e| e.to_string()),
+            )
+        }
         other => dispatch_migration_rpc(migration, other).await,
     }
 }
 
 async fn dispatch_append_batch(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
+    registry: &GroupRegistry,
     items: Vec<(
         GroupId,
         openraft::raft::AppendEntriesRequest<ClusterTypeConfig>,
     )>,
 ) -> RpcResponse {
     let futs = items.into_iter().map(|(gid, rpc)| {
-        let raft = groups.get(&gid).cloned();
+        let raft = registry.get(gid);
         async move {
             match raft {
                 Some(r) => r
@@ -128,13 +146,13 @@ async fn dispatch_append_batch(
 }
 
 async fn dispatch_snapshot(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
+    registry: &GroupRegistry,
     group_id: GroupId,
     vote: openraft::type_config::alias::VoteOf<ClusterTypeConfig>,
     meta: openraft::type_config::alias::SnapshotMetaOf<ClusterTypeConfig>,
     data: Vec<u8>,
 ) -> RpcResponse {
-    let Some(r) = groups.get(&group_id) else {
+    let Some(r) = registry.get(group_id) else {
         return RpcResponse::Err(format!("unknown group {group_id}"));
     };
     let snap = Snapshot {
@@ -149,7 +167,7 @@ async fn dispatch_snapshot(
 }
 
 async fn dispatch_snapshot_commit(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
+    registry: &GroupRegistry,
     snap_receiver: &SnapshotReceiver,
     transfer_id: u64,
 ) -> RpcResponse {
@@ -160,7 +178,7 @@ async fn dispatch_snapshot_commit(
             meta,
             staged,
         }) => {
-            let Some(r) = groups.get(&group_id) else {
+            let Some(r) = registry.get(group_id) else {
                 return RpcResponse::Err(format!("unknown group {group_id}"));
             };
             let snap = Snapshot {
@@ -179,11 +197,11 @@ async fn dispatch_snapshot_commit(
 }
 
 async fn dispatch_propose_meta(
-    groups: &FxHashMap<GroupId, ClusterRaft>,
+    registry: &GroupRegistry,
     route_store: &RouteStore,
     cmd: MetaCommand,
 ) -> RpcResponse {
-    let Some(meta_raft) = groups.get(&META_GROUP_ID) else {
+    let Some(meta_raft) = registry.get(META_GROUP_ID) else {
         return RpcResponse::Err("MetaRaft missing".into());
     };
     let out = meta_raft

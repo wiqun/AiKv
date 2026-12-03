@@ -37,6 +37,10 @@ flowchart LR
   - `CLUSTER MIGRATE <slot> <target>` 与 `CLUSTER MIGRATE <start> <end> <target>` 触发 `SlotMigration` 在线迁移单槽或闭区间槽位 (目标支持 `DataGroup` 编号或 40 位十六进制 `NodeId`);
   - `CLUSTER MIGRATION [STATUS]` 返回当前与历史迁槽状态摘要;
   - `CLUSTER SETSLOT <slot> <MIGRATING|IMPORTING|STABLE|NODE> [<target>]` 通过 `MetaRaft` 原子推进或切换单槽迁移状态.
+- **`CLUSTER ADDNODE` / `DELNODE` / `REBALANCE` 与 `--join`**:
+  - `CLUSTER ADDNODE <node_id> <client_addr> <raft_addr>` 将 `--join` (`cluster.join = true`) 启动的空节点登记至 `RouteSnapshot` 并加入 `MetaRaft`;
+  - `CLUSTER DELNODE <node_id>` 仅在目标节点无任何 `DataGroup` 成员与在途 `MembershipChange` 时允许将其从集群摘除;
+  - `CLUSTER REBALANCE [DRAIN <node_id>]` 调度 `MembershipReconciler` 执行副本均衡或排空指定节点全部副本并返回调度的任务数.
 - **集群启停**: `AiKvServer::start` 在 `cluster.enabled = true` 时先绑定客户端端口并启动 `ClusterNode`, `bootstrap = true` 节点调用 `bootstrap_members` 发起成员初始化; `shutdown()` 在排空 TCP 连接后依次停止 `ClusterNode` 与刷盘 `DataDB`.
 
 对应组件白盒测试见 [cluster-backend-test.md](./cluster-backend-test.md).

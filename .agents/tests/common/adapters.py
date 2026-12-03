@@ -316,14 +316,20 @@ class ManagedCluster:
         rport: int,
         bootstrap: bool,
         peers: list[tuple[int, int, int]],
+        join: bool = False,
     ) -> Path:
         nd = self.base_dir / f"node_{nid}"
         nd.mkdir(parents=True, exist_ok=True)
         cluster_enabled = self.mode == "cluster"
-        peers_toml = "\n".join(
-            f'[[cluster.peers]]\nnode_id = {p[0]}\nclient_addr = "127.0.0.1:{p[1]}"\nraft_addr = "127.0.0.1:{p[2]}"'
-            for p in peers
+        peers_toml = (
+            ""
+            if join or not cluster_enabled
+            else "\n".join(
+                f'[[cluster.peers]]\nnode_id = {p[0]}\nclient_addr = "127.0.0.1:{p[1]}"\nraft_addr = "127.0.0.1:{p[2]}"'
+                for p in peers
+            )
         )
+        join_line = "join = true\n" if join else ""
         toml_text = (
             f"[server]\n"
             f'bind = "127.0.0.1:{cport}"\n'
@@ -340,11 +346,23 @@ class ManagedCluster:
             f'raft_log_dir = "{nd / "raft"}"\n'
             f'auto_balance_leaders = {"true" if self.auto_balance_leaders else "false"}\n'
             f'bootstrap = {"true" if bootstrap else "false"}\n'
-            f'{peers_toml if cluster_enabled else ""}\n'
+            f"{join_line}"
+            f"{peers_toml}\n"
         )
         cfg_path = nd / "aikv.toml"
         cfg_path.write_text(toml_text, encoding="utf-8")
         return cfg_path
+
+    def spawn_join_node(self, node_id: int, timeout_s: float = 15.0) -> NodeSpec:
+        """以 `join = true` 空配置拉起新扩容节点并等待其 `PING` 就绪."""
+        cport, rport = alloc_free_port(), alloc_free_port()
+        cfg = self._write_toml(node_id, cport, rport, False, [], join=True)
+        log = self.base_dir / f"node_{node_id}.log"
+        spec = NodeSpec(node_id, cport, rport, False, cfg, log)
+        self.specs[node_id] = spec
+        self._spawn_node(node_id)
+        self._wait_node_pong(node_id, timeout_s=timeout_s)
+        return spec
 
     def _spawn_node(self, node_id: int) -> None:
         spec = self.specs[node_id]
@@ -394,13 +412,24 @@ class ManagedCluster:
     def _check_cluster_ready(self, conn: redis.Redis[Any]) -> bool:
         info = str(conn.execute_command("CLUSTER", "INFO"))
         slots = conn.execute_command("CLUSTER", "SLOTS")
-        leaders = {int(e[2][1]) for e in slots}
-        return (
+        if not (
             "cluster_state:ok" in info
             and "cluster_slots_assigned:16384" in info
             and len(slots) >= self.data_group_count
-            and (not self.auto_balance_leaders or len(leaders) >= min(2, self.node_count))
-        )
+        ):
+            return False
+        if not self.auto_balance_leaders:
+            return True
+        counts: dict[int, int] = {}
+        for entry in slots:
+            port = int(entry[2][1])
+            counts[port] = counts.get(port, 0) + 1
+        min_nodes = min(self.node_count, self.data_group_count)
+        if len(counts) < min_nodes:
+            return False
+        if len(counts) == self.node_count:
+            return max(counts.values()) - min(counts.values()) <= 1
+        return max(counts.values()) <= 1
 
     def master_endpoints(self) -> list[tuple[str, int]]:
         return [("127.0.0.1", spec.client_port) for spec in self.specs.values()]

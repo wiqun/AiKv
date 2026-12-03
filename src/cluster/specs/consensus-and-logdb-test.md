@@ -20,3 +20,6 @@ cargo test --lib cluster::
 | [W] `SnapshotBuilder` 并发写视图隔离 [Regression] | `get_snapshot_builder` 后立即写入新键再执行 `build_snapshot` | 导出的 `StagedSnapshot` 仅含获取构建器时刻的数据, 绝不混入后续写入 |
 | [W] `SnapshotTransfer` 超 `64 MiB` 流式传输与校验 | 在 `ChannelKind::Snapshot` 传输 `80 MiB` 文件并注入分块 CRC32C 篡改 | `80 MiB` 分块校验落盘成功; 篡改分块立即拒收并在 `abort` 后回收临时目录 |
 | [W] `RaftLogDB` 半开裁剪与持续 Leader 均衡 | 验证 `purge(5)`/`purge(u64::MAX)` 与邻组隔离, 2 线程运行时异步背压及 Leader 倾斜恢复 | 半开上界精确删除不越界, 异步背压不死锁, 倾斜 Leader 在冷却后自动切回均衡 |
+| [W] `GroupRegistry` 动态启停与离组存储清理 | 动态 `ensure_group` 写入后执行 `remove_group` 卸载组实例 | 共识组停机并摘除 `AppendWorkerPool`, `RaftLogDB` 与 `DataDB` 对应槽位及 `RaftMetaCF` 彻底清空 |
+| [W] `MetaRaft` Voter 上限与 Learner 递补 | 3 节点集群加入第 4 节点后移除 1 个 Voter | 第 4 节点以 `MetaRaft` Learner 加入; 摘除 Voter 时剩余 Learner 自动递补为 Voter |
+| [W] `MembershipReconciler` 在线扩缩容 3->4->3 | 4 节点加入后触发均衡扩容, 随后排空第 4 节点并摘除 | 并发写入下 6 个 `DataGroup` 均保持 3 副本均衡分布, 排空后第 4 节点副本归零且数据零丢失 |

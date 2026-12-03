@@ -147,13 +147,20 @@ enum LogIoCmd {
         meta_val: Vec<u8>,
         done: oneshot::Sender<io::Result<()>>,
     },
+    PurgeGroupAll {
+        group_id: GroupId,
+        done: oneshot::Sender<io::Result<()>>,
+    },
 }
 
 impl LogIoCmd {
     fn is_barrier(&self) -> bool {
         matches!(
             self,
-            Self::SaveVote { .. } | Self::TruncateAfter { .. } | Self::Purge { .. }
+            Self::SaveVote { .. }
+                | Self::TruncateAfter { .. }
+                | Self::Purge { .. }
+                | Self::PurgeGroupAll { .. }
         )
     }
 }
@@ -228,7 +235,7 @@ fn io_worker_loop(
             },
         };
         if first.is_barrier() {
-            exec_barrier(&db, &cf, &caches, first);
+            exec_barrier(&db, &cf, &caches, &committed_slots, first);
             continue;
         }
         let mut cmds = Vec::with_capacity(16);
@@ -247,7 +254,13 @@ fn io_worker_loop(
     }
 }
 
-fn exec_barrier(db: &DB, cf: &ColumnFamilyHandle, caches: &CacheMap, cmd: LogIoCmd) {
+fn exec_barrier(
+    db: &DB,
+    cf: &ColumnFamilyHandle,
+    caches: &CacheMap,
+    committed_slots: &CommittedSlots,
+    cmd: LogIoCmd,
+) {
     match cmd {
         LogIoCmd::SaveVote { key, val, done } => {
             let mut wb = WriteBatch::with_capacity(1);
@@ -270,6 +283,19 @@ fn exec_barrier(db: &DB, cf: &ColumnFamilyHandle, caches: &CacheMap, cmd: LogIoC
             done,
         } => {
             let res = run_purge(db, cf, caches, group_id, upto_idx, &meta_key, &meta_val);
+            let _ = done.send(res);
+        }
+        LogIoCmd::PurgeGroupAll { group_id, done } => {
+            committed_slots.lock().remove(&group_id);
+            caches.write().remove(&group_id);
+            let start = encode_meta_key(group_id, 0x00);
+            let end = encode_meta_key(group_id, TAG_ENTRY + 1);
+            let mut wb = WriteBatch::with_capacity(1);
+            wb.delete_range_cf(cf, &start, &end);
+            let res = write_batch(db, wb, true);
+            if res.is_ok() {
+                let _ = db.delete_files_in_range_cf(cf, &start, &end);
+            }
             let _ = done.send(res);
         }
         LogIoCmd::Append { .. } | LogIoCmd::FlushCommitted => {}
@@ -311,7 +337,8 @@ fn exec_coalesced_writes(
             LogIoCmd::FlushCommitted
             | LogIoCmd::SaveVote { .. }
             | LogIoCmd::TruncateAfter { .. }
-            | LogIoCmd::Purge { .. } => {}
+            | LogIoCmd::Purge { .. }
+            | LogIoCmd::PurgeGroupAll { .. } => {}
         }
     }
     let latest_committed: Vec<(Vec<u8>, Vec<u8>)> = {
@@ -476,6 +503,17 @@ impl RaftLogDB {
     pub fn flush(&self) -> Result<()> {
         self.db.flush_cf(&self.cf)?;
         Ok(())
+    }
+
+    pub(crate) async fn purge_group_all(&self, group_id: GroupId) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.worker
+            .send(LogIoCmd::PurgeGroupAll { group_id, done })
+            .await
+            .map_err(|e| crate::common::Error::Cluster(e.to_string()))?;
+        rx.await
+            .map_err(|_| crate::common::Error::Cluster("log io worker dropped".into()))?
+            .map_err(|e| crate::common::Error::Cluster(e.to_string()))
     }
 }
 

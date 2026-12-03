@@ -32,4 +32,10 @@ flowchart LR
 - **导出**: `DataStateMachine::get_snapshot_builder` 在同步阶段立即捕获 `DataDB::owned_snapshot()` 与当前 `RouteSnapshot::group_slot_ranges(group_id)`, 随后在阻塞池调用 `storage::export_slot_range_from_view` 导出至本地 `StagedSnapshot` 磁盘目录并计算 CRC32C.
 - **流式传输与安装**: `SnapshotTransfer` 在隔离 `ChannelKind::Snapshot` 通道上以 `4 MiB` 分块与逐块 CRC32C 流式推送至对端 `SnapshotReceiver`, 接收端校验完整后直接在 `install_snapshot` 内调用 `storage::install_slot_range_from_ssts`, 全程保持 `DataDB` 打开与 `MetaFilter`/`SubkeyFilter` 挂载, 绝不误删其他 `DataGroup` 的槽位数据.
 
+## 4. 动态共识组, `MetaRaft` Voter 上限与安全换副本
+
+- **`GroupRegistry` 动态生命周期**: 按需挂载本地所属 `DataGroup` (`ensure_group`); 离组清理 (`remove_group`) 严格遵循 `Raft::shutdown` -> 摘除 `AppendWorkerPool` -> `RaftLogDB::purge_group_all` -> 清理 `DataDB` 对应槽位区间与 `RaftMetaCF` 位点键并触发 `delete_files_in_range`.
+- **`MetaRaft` Voter 上限**: 受 `ClusterConfig::meta_voter_cap` (默认 `3`) 约束, 额外扩容节点先以 Learner 加入 `MetaRaft`; 摘除 Voter 时若存在存活 Learner 则自动递补为 Voter, 避免 `MetaRaft` 多数派膨胀.
+- **`MembershipReconciler` 三阶段安全换副本**: 周期对比 `RouteSnapshot` 自动挂载/卸载本地 `DataGroup`, 并以固定 `replication_factor` (默认 `3`) 驱动 `MembershipChange` 按 `AddingLearner -> PromotingVoter -> RemovingOld -> CommitMembershipChange` 三阶段安全推进副本均衡与节点排空, 与 `SlotMigration` 严格互斥.
+
 对应组件白盒测试见 [consensus-and-logdb-test.md](./consensus-and-logdb-test.md).

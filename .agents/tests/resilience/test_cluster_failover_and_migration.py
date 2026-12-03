@@ -6,6 +6,7 @@ import threading
 import time
 
 import pytest
+import redis
 
 from common.adapters import ManagedCluster
 from common.target import crc16_slot, wait_until
@@ -55,6 +56,20 @@ def test_sigkill_leader_failover_and_readonly_catchup() -> None:
         new_nid, _ = mc.wait_new_leader(slot, dead_nid)
         assert new_nid != dead_nid
         mc.assert_nodes_healthy(excluded={dead_nid})
+
+        def _all_groups_ok() -> bool:
+            adm = mc.client(new_nid)
+            try:
+                return "cluster_state:ok" in str(adm.execute_command("CLUSTER", "INFO"))
+            finally:
+                adm.close()
+
+        wait_until(
+            _all_groups_ok,
+            timeout_s=10.0,
+            desc="强杀节点后全部 DataGroup 完成重选主",
+            on_timeout=mc.dump_diagnostics,
+        )
 
         rc2 = mc.cluster_client(node_id=new_nid)
 
@@ -156,4 +171,154 @@ def test_online_slot_migration_under_concurrent_writes() -> None:
         for k, v in confirmed:
             assert rc2.get(k) == v
         rc2.close()
+        mc.assert_nodes_healthy()
+
+
+@pytest.mark.resilience
+@pytest.mark.fault
+@pytest.mark.timeout(180)
+def test_online_scale_out_3_to_4_and_scale_in_to_3() -> None:
+    """Seam S6: 3 节点在线扩容至 4 节点并 REBALANCE, 随后 DRAIN 4 + DELNODE 4 缩容回 3 节点."""
+    with ManagedCluster(mode="cluster", node_count=3, data_group_count=6) as mc:
+        rc = mc.cluster_client(decode_responses=False)
+        seeded_str = {f"{{scale_{i}}}:s": f"val_{i}".encode() for i in range(24)}
+        for k, v in seeded_str.items():
+            assert rc.set(k, v) is True
+        big_val = b"S" * 65536
+        assert rc.set("{scale_big}:k", big_val) is True
+        assert rc.hset("{scale_h}:k", "f1", "hv1") >= 0
+        assert rc.zadd("{scale_z}:k", {"m1": 9.5}) >= 0
+        rc.close()
+
+        node4 = mc.spawn_join_node(4)
+        adm = mc.client(1)
+        assert (
+            adm.execute_command(
+                "CLUSTER",
+                "ADDNODE",
+                4,
+                f"127.0.0.1:{node4.client_port}",
+                f"127.0.0.1:{node4.raft_port}",
+            )
+            == "OK"
+        )
+
+        wait_until(
+            lambda: "cluster_known_nodes:4" in str(adm.execute_command("CLUSTER", "INFO")),
+            timeout_s=10.0,
+            desc="CLUSTER INFO 反映 4 个已知节点",
+            on_timeout=mc.dump_diagnostics,
+        )
+        with pytest.raises(redis.ResponseError):
+            adm.execute_command("CLUSTER", "DELNODE", 1)
+
+        stop_ev = threading.Event()
+        confirmed: list[tuple[str, str]] = []
+        unexpected_errs: list[str] = []
+
+        def writer_fn() -> None:
+            wc = mc.cluster_client()
+            seq = 0
+            try:
+                while not stop_ev.is_set() and seq < 120:
+                    k, v = f"{{scale_w_{seq % 16}}}:k:{seq}", f"wv_{seq}"
+                    try:
+                        assert wc.set(k, v) is True
+                        confirmed.append((k, v))
+                    except (redis.exceptions.TryAgainError, redis.exceptions.ClusterError):
+                        pass
+                    except Exception as ex:
+                        unexpected_errs.append(f"seq={seq}: {ex}")
+                    seq += 1
+                    time.sleep(0.02)
+            finally:
+                wc.close()
+
+        wt = threading.Thread(target=writer_fn)
+        wt.start()
+        try:
+            scheduled_out = adm.execute_command("CLUSTER", "REBALANCE")
+            assert isinstance(scheduled_out, int) and scheduled_out > 0
+
+            def _balanced_4() -> bool:
+                slots = adm.execute_command("CLUSTER", "SLOTS")
+                if not slots or sum(int(e[1]) - int(e[0]) + 1 for e in slots) != 16384:
+                    return False
+                counts: dict[int, int] = {}
+                for entry in slots:
+                    if len(entry) != 5:
+                        return False
+                    for ep in entry[2:]:
+                        p = int(ep[1])
+                        counts[p] = counts.get(p, 0) + 1
+                return (
+                    len(counts) == 4
+                    and node4.client_port in counts
+                    and max(counts.values()) - min(counts.values()) <= 1
+                )
+
+            wait_until(
+                _balanced_4,
+                timeout_s=45.0,
+                desc="4 节点扩容后 6 个 DataGroup 均保持 RF=3 且副本均衡",
+                on_timeout=mc.dump_diagnostics,
+            )
+        finally:
+            stop_ev.set()
+            wt.join()
+
+        assert not unexpected_errs, f"unexpected write errors: {unexpected_errs}\n{mc.dump_diagnostics()}"
+        assert len(confirmed) > 0
+
+        def _verify_all_data() -> None:
+            raw = mc.cluster_client(decode_responses=False)
+            try:
+                for k, v in seeded_str.items():
+                    assert raw.get(k) == v
+                assert raw.get("{scale_big}:k") == big_val
+                assert raw.hget("{scale_h}:k", "f1") == b"hv1"
+                assert float(raw.zscore("{scale_z}:k", "m1")) == 9.5
+            finally:
+                raw.close()
+            rc_chk = mc.cluster_client()
+            try:
+                for k, v in confirmed:
+                    assert rc_chk.get(k) == v
+            finally:
+                rc_chk.close()
+
+        _verify_all_data()
+
+        scheduled_drain = adm.execute_command("CLUSTER", "REBALANCE", "DRAIN", 4)
+        assert isinstance(scheduled_drain, int) and scheduled_drain > 0
+
+        def _drained_3() -> bool:
+            slots = adm.execute_command("CLUSTER", "SLOTS")
+            if not slots or sum(int(e[1]) - int(e[0]) + 1 for e in slots) != 16384:
+                return False
+            for entry in slots:
+                if len(entry) != 5:
+                    return False
+                for ep in entry[2:]:
+                    if int(ep[1]) == node4.client_port:
+                        return False
+            return True
+
+        wait_until(
+            _drained_3,
+            timeout_s=45.0,
+            desc="DRAIN 4 后全部槽段归属 1/2/3 且保持 RF=3",
+            on_timeout=mc.dump_diagnostics,
+        )
+
+        assert adm.execute_command("CLUSTER", "DELNODE", 4) == "OK"
+        wait_until(
+            lambda: "cluster_known_nodes:3" in str(adm.execute_command("CLUSTER", "INFO")),
+            timeout_s=10.0,
+            desc="CLUSTER INFO 恢复为 3 个已知节点",
+            on_timeout=mc.dump_diagnostics,
+        )
+        adm.close()
+
+        _verify_all_data()
         mc.assert_nodes_healthy()

@@ -38,6 +38,9 @@
 | `ConsensusRuntime` | 共识隔离运行时 | 专职承载 `MetaRaft`, `DataGroup` 与 `RpcTransport` 的独立异步运行时, 与客户端网络流量物理隔离 | `RaftPool`, `ClusterLoop` |
 | `SnapshotTransfer` | 流式快照传输 | 在隔离快照通道上以定长分块与逐块校验传输大体积状态镜像的节点间传输契约 | `SnapStream`, `FileSync` |
 | `StagedSnapshot` | 暂存快照句柄 | 指向本地磁盘一致性快照目录并随生命周期自动回收临时文件的只读镜像句柄 | `TempSnap`, `SnapFile` |
+| `GroupRegistry` | 共识组注册表 | 节点内动态维护 `MetaRaft` 与 `DataGroup` 运行实例, 负责按需挂载与离组本地存储清理的统一注册表 | `RaftRegistry`, `GroupMap` |
+| `MembershipChange` | 成员变更任务 | `MetaRaft` 记录的单个 `DataGroup` 副本增删状态机, 用于约束三阶段安全换副本流程并与 `SlotMigration` 互斥 | `ReplicaMove`, `MemberJob` |
+| `MembershipReconciler` | 成员调谐器 | 依据 `RouteSnapshot` 周期驱动本地 `DataGroup` 启停并推进 `MembershipChange` 三阶段收敛的后台调谐组件 | `TopoReconciler`, `ReplicaController` |
 
 ## 核心状态与生命周期
 

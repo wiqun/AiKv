@@ -750,6 +750,22 @@ async fn srv_clu_04_inline_hotpath_and_blocking_offload() {
         client.cmd(&[b"CLUSTER" as &[u8], b"NODES"]).await,
         RespValue::BulkString(Some(_))
     ));
+    assert!(matches!(
+        client
+            .cmd(&[
+                b"CLUSTER" as &[u8],
+                b"ADDNODE",
+                b"0",
+                b"127.0.0.1:1",
+                b"127.0.0.1:2"
+            ])
+            .await,
+        RespValue::Error(_)
+    ));
+    assert!(matches!(
+        client.cmd(&[b"CLUSTER" as &[u8], b"DELNODE", b"99"]).await,
+        RespValue::Error(_)
+    ));
 
     drop(leader_cli);
     drop(client);

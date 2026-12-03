@@ -20,6 +20,7 @@ MultiRaft 分布式共识与节点间通信组件, 基于 `openraft v0.10.2` 构
 
 - 集群节点与标识: `ClusterNode`, `NodeId`, `GroupId`, `NodeEndpoint`, `GroupRole`, `META_GROUP_ID`, `data_group_id`
 - 路由与迁移: `RouteSnapshot`, `RouteStore`, `SlotEntry`, `SlotState`, `GroupTopology`, `MetaCommand`, `MigrationSummary`, `MigrationStatus`
+- 动态扩缩容与连接池: `GroupRegistry`, `MembershipChange`, `MembershipReconciler`, 单源 `RpcClientPool`
 - 日志与传输: `RaftLogDB`, `AppendBatcher`
 
 ## 4. 关联决策与详细契约导航

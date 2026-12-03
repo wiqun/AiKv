@@ -24,6 +24,7 @@ struct CliArgs {
     node_id: Option<u16>,
     cluster: bool,
     bootstrap: bool,
+    join: bool,
     help: bool,
 }
 
@@ -38,6 +39,7 @@ fn parse_args() -> Result<CliArgs> {
         node_id: None,
         cluster: false,
         bootstrap: false,
+        join: false,
         help: false,
     };
     let mut iter = std::env::args().skip(1);
@@ -69,6 +71,7 @@ fn apply_cli_flag(
         }
         "--cluster" => out.cluster = true,
         "--bootstrap" => out.bootstrap = true,
+        "--join" => out.join = true,
         other => return Err(aikv::Error::Config(format!("unknown argument: {other}"))),
     }
     Ok(())
@@ -121,6 +124,9 @@ async fn run() -> Result<()> {
     }
     if cli.bootstrap {
         cfg.cluster.bootstrap = true;
+    }
+    if cli.join {
+        cfg.cluster.join = true;
     }
 
     let server = AiKvServer::start(cfg).await?;

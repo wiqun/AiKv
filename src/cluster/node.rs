@@ -2,40 +2,38 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::vote::RaftLeaderId;
-use openraft::{
-    BasicNode, Config, LinearizerOption, ServerState as RaftServerState, SnapshotPolicy,
-};
+use openraft::{BasicNode, LinearizerOption, ServerState as RaftServerState};
 use parking_lot::RwLock as SyncRwLock;
-use rustc_hash::FxHashMap;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::cluster::append_worker::AppendWorkerPool;
 use crate::cluster::batcher::AppendBatcher;
-use crate::cluster::data_sm::{DataStateMachine, GroupStateMachine};
-use crate::cluster::meta_sm::MetaStateMachine;
+use crate::cluster::data_sm::GroupStateMachine;
+use crate::cluster::group_registry::{
+    GroupRegistry, GroupRegistryConfig, init_cluster_infra, mount_initial_groups,
+};
+use crate::cluster::membership::{MetaMembershipCtx, add_cluster_node, remove_cluster_node};
 use crate::cluster::migration::{
     MigrationManager, MigrationStatus, MigrationSummary, SlotOwnerFence,
 };
-use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::raft_log_db::RaftLogDB;
+use crate::cluster::reconciler::{ReconcileCtx, reconcile_loop, schedule_rebalance};
 use crate::cluster::route::{
     MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState, map_raft_read_err_for_slot,
     map_raft_write_err_for_slot,
 };
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcServer};
-use crate::cluster::rpc_router::build_rpc_router;
+use crate::cluster::rpc_router::{RpcRouterCtx, build_rpc_router};
 use crate::cluster::snapshot_transfer::SnapshotReceiver;
-use crate::cluster::sync::{SyncCtx, leader_sync_loop, propose_meta_via_leader};
+use crate::cluster::sync::{SyncCtx, heartbeat_loop, leader_sync_loop, propose_meta_via_leader};
 use crate::cluster::types::{
     ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
-    data_group_id,
 };
 use crate::common::{ClusterConfig, Error, Result};
 use crate::pubsub::PubSubHub;
@@ -45,22 +43,24 @@ pub(crate) type ClusterRaft = openraft::Raft<ClusterTypeConfig, GroupStateMachin
 
 struct NodeRuntime {
     rpc_server: RpcServer,
-    append_workers: Arc<AppendWorkerPool>,
     shutdown_tx: watch::Sender<bool>,
     heartbeat_task: JoinHandle<()>,
     leader_sync_task: JoinHandle<()>,
+    reconcile_task: JoinHandle<()>,
 }
 
 /// 单节点 MultiRaft 集群核心实例 (`MetaRaft` + `N` 个 `DataGroup` + `RaftLogDB` + `RpcTransport`).
 pub struct ClusterNode {
     node_id: NodeId,
     data_group_count: u16,
+    replication_factor: u16,
+    meta_voter_cap: u16,
     client_addr: String,
     raft_addr: SocketAddr,
     data_db: Arc<DataDB>,
     log_db: Arc<RaftLogDB>,
     route_store: RouteStore,
-    groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
+    registry: Arc<GroupRegistry>,
     rpc_pool: Arc<RpcClientPool>,
     batcher: AppendBatcher,
     pubsub: Arc<PubSubHub>,
@@ -120,20 +120,29 @@ impl ClusterNode {
             init_cluster_infra(cfg, &data_db, snapshot_logs)?;
         let slot_fence = Arc::new(SlotOwnerFence::new());
         let snap_receiver = Arc::new(SnapshotReceiver::new(snap_dir.join("recv")));
-        let gctx = GroupSpawnCtx {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let reg_cfg = GroupRegistryConfig {
             node_id,
-            data_group_count: cfg.data_group_count,
             raft_cfg,
-            data_db: &data_db,
-            log_db: &log_db,
-            route_store: &route_store,
-            slot_fence: &slot_fence,
-            rpc_pool: &rpc_pool,
-            batcher: &batcher,
-            snap_dir: &snap_dir,
-            snap_receiver: &snap_receiver,
+            data_db: Arc::clone(&data_db),
+            log_db: Arc::clone(&log_db),
+            route_store: route_store.clone(),
+            slot_fence,
+            rpc_pool: Arc::clone(&rpc_pool),
+            batcher: batcher.clone(),
+            snap_dir: snap_dir.clone(),
+            snap_receiver: Arc::clone(&snap_receiver),
         };
-        let groups = Arc::new(spawn_all_groups(gctx).await?);
+        let registry =
+            Arc::new(GroupRegistry::start_meta_only(reg_cfg, shutdown_rx.clone()).await?);
+        mount_initial_groups(
+            &registry,
+            &route_store,
+            node_id,
+            cfg.data_group_count,
+            cfg.join,
+        )
+        .await?;
         let initial_peers = Arc::new(SyncRwLock::new(Vec::new()));
         let (migration, rt) = start_node_services(
             cfg,
@@ -142,21 +151,25 @@ impl ClusterNode {
             snap_dir,
             &snap_receiver,
             &route_store,
-            &groups,
+            &registry,
             &rpc_pool,
             &initial_peers,
             &pubsub,
+            shutdown_tx,
+            shutdown_rx,
         )
         .await?;
         Ok(Self {
             node_id,
             data_group_count: cfg.data_group_count,
+            replication_factor: cfg.replication_factor,
+            meta_voter_cap: cfg.meta_voter_cap,
             client_addr,
             raft_addr: rt.rpc_server.local_addr(),
             data_db,
             log_db,
             route_store,
-            groups,
+            registry,
             rpc_pool,
             batcher,
             pubsub,
@@ -178,7 +191,7 @@ impl ClusterNode {
             .into_iter()
             .map(|ep| (ep.node_id, BasicNode::new(ep.raft_addr)))
             .collect();
-        for raft in self.groups.values() {
+        for raft in self.registry.snapshot().values() {
             if !raft.is_initialized().await.map_err(raft_err)? {
                 let _ = raft.initialize(raft_nodes.clone()).await;
             }
@@ -193,7 +206,7 @@ impl ClusterNode {
         for ep in &peers {
             raft_nodes.insert(ep.node_id, BasicNode::new(ep.raft_addr.clone()));
         }
-        for (&gid, raft) in self.groups.iter() {
+        for (&gid, raft) in self.registry.snapshot().iter() {
             if !raft.is_initialized().await.map_err(raft_err)? {
                 raft.initialize(raft_nodes.clone())
                     .await
@@ -229,7 +242,7 @@ impl ClusterNode {
     pub async fn propose_meta(&self, cmd: MetaCommand) -> Result<u64> {
         propose_meta_via_leader(
             self.node_id,
-            &self.groups,
+            &self.registry,
             &self.route_store,
             &self.rpc_pool,
             cmd,
@@ -250,8 +263,8 @@ impl ClusterNode {
 
     pub async fn propose_data_batch(&self, group_id: GroupId, batch: StorageBatch) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         raft.client_write(RaftPayload::DataBatch(batch.encode()))
             .await
@@ -300,8 +313,8 @@ impl ClusterNode {
             }
         }
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         raft.client_write(RaftPayload::DataBatch(batch.encode()))
             .await
@@ -340,8 +353,8 @@ impl ClusterNode {
     /// 写路径零跳转快速校验: 确认本地已作为已提交 Leader 应用本任期日志.
     pub fn ensure_write_leader_ready(&self, slot: u16, group_id: GroupId) -> Result<bool> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let m = raft.metrics().borrow_watched().clone();
         if m.state != RaftServerState::Leader || m.current_leader != Some(self.node_id) {
@@ -365,15 +378,15 @@ impl ClusterNode {
     /// 基于 `OpenRaft 0.10.2` `LeaseRead` 优先并允许在租约缺失/过期时回退 `ReadIndex` 广播心跳.
     pub async fn ensure_linearizable_read(&self, group_id: GroupId) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let linearizer = raft
             .get_local_read_linearizer(lease_or_read_index_option())
             .await
             .map_err(raft_err)?;
         linearizer
-            .try_await_ready(raft, Some(Duration::from_secs(3)))
+            .try_await_ready(&raft, Some(Duration::from_secs(3)))
             .await
             .map_err(raft_err)?
             .map_err(|_| Error::Cluster("linearizable read timeout".into()))?;
@@ -387,8 +400,8 @@ impl ClusterNode {
         group_id: GroupId,
     ) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let linearizer = raft
             .get_local_read_linearizer(lease_or_read_index_option())
@@ -397,7 +410,7 @@ impl ClusterNode {
                 map_raft_read_err_for_slot(&self.route_store, self.node_id, slot, err)
             })?;
         linearizer
-            .try_await_ready(raft, Some(Duration::from_secs(3)))
+            .try_await_ready(&raft, Some(Duration::from_secs(3)))
             .await
             .map_err(raft_err)?
             .map_err(|_| Error::TryAgain("linearizable read timeout".into()))?;
@@ -406,8 +419,8 @@ impl ClusterNode {
 
     pub async fn trigger_snapshot(&self, group_id: GroupId) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.trigger().snapshot().await.map_err(raft_err)
     }
@@ -452,13 +465,13 @@ impl ClusterNode {
     }
 
     pub fn group_current_leader(&self, group_id: GroupId) -> Option<NodeId> {
-        let raft = self.groups.get(&group_id)?;
+        let raft = self.registry.get(group_id)?;
         raft.metrics().borrow_watched().current_leader
     }
 
     /// 查询本地是否承载指定共识组及其当前实时 Leader (`None` = 未承载该组).
     pub fn group_live_leader(&self, group_id: GroupId) -> Option<Option<NodeId>> {
-        let raft = self.groups.get(&group_id)?;
+        let raft = self.registry.get(group_id)?;
         Some(raft.metrics().borrow_watched().current_leader)
     }
 
@@ -483,12 +496,82 @@ impl ClusterNode {
         Arc::clone(&self.route_store.load())
     }
 
+    pub async fn add_node(&self, ep: NodeEndpoint) -> Result<()> {
+        let mctx = MetaMembershipCtx {
+            node_id: self.node_id,
+            meta_voter_cap: self.meta_voter_cap,
+            registry: &self.registry,
+            route_store: &self.route_store,
+            rpc_pool: &self.rpc_pool,
+        };
+        add_cluster_node(&mctx, ep).await
+    }
+
+    pub async fn remove_node(&self, node_id: NodeId) -> Result<()> {
+        let mctx = MetaMembershipCtx {
+            node_id: self.node_id,
+            meta_voter_cap: self.meta_voter_cap,
+            registry: &self.registry,
+            route_store: &self.route_store,
+            rpc_pool: &self.rpc_pool,
+        };
+        remove_cluster_node(&mctx, node_id).await
+    }
+
+    pub fn replication_factor(&self) -> u16 {
+        self.replication_factor
+    }
+
+    pub fn mounted_group_ids(&self) -> Vec<GroupId> {
+        self.registry.group_ids()
+    }
+
+    pub fn meta_voter_ids(&self) -> Vec<NodeId> {
+        let Some(meta) = self.registry.get(META_GROUP_ID) else {
+            return Vec::new();
+        };
+        let m = meta.metrics().borrow_watched().clone();
+        m.membership_config.membership().voter_ids().collect()
+    }
+
+    pub fn meta_learner_ids(&self) -> Vec<NodeId> {
+        let Some(meta) = self.registry.get(META_GROUP_ID) else {
+            return Vec::new();
+        };
+        let m = meta.metrics().borrow_watched().clone();
+        m.membership_config
+            .membership()
+            .non_write_voter_ids()
+            .collect()
+    }
+
+    pub async fn rebalance(&self, drain_node: Option<NodeId>) -> Result<usize> {
+        schedule_rebalance(
+            self.node_id,
+            self.replication_factor,
+            &self.registry,
+            &self.route_store,
+            &self.rpc_pool,
+            drain_node,
+        )
+        .await
+    }
+
+    pub fn pending_membership_changes(&self) -> usize {
+        self.route_store
+            .load()
+            .groups
+            .values()
+            .filter(|g| g.pending_change.is_some())
+            .count()
+    }
+
     pub fn batcher_stats(&self) -> (u64, u64) {
         self.batcher.stats()
     }
 
     pub fn group_role(&self, group_id: GroupId) -> GroupRole {
-        let Some(raft) = self.groups.get(&group_id) else {
+        let Some(raft) = self.registry.get(group_id) else {
             return GroupRole::Stopped;
         };
         let m = raft.metrics().borrow_watched().clone();
@@ -501,7 +584,7 @@ impl ClusterNode {
     }
 
     pub async fn wait_group_leader(&self, group_id: GroupId, timeout: Duration) -> Option<NodeId> {
-        let raft = self.groups.get(&group_id)?;
+        let raft = self.registry.get(group_id)?;
         let res = raft
             .wait(Some(timeout))
             .metrics(|m| m.current_leader.is_some(), "wait leader")
@@ -517,8 +600,8 @@ impl ClusterNode {
         target: NodeId,
     ) -> Result<()> {
         let raft = self
-            .groups
-            .get(&group_id)
+            .registry
+            .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.trigger()
             .transfer_leader(target)
@@ -535,7 +618,7 @@ impl ClusterNode {
             self.node_id,
             self.data_group_count,
             true,
-            &self.groups,
+            &self.registry,
             &self.route_store,
             &self.rpc_pool,
             &self.initial_peers,
@@ -549,12 +632,10 @@ impl ClusterNode {
         };
         let _ = rt.shutdown_tx.send(true);
         self.rpc_pool.shutdown();
-        for raft in self.groups.values() {
-            let _ = raft.shutdown().await;
-        }
-        rt.append_workers.shutdown().await;
+        self.registry.shutdown_all().await?;
         let _ = rt.heartbeat_task.await;
         let _ = rt.leader_sync_task.await;
+        let _ = rt.reconcile_task.await;
         rt.rpc_server.shutdown().await;
         let log_db = Arc::clone(&self.log_db);
         tokio::task::spawn_blocking(move || log_db.flush())
@@ -572,62 +653,6 @@ pub(crate) fn lease_or_read_index_option() -> LinearizerOption {
     LinearizerOption::new(None, true).with_wait_timeout(Duration::from_secs(2))
 }
 
-fn build_raft_config(cfg: &ClusterConfig, snapshot_logs: u64) -> Result<Arc<Config>> {
-    let raw = Config {
-        heartbeat_interval: cfg.heartbeat_interval_ms,
-        enable_heartbeat: false,
-        election_timeout_min: cfg.election_timeout_min_ms,
-        election_timeout_max: cfg.election_timeout_max_ms,
-        enable_pre_vote: Some(true),
-        enable_local_lease_read: Some(true),
-        snapshot_policy: SnapshotPolicy::LogsSinceLast(snapshot_logs),
-        max_in_snapshot_log_to_keep: 64,
-        ..Default::default()
-    };
-    raw.validate()
-        .map(Arc::new)
-        .map_err(|e| Error::Config(format!("invalid openraft config: {e}")))
-}
-
-async fn spawn_raft_group(
-    node_id: NodeId,
-    group_id: GroupId,
-    raft_cfg: Arc<Config>,
-    log_db: &Arc<RaftLogDB>,
-    rpc_pool: &Arc<RpcClientPool>,
-    batcher: &AppendBatcher,
-    sm: GroupStateMachine,
-) -> Result<ClusterRaft> {
-    let log_store = log_db.group_log_store(group_id);
-    let network = GroupNetworkFactory::new(group_id, Arc::clone(rpc_pool), batcher.clone());
-    openraft::Raft::new(node_id, raft_cfg, network, log_store, sm)
-        .await
-        .map_err(raft_err)
-}
-
-async fn heartbeat_loop(
-    groups: Arc<FxHashMap<GroupId, ClusterRaft>>,
-    interval: Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = ticker.tick() => {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = async {
-                        for raft in groups.values() {
-                            let _ = raft.trigger().heartbeat().await;
-                        }
-                    } => {}
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn start_node_services(
     cfg: &ClusterConfig,
@@ -636,10 +661,12 @@ async fn start_node_services(
     snap_dir: PathBuf,
     snap_receiver: &Arc<SnapshotReceiver>,
     route_store: &RouteStore,
-    groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
+    registry: &Arc<GroupRegistry>,
     rpc_pool: &Arc<RpcClientPool>,
     initial_peers: &Arc<SyncRwLock<Vec<NodeEndpoint>>>,
     pubsub: &Arc<PubSubHub>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(Arc<MigrationManager>, NodeRuntime)> {
     let migration = Arc::new(MigrationManager::new(
         u64::from(cfg.node_id),
@@ -647,14 +674,14 @@ async fn start_node_services(
         snap_dir,
         Arc::clone(snap_receiver),
         route_store.clone(),
-        Arc::clone(groups),
+        Arc::clone(registry),
         Arc::clone(rpc_pool),
     ));
     let sync_ctx = SyncCtx::new(
         u64::from(cfg.node_id),
         cfg.data_group_count,
         cfg.auto_balance_leaders,
-        groups,
+        registry,
         route_store,
         rpc_pool,
         initial_peers,
@@ -662,137 +689,62 @@ async fn start_node_services(
     let rt = start_runtime(
         raft_bind_addr,
         cfg.heartbeat_interval_ms,
+        cfg.meta_voter_cap,
         sync_ctx,
         pubsub,
         &migration,
         snap_receiver,
+        shutdown_tx,
+        shutdown_rx,
     )
     .await?;
     Ok((migration, rt))
 }
 
-type ClusterInfra = (
-    Arc<RaftLogDB>,
-    RouteStore,
-    Arc<RpcClientPool>,
-    AppendBatcher,
-    PathBuf,
-    Arc<openraft::Config>,
-);
-
-fn init_cluster_infra(
-    cfg: &ClusterConfig,
-    data_db: &DataDB,
-    snapshot_logs: u64,
-) -> Result<ClusterInfra> {
-    let log_db = Arc::new(RaftLogDB::open(
-        &cfg.raft_log_dir,
-        cfg,
-        Some(Arc::clone(data_db.table_cache())),
-    )?);
-    let route_store = RouteStore::new(RouteSnapshot::new_empty());
-    let rpc_pool = Arc::new(RpcClientPool::new(
-        Duration::from_millis(cfg.rpc_connect_timeout_ms),
-        Duration::from_millis(cfg.rpc_request_timeout_ms),
-    ));
-    let batcher = AppendBatcher::spawn(Arc::clone(&rpc_pool));
-    let snap_dir = PathBuf::from(&cfg.raft_log_dir).join("snapshots");
-    let raft_cfg = build_raft_config(cfg, snapshot_logs)?;
-    Ok((log_db, route_store, rpc_pool, batcher, snap_dir, raft_cfg))
-}
-
-struct GroupSpawnCtx<'a> {
-    node_id: NodeId,
-    data_group_count: u16,
-    raft_cfg: Arc<openraft::Config>,
-    data_db: &'a Arc<DataDB>,
-    log_db: &'a Arc<RaftLogDB>,
-    route_store: &'a RouteStore,
-    slot_fence: &'a Arc<SlotOwnerFence>,
-    rpc_pool: &'a Arc<RpcClientPool>,
-    batcher: &'a AppendBatcher,
-    snap_dir: &'a Path,
-    snap_receiver: &'a Arc<SnapshotReceiver>,
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn start_runtime(
     raft_bind_addr: &str,
     heartbeat_interval_ms: u64,
+    meta_voter_cap: u16,
     sync_ctx: SyncCtx,
     pubsub: &Arc<PubSubHub>,
     migration: &Arc<MigrationManager>,
     snap_receiver: &Arc<SnapshotReceiver>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<NodeRuntime> {
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
-    let handler = build_rpc_router(
-        &sync_ctx.groups,
-        &append_workers,
-        pubsub,
-        &sync_ctx.route_store,
-        migration,
-        snap_receiver,
-    );
+    let handler = build_rpc_router(RpcRouterCtx {
+        node_id: sync_ctx.node_id,
+        meta_voter_cap,
+        registry: Arc::clone(&sync_ctx.registry),
+        append_workers: Arc::clone(sync_ctx.registry.append_workers()),
+        pubsub: Arc::clone(pubsub),
+        route_store: sync_ctx.route_store.clone(),
+        rpc_pool: Arc::clone(&sync_ctx.rpc_pool),
+        migration: Arc::clone(migration),
+        snap_receiver: Arc::clone(snap_receiver),
+    });
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
     let heartbeat_task = tokio::spawn(heartbeat_loop(
-        Arc::clone(&sync_ctx.groups),
+        Arc::clone(&sync_ctx.registry),
         Duration::from_millis(heartbeat_interval_ms),
         shutdown_rx.clone(),
     ));
+    let reconcile_ctx = ReconcileCtx {
+        node_id: sync_ctx.node_id,
+        registry: Arc::clone(&sync_ctx.registry),
+        route_store: sync_ctx.route_store.clone(),
+        rpc_pool: Arc::clone(&sync_ctx.rpc_pool),
+    };
+    let reconcile_task = tokio::spawn(reconcile_loop(reconcile_ctx, shutdown_rx.clone()));
     let leader_sync_task = tokio::spawn(leader_sync_loop(sync_ctx, shutdown_rx));
     Ok(NodeRuntime {
         rpc_server,
-        append_workers,
         shutdown_tx,
         heartbeat_task,
         leader_sync_task,
+        reconcile_task,
     })
-}
-
-async fn spawn_all_groups(ctx: GroupSpawnCtx<'_>) -> Result<FxHashMap<GroupId, ClusterRaft>> {
-    let mut groups_map = FxHashMap::default();
-    let meta_sm = MetaStateMachine::open(
-        Arc::clone(ctx.data_db),
-        ctx.route_store.clone(),
-        Arc::clone(ctx.slot_fence),
-    )?;
-    let meta_raft = spawn_raft_group(
-        ctx.node_id,
-        META_GROUP_ID,
-        Arc::clone(&ctx.raft_cfg),
-        ctx.log_db,
-        ctx.rpc_pool,
-        ctx.batcher,
-        GroupStateMachine::Meta(meta_sm),
-    )
-    .await?;
-    groups_map.insert(META_GROUP_ID, meta_raft);
-
-    for idx in 0..ctx.data_group_count {
-        let gid = data_group_id(idx);
-        let data_sm = DataStateMachine::open(
-            ctx.node_id,
-            gid,
-            Arc::clone(ctx.data_db),
-            ctx.route_store.clone(),
-            Arc::clone(ctx.slot_fence),
-            ctx.snap_dir.to_path_buf(),
-            Arc::clone(ctx.snap_receiver),
-            Arc::clone(ctx.rpc_pool),
-        )?;
-        let data_raft = spawn_raft_group(
-            ctx.node_id,
-            gid,
-            Arc::clone(&ctx.raft_cfg),
-            ctx.log_db,
-            ctx.rpc_pool,
-            ctx.batcher,
-            GroupStateMachine::Data(data_sm),
-        )
-        .await?;
-        groups_map.insert(gid, data_raft);
-    }
-    Ok(groups_map)
 }
 
 fn raft_err(err: impl std::fmt::Display) -> Error {

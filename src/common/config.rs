@@ -121,6 +121,9 @@ pub struct ClusterConfig {
     pub snapshot_logs_threshold: u64,
     pub auto_balance_leaders: bool,
     pub bootstrap: bool,
+    pub join: bool,
+    pub replication_factor: u16,
+    pub meta_voter_cap: u16,
     pub peers: Vec<ClusterPeerConfig>,
 }
 
@@ -194,6 +197,9 @@ impl Default for ClusterConfig {
             snapshot_logs_threshold: 10_000,
             auto_balance_leaders: true,
             bootstrap: false,
+            join: false,
+            replication_factor: 3,
+            meta_voter_cap: 3,
             peers: Vec::new(),
         }
     }
@@ -324,6 +330,11 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     }
     if cl.snapshot_logs_threshold == 0 {
         return Err(cfg_err("cluster.snapshot_logs_threshold must be >= 1"));
+    }
+    if cl.replication_factor == 0 || cl.meta_voter_cap == 0 {
+        return Err(cfg_err(
+            "cluster.replication_factor and cluster.meta_voter_cap must be >= 1",
+        ));
     }
     if cl.raft_bind.trim().is_empty() {
         return Err(cfg_err("cluster.raft_bind must not be empty"));

@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::cluster::route::MetaCommand;
+use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
 use crate::cluster::snapshot_transfer::SnapshotTransferHeader;
 use crate::cluster::types::{
     AppendReply, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId, NodeEndpoint,
@@ -82,6 +82,8 @@ pub(crate) enum RpcRequest {
         payload: Vec<u8>,
     },
     ProposeMeta(MetaCommand),
+    AddNode(NodeEndpoint),
+    RemoveNode(NodeId),
     ExportSlotRange {
         group_id: GroupId,
         target_group: GroupId,
@@ -124,6 +126,8 @@ pub(crate) enum RpcResponse {
     TransferLeader(std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, String>),
     PubSubAck(usize),
     ProposeMeta(std::result::Result<u64, String>),
+    AddNode(std::result::Result<(), String>),
+    RemoveNode(std::result::Result<(), String>),
     ExportSlotRange(std::result::Result<StagedMigrationManifest, String>),
     InstallMigratedSlot(std::result::Result<(), String>),
     FetchMigrationSst(std::result::Result<(), String>),
@@ -143,9 +147,50 @@ struct PeerChannel {
     tx: mpsc::Sender<PeerCmd>,
 }
 
+#[derive(Clone)]
+struct PeerResolver {
+    route_store: RouteStore,
+    fallback_peers: Arc<RwLock<FxHashMap<NodeId, String>>>,
+}
+
+impl PeerResolver {
+    fn new(route_store: RouteStore) -> Self {
+        Self {
+            route_store,
+            fallback_peers: Arc::new(RwLock::new(FxHashMap::default())),
+        }
+    }
+
+    fn resolve_addr(&self, target: NodeId) -> Option<String> {
+        let snap = self.route_store.load();
+        if snap.version > 0 {
+            return snap.nodes.get(&target).map(|ep| ep.raft_addr.clone());
+        }
+        self.fallback_peers.read().get(&target).cloned()
+    }
+
+    fn peer_ids_except(&self, self_id: NodeId) -> Vec<NodeId> {
+        let snap = self.route_store.load();
+        if snap.version > 0 {
+            return snap
+                .nodes
+                .keys()
+                .copied()
+                .filter(|&id| id != self_id)
+                .collect();
+        }
+        self.fallback_peers
+            .read()
+            .keys()
+            .copied()
+            .filter(|&id| id != self_id)
+            .collect()
+    }
+}
+
 /// 通道隔离的节点间二进制 RPC 客户端连接池.
 pub(crate) struct RpcClientPool {
-    peers: Arc<RwLock<FxHashMap<NodeId, String>>>,
+    resolver: PeerResolver,
     conns: Mutex<FxHashMap<(NodeId, ChannelKind), Arc<PeerChannel>>>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -153,10 +198,23 @@ pub(crate) struct RpcClientPool {
 }
 
 impl RpcClientPool {
+    #[allow(dead_code)]
     pub(crate) fn new(connect_timeout: Duration, request_timeout: Duration) -> Self {
+        Self::with_route_store(
+            RouteStore::new(RouteSnapshot::new_empty()),
+            connect_timeout,
+            request_timeout,
+        )
+    }
+
+    pub(crate) fn with_route_store(
+        route_store: RouteStore,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
-            peers: Arc::new(RwLock::new(FxHashMap::default())),
+            resolver: PeerResolver::new(route_store),
             conns: Mutex::new(FxHashMap::default()),
             connect_timeout,
             request_timeout,
@@ -165,19 +223,30 @@ impl RpcClientPool {
     }
 
     pub(crate) fn register_peers(&self, endpoints: &[NodeEndpoint]) {
-        let mut guard = self.peers.write();
+        let mut guard = self.resolver.fallback_peers.write();
         for ep in endpoints {
             guard.insert(ep.node_id, ep.raft_addr.clone());
         }
     }
 
     pub(crate) fn peer_ids_except(&self, self_id: NodeId) -> Vec<NodeId> {
-        self.peers
-            .read()
-            .keys()
-            .copied()
-            .filter(|&id| id != self_id)
-            .collect()
+        self.resolver.peer_ids_except(self_id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn evict_peer(&self, target: NodeId) {
+        self.resolver.fallback_peers.write().remove(&target);
+        self.conns.lock().retain(|&(nid, _), _| nid != target);
+    }
+
+    pub(crate) fn evict_stale_peers(&self) {
+        let snap = self.resolver.route_store.load();
+        if snap.version == 0 {
+            return;
+        }
+        self.conns
+            .lock()
+            .retain(|&(nid, _), _| snap.nodes.contains_key(&nid));
     }
 
     pub(crate) async fn call(
@@ -215,11 +284,11 @@ impl RpcClientPool {
         let (tx, rx) = mpsc::channel(1024);
         let ch = Arc::new(PeerChannel { tx });
         guard.insert((target, kind), Arc::clone(&ch));
-        let peers = Arc::clone(&self.peers);
+        let resolver = self.resolver.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let connect_to = self.connect_timeout;
         tokio::spawn(async move {
-            peer_io_loop(target, peers, connect_to, rx, &mut shutdown_rx).await;
+            peer_io_loop(target, resolver, connect_to, rx, &mut shutdown_rx).await;
         });
         ch
     }
@@ -239,11 +308,11 @@ struct ActiveConn {
 
 async fn establish_conn(
     target: NodeId,
-    peers: &Arc<RwLock<FxHashMap<NodeId, String>>>,
+    resolver: &PeerResolver,
     connect_timeout: Duration,
     pending: &PendingMap,
 ) -> Result<ActiveConn> {
-    let stream = connect_peer(target, peers, connect_timeout).await?;
+    let stream = connect_peer(target, resolver, connect_timeout).await?;
     let (reader, writer) = stream.into_split();
     let (err_tx, err_rx) = oneshot::channel();
     let p = Arc::clone(pending);
@@ -300,7 +369,7 @@ async fn write_cmd_on_conn(
 
 async fn peer_io_loop(
     target: NodeId,
-    peers: Arc<RwLock<FxHashMap<NodeId, String>>>,
+    resolver: PeerResolver,
     connect_timeout: Duration,
     mut rx: mpsc::Receiver<PeerCmd>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -318,7 +387,8 @@ async fn peer_io_loop(
                     None => break,
                 },
             };
-            conn = open_peer_conn(target, &peers, connect_timeout, &pending, cmd, &next_id).await;
+            conn =
+                open_peer_conn(target, &resolver, connect_timeout, &pending, cmd, &next_id).await;
             continue;
         };
 
@@ -342,13 +412,13 @@ async fn peer_io_loop(
 
 async fn open_peer_conn(
     target: NodeId,
-    peers: &Arc<RwLock<FxHashMap<NodeId, String>>>,
+    resolver: &PeerResolver,
     connect_timeout: Duration,
     pending: &PendingMap,
     cmd: PeerCmd,
     next_id: &AtomicU64,
 ) -> Option<ActiveConn> {
-    match establish_conn(target, peers, connect_timeout, pending).await {
+    match establish_conn(target, resolver, connect_timeout, pending).await {
         Ok(mut c) => {
             if write_cmd_on_conn(&mut c, cmd, next_id, pending).await {
                 Some(c)
@@ -366,13 +436,11 @@ async fn open_peer_conn(
 
 async fn connect_peer(
     target: NodeId,
-    peers: &Arc<RwLock<FxHashMap<NodeId, String>>>,
+    resolver: &PeerResolver,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let addr = peers
-        .read()
-        .get(&target)
-        .cloned()
+    let addr = resolver
+        .resolve_addr(target)
         .ok_or_else(|| Error::Cluster(format!("unknown peer node {target}")))?;
     let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
         .await
@@ -573,6 +641,96 @@ mod tests {
         for t in tasks {
             t.await.expect("task join");
         }
+        pool.shutdown();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rpc_pool_resolves_from_route_store_and_evicts_removed_peer() {
+        let server = RpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(|req| {
+                Box::pin(async move {
+                    match req {
+                        RpcRequest::PubSubBroadcast { .. } => RpcResponse::PubSubAck(1),
+                        _ => RpcResponse::Err("unexpected".into()),
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("start rpc server");
+        let addr2 = server.local_addr().to_string();
+
+        let route_store = RouteStore::new(RouteSnapshot::new_empty());
+        let pool = RpcClientPool::with_route_store(
+            route_store.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        pool.register_peers(&[NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:6379".into(),
+            raft_addr: "127.0.0.1:16379".into(),
+        }]);
+        assert_eq!(pool.peer_ids_except(99), vec![1]);
+
+        let mut snap = RouteSnapshot::new_empty();
+        snap.version = 1;
+        snap.nodes.insert(
+            2,
+            NodeEndpoint {
+                node_id: 2,
+                client_addr: "127.0.0.1:6380".into(),
+                raft_addr: addr2,
+            },
+        );
+        snap.nodes.insert(
+            3,
+            NodeEndpoint {
+                node_id: 3,
+                client_addr: "127.0.0.1:6381".into(),
+                raft_addr: "127.0.0.1:16381".into(),
+            },
+        );
+        route_store.publish(snap.clone());
+
+        let mut peers = pool.peer_ids_except(99);
+        peers.sort_unstable();
+        assert_eq!(peers, vec![2, 3]);
+
+        let resp = pool
+            .call(
+                2,
+                ChannelKind::Replication,
+                &RpcRequest::PubSubBroadcast {
+                    channel: b"ch".to_vec(),
+                    payload: b"hi".to_vec(),
+                },
+            )
+            .await
+            .expect("route store peer 2 call must succeed");
+        assert!(matches!(resp, RpcResponse::PubSubAck(1)));
+
+        snap.version = 2;
+        snap.nodes.remove(&2);
+        route_store.publish(snap);
+        pool.evict_stale_peers();
+
+        assert_eq!(pool.peer_ids_except(99), vec![3]);
+        assert!(
+            pool.call(
+                2,
+                ChannelKind::Replication,
+                &RpcRequest::PubSubBroadcast {
+                    channel: b"ch".to_vec(),
+                    payload: b"hi".to_vec(),
+                },
+            )
+            .await
+            .is_err()
+        );
+
         pool.shutdown();
         server.shutdown().await;
     }

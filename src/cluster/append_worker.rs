@@ -24,26 +24,56 @@ struct AppendItem {
 /// 为每个共识组维护有序 `stream_append` 流水线消费者的工作池.
 pub(crate) struct AppendWorkerPool {
     senders: RwLock<FxHashMap<GroupId, mpsc::Sender<AppendItem>>>,
-    tasks: AsyncMutex<Vec<JoinHandle<()>>>,
+    tasks: AsyncMutex<FxHashMap<GroupId, JoinHandle<()>>>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl AppendWorkerPool {
+    pub(crate) fn new(shutdown_rx: watch::Receiver<bool>) -> Self {
+        Self {
+            senders: RwLock::new(FxHashMap::default()),
+            tasks: AsyncMutex::new(FxHashMap::default()),
+            shutdown_rx,
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn start(
         groups: &FxHashMap<GroupId, ClusterRaft>,
         shutdown_rx: &watch::Receiver<bool>,
     ) -> Self {
         let mut senders = FxHashMap::default();
-        let mut tasks = Vec::with_capacity(groups.len());
+        let mut tasks = FxHashMap::default();
         for (&gid, raft) in groups {
             let (tx, rx) = mpsc::channel(2048);
             senders.insert(gid, tx);
             let r = raft.clone();
             let srx = shutdown_rx.clone();
-            tasks.push(tokio::spawn(run_group_worker(r, rx, srx)));
+            tasks.insert(gid, tokio::spawn(run_group_worker(r, rx, srx)));
         }
         Self {
             senders: RwLock::new(senders),
             tasks: AsyncMutex::new(tasks),
+            shutdown_rx: shutdown_rx.clone(),
+        }
+    }
+
+    pub(crate) async fn add_group(&self, gid: GroupId, raft: ClusterRaft) {
+        let mut tasks = self.tasks.lock().await;
+        if self.senders.read().contains_key(&gid) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel(2048);
+        self.senders.write().insert(gid, tx);
+        let srx = self.shutdown_rx.clone();
+        tasks.insert(gid, tokio::spawn(run_group_worker(raft, rx, srx)));
+    }
+
+    pub(crate) async fn remove_group(&self, gid: GroupId) {
+        self.senders.write().remove(&gid);
+        let handle = self.tasks.lock().await.remove(&gid);
+        if let Some(t) = handle {
+            let _ = t.await;
         }
     }
 
@@ -77,7 +107,7 @@ impl AppendWorkerPool {
 
     pub(crate) async fn shutdown(&self) {
         self.senders.write().clear();
-        let tasks: Vec<JoinHandle<()>> = self.tasks.lock().await.drain(..).collect();
+        let tasks: Vec<JoinHandle<()>> = self.tasks.lock().await.drain().map(|(_, t)| t).collect();
         for t in tasks {
             let _ = t.await;
         }

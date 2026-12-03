@@ -3,11 +3,14 @@
 mod append_worker;
 mod batcher;
 mod data_sm;
+mod group_registry;
+mod membership;
 mod meta_sm;
 mod migration;
 mod network;
 mod node;
 mod raft_log_db;
+mod reconciler;
 mod route;
 mod rpc;
 mod rpc_router;
@@ -16,6 +19,10 @@ mod snapshot_transfer;
 mod sync;
 mod types;
 
+#[cfg(test)]
+mod membership_tests;
+#[cfg(test)]
+mod reconciler_tests;
 #[cfg(test)]
 mod tests;
 
