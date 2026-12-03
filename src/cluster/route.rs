@@ -91,6 +91,22 @@ impl RouteSnapshot {
         }
     }
 
+    pub(crate) fn from_peers_uniform(
+        peers: &[NodeEndpoint],
+        data_group_count: u16,
+        clear_leaders: bool,
+    ) -> Self {
+        let nodes: BTreeMap<NodeId, NodeEndpoint> =
+            peers.iter().cloned().map(|ep| (ep.node_id, ep)).collect();
+        let mut snap = Self::new_uniform(nodes, data_group_count);
+        if clear_leaders {
+            for g in snap.groups.values_mut() {
+                g.leader = None;
+            }
+        }
+        snap
+    }
+
     pub fn slot_entry(&self, slot: u16) -> Option<&SlotEntry> {
         self.slots.get(slot as usize)
     }
@@ -418,6 +434,66 @@ impl RouteStore {
     }
 }
 
+pub(crate) fn map_raft_write_err_for_slot(
+    route_store: &RouteStore,
+    local_node: NodeId,
+    slot: u16,
+    err: openraft::error::RaftError<
+        crate::cluster::types::ClusterTypeConfig,
+        openraft::error::ClientWriteError<crate::cluster::types::ClusterTypeConfig>,
+    >,
+) -> Error {
+    if let openraft::error::RaftError::APIError(
+        openraft::error::ClientWriteError::ForwardToLeader(fwd),
+    ) = err
+    {
+        return forward_to_slot_err(route_store, local_node, slot, &fwd);
+    }
+    Error::Cluster(err.to_string())
+}
+
+pub(crate) fn map_raft_read_err_for_slot(
+    route_store: &RouteStore,
+    local_node: NodeId,
+    slot: u16,
+    err: openraft::error::RaftError<
+        crate::cluster::types::ClusterTypeConfig,
+        openraft::error::LinearizableReadError<crate::cluster::types::ClusterTypeConfig>,
+    >,
+) -> Error {
+    use openraft::error::{LinearizableReadError, RaftError};
+    match err {
+        RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) => {
+            forward_to_slot_err(route_store, local_node, slot, &fwd)
+        }
+        RaftError::APIError(LinearizableReadError::QuorumNotEnough(e)) => {
+            Error::TryAgain(format!("slot {slot} quorum not ready: {e}"))
+        }
+        other => Error::Cluster(other.to_string()),
+    }
+}
+
+fn forward_to_slot_err(
+    route_store: &RouteStore,
+    local_node: NodeId,
+    slot: u16,
+    fwd: &openraft::error::ForwardToLeader<crate::cluster::types::ClusterTypeConfig>,
+) -> Error {
+    use openraft::error::ForwardReason;
+    match fwd.reason {
+        ForwardReason::LeadershipTransfer => {
+            Error::TryAgain(format!("slot {slot} leadership transfer in progress"))
+        }
+        ForwardReason::LeaseExpired => Error::TryAgain(format!("slot {slot} leader lease expired")),
+        ForwardReason::NotLeader => route_store.load().moved_or_tryagain(
+            local_node,
+            slot,
+            fwd.leader_id,
+            "group leader election in progress",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +640,94 @@ mod tests {
         assert!(matches!(
             snap.authorize_slot_with(2, query, |_| None, |_| false),
             Err(Error::Moved { slot: 0, ref addr }) if addr == "127.0.0.1:7001"
+        ));
+    }
+
+    #[test]
+    fn map_raft_read_err_maps_quorum_not_enough_to_try_again() {
+        use openraft::errors::{LinearizableReadError, QuorumNotEnough, RaftError};
+        use std::collections::BTreeSet;
+
+        let store = RouteStore::new(RouteSnapshot::new_empty());
+        let err = RaftError::APIError(LinearizableReadError::QuorumNotEnough(QuorumNotEnough {
+            cluster: "[{1, 2, 3}]".into(),
+            got: BTreeSet::from([2]),
+        }));
+        let mapped = map_raft_read_err_for_slot(&store, 2, 42, err);
+        assert!(matches!(mapped, Error::TryAgain(_)));
+    }
+
+    #[test]
+    fn map_raft_forward_reason_distinguishes_transfer_and_not_leader() {
+        use openraft::error::{
+            ClientWriteError, ForwardReason, ForwardToLeader, LinearizableReadError, RaftError,
+        };
+
+        let mut nodes = BTreeMap::new();
+        for id in 1..=2 {
+            nodes.insert(
+                id,
+                NodeEndpoint {
+                    node_id: id,
+                    client_addr: format!("127.0.0.1:{}", 7000 + id),
+                    raft_addr: format!("127.0.0.1:{}", 17000 + id),
+                },
+            );
+        }
+        let store = RouteStore::new(RouteSnapshot::new_uniform(nodes, 1));
+
+        let transfer_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::LeadershipTransfer,
+        };
+        assert!(matches!(
+            map_raft_write_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(ClientWriteError::ForwardToLeader(transfer_fwd.clone())),
+            ),
+            Error::TryAgain(_)
+        ));
+        assert!(matches!(
+            map_raft_read_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(transfer_fwd)),
+            ),
+            Error::TryAgain(_)
+        ));
+
+        let lease_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::LeaseExpired,
+        };
+        assert!(matches!(
+            map_raft_read_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(LinearizableReadError::ForwardToLeader(lease_fwd)),
+            ),
+            Error::TryAgain(_)
+        ));
+
+        let not_leader_fwd = ForwardToLeader {
+            leader_id: Some(2),
+            leader_node: None,
+            reason: ForwardReason::NotLeader,
+        };
+        assert!(matches!(
+            map_raft_write_err_for_slot(
+                &store,
+                1,
+                42,
+                RaftError::APIError(ClientWriteError::ForwardToLeader(not_leader_fwd)),
+            ),
+            Error::Moved { slot: 42, ref addr } if addr == "127.0.0.1:7002"
         ));
     }
 }
