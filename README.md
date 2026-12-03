@@ -34,7 +34,7 @@ flowchart LR
 ### 环境依赖
 
 - Rust >= 1.100 (最新稳定版)
-- 上游 `AiDb` 引擎 (开发期由 `Cargo.toml` 直接指向同级 `../aidb` 路径, 独立构建或发布前需切回 `git` 源)
+- 上游 `AiDb` 引擎 (`Cargo.toml` 固定指向 `main` 分支, 开发期由工作区根 `.cargo/config.toml` 自动 patch 到同级 `../aidb`)
 - Python >= 3.15 与 `uv` >= 0.13 (用于文档门禁, 工程看板与 `.agents/tests/` 黑盒验收)
 - 容器镜像构建另需 Docker Engine 23+ (BuildKit). 本机黑盒仍使用 `cargo build --release` 的二进制.
 
@@ -48,7 +48,7 @@ cargo test
 ### 容器
 
 ```sh
-docker build -t aikv:dev .   # 仅适用于独立 git 源; 开发期联调 ../aidb 请经 lab 执行 build aikv --local-aidb
+docker build -t aikv:dev .   # 单仓拉取 AiDb@main 构建; 联调未推送本地 ../aidb 请经 lab 执行 build aikv --local-aidb
 ```
 
 ## 文档导航
