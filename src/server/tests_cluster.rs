@@ -353,6 +353,29 @@ async fn srv_clu_02_failover_restart_and_cross_node_pubsub() {
     }
 }
 
+async fn wait_slot_state<F>(node: &AiKvServer, slot: u16, pred: F)
+where
+    F: Fn(crate::cluster::SlotState) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if node
+            .cluster_node()
+            .expect("cn")
+            .route_snapshot()
+            .slot_entry(slot)
+            .is_some_and(|e| pred(e.state))
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slot {slot} state sync timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn wait_balanced_leaders(nodes: &[AiKvServer]) -> (u16, u64, u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -585,6 +608,10 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
         .await,
         RespValue::SimpleString("OK".into())
     );
+    wait_slot_state(&nodes[s2_leader], s2, |st| {
+        matches!(st, crate::cluster::SlotState::Importing { .. })
+    })
+    .await;
     assert!(matches!(
         s2c.cmd(&[b"OBJECT", b"ENCODING", s2_key.as_bytes()]).await,
         RespValue::Error(_)
@@ -622,6 +649,10 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
         .await,
         RespValue::SimpleString("OK".into())
     );
+    wait_slot_state(&nodes[s2_leader], s2, |st| {
+        matches!(st, crate::cluster::SlotState::Migrating { .. })
+    })
+    .await;
     assert_eq!(
         s2c.cmd(&[b"ASKING"]).await,
         RespValue::SimpleString("OK".into())
@@ -663,6 +694,65 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     restarted.shutdown().await.expect("shutdown restarted");
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn srv_clu_04_inline_hotpath_and_blocking_offload() {
+    let specs = make_3node_specs(2);
+    let mut nodes = Vec::with_capacity(3);
+    for s in &specs {
+        nodes.push(AiKvServer::start(s.cfg.clone()).await.expect("start"));
+    }
+    wait_cluster_ready(&nodes).await;
+
+    let mut client = RespClient::connect(nodes[0].local_addr()).await;
+    let key = b"{hotpath_s5}:k1";
+    let slot = crate::common::key_slot(key);
+    let gid = nodes[0]
+        .cluster_node()
+        .unwrap()
+        .route_snapshot()
+        .slot_entry(slot)
+        .unwrap()
+        .group_id;
+    let leader_idx = nodes
+        .iter()
+        .position(|n| {
+            n.cluster_node()
+                .unwrap()
+                .resolved_group_leader(&n.cluster_node().unwrap().route_snapshot(), gid)
+                == Some(n.cluster_node().unwrap().node_id())
+        })
+        .expect("leader idx");
+    let mut leader_cli = RespClient::connect(nodes[leader_idx].local_addr()).await;
+    assert_eq!(
+        leader_cli
+            .cmd(&[b"SET" as &[u8], key.as_slice(), b"inline_ok"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        leader_cli.cmd(&[b"GET" as &[u8], key.as_slice()]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"inline_ok")))
+    );
+    assert!(matches!(
+        leader_cli.cmd(&[b"SCAN" as &[u8], b"0"]).await,
+        RespValue::Array(Some(_))
+    ));
+    assert!(matches!(
+        client.cmd(&[b"CLUSTER" as &[u8], b"SLOTS"]).await,
+        RespValue::Array(Some(_))
+    ));
+    assert!(matches!(
+        client.cmd(&[b"CLUSTER" as &[u8], b"NODES"]).await,
+        RespValue::BulkString(Some(_))
+    ));
+
+    drop(leader_cli);
+    drop(client);
     for s in nodes {
         s.shutdown().await.expect("shutdown");
     }

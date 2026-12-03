@@ -8,7 +8,7 @@
   - 装配节点级 `DataDB` 实例, 显式注入 `BlockCache`, `TableCache` 与 `WriteBufferManager`, 绑定 `MetaFilter` 与 `SubkeyFilter`;
   - 定义 `CfKind`, `StorageOp` 与可序列化的 `StorageBatch`, 将逻辑批量操作原子提交至 `DataDB`;
   - 定义极简同步读契约 `StoreView`, 正反向归并写缓冲 `TxOverlay` 与 `4 KiB` 稀疏脏段 `SegmentCache`;
-  - 提供按 `Slot` 区间导出外部 SST 与 `install_slot_range_from_ssts` 零重写安全安装管线.
+  - 提供按 `Slot` 区间导出外部 SST, `install_slot_range_from_ssts` 零重写安全安装与 `delete_files_in_range` 整文件卸载能力.
 - **不做什么**:
   - 不实现 Redis 命令解析与参数校验, 不管理 `RaftLogDB` 或 MultiRaft 节点生命周期, 不执行网络 RPC 或并发锁.
 

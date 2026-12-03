@@ -11,6 +11,8 @@ mod raft_log_db;
 mod route;
 mod rpc;
 mod rpc_router;
+mod slot_fence;
+mod snapshot_transfer;
 mod sync;
 mod types;
 

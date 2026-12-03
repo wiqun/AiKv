@@ -119,3 +119,87 @@ async fn clu_log_02_concurrent_cross_group_batch_append_and_cache_read() {
         assert_eq!(cold.len(), 10);
     }
 }
+
+#[tokio::test]
+async fn clu_log_03_purge_half_open_bound_u64_max_and_group_isolation() {
+    let dir = tempdir().expect("tmp3");
+    let cfg = AiKvConfig::for_testing().cluster;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+
+    let mut g1 = log_db.group_log_store(1);
+    let mut g2 = log_db.group_log_store(2);
+    let mut wb = WriteBatch::new();
+    for idx in [1u64, 5, 6, u64::MAX] {
+        let e1 = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        wb.put_cf(
+            &log_db.cf,
+            &encode_entry_key(1, idx),
+            &encode_bin(&e1).unwrap(),
+        );
+    }
+    let e2 = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), 1));
+    wb.put_cf(
+        &log_db.cf,
+        &encode_entry_key(2, 1),
+        &encode_bin(&e2).unwrap(),
+    );
+    log_db.db.write(&WriteOptions::default(), wb).unwrap();
+
+    // purge(5) 必须删除 idx=5 但保留 idx=6
+    g1.purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), 5))
+        .await
+        .expect("purge 5");
+    assert!(g1.try_get_log_entries(1..=5).await.unwrap().is_empty());
+    let got6 = g1.try_get_log_entries(6..=6).await.unwrap();
+    assert_eq!(got6.len(), 1);
+    assert_eq!(got6[0].index(), 6);
+
+    // purge(u64::MAX) 必须清理 u64::MAX 且绝不误删 group 2
+    g1.purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), u64::MAX))
+        .await
+        .expect("purge max");
+    assert!(
+        g1.try_get_log_entries(0..=u64::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(g2.try_get_log_entries(1..=1).await.unwrap().len(), 1);
+}
+
+#[test]
+fn clu_log_04_bounded_async_backpressure_does_not_deadlock_two_thread_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempdir().unwrap();
+        let cfg = AiKvConfig::for_testing().cluster;
+        let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).unwrap());
+        let mut store = log_db.group_log_store(1);
+        let mut rxs = Vec::with_capacity(512);
+        for idx in 1..=512u64 {
+            let entry = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+            let (tx, rx) = ClusterTypeConfig::oneshot();
+            store
+                .append(std::iter::once(entry), IOFlushed::signal(tx))
+                .await
+                .unwrap();
+            rxs.push(rx);
+        }
+        for rx in rxs {
+            rx.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            store
+                .get_log_state()
+                .await
+                .unwrap()
+                .last_log_id
+                .map(|l| l.index()),
+            Some(512)
+        );
+    });
+}

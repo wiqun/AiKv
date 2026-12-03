@@ -6,6 +6,7 @@ use crate::cluster::types::NodeEndpoint;
 use crate::codec::{SubkeyTag, encode_meta_key, encode_subkey};
 use crate::common::key_slot;
 use crate::storage::CfKind;
+use crate::storage::StorageOp;
 
 #[test]
 fn clu_mig_01_fence_and_cutover_self_loop_guard() {

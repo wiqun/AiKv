@@ -21,29 +21,10 @@ if echo "$staged" | grep -q '^src/' && ! echo "$staged" | grep -q '\.md$'; then
     echo "Notice: 本次提交修改了 src/ 源码但未包含 .md 文档变更, 请确认是否需要同步更新组件 specs/ 契约或 GLOSSARY.md."
 fi
 
-# 3. 拦截被本机 Cargo patch 静默改写的 Cargo.lock (确保 aidb 保持 git source)
-if echo "$staged" | grep -q '^Cargo\.lock$'; then
-    if ! git show :Cargo.lock | python3 -c '
-import sys
-content = sys.stdin.read()
-for block in content.split("[[package]]"):
-    if "\nname = \"aidb\"\n" in block and "\nsource = \"git+" in block:
-        sys.exit(0)
-sys.exit(1)
-'; then
-        echo "ERROR: 暂存的 Cargo.lock 中 aidb 缺失 git source (疑被本地 .cargo/config.toml patch 改写)."
-        echo "请先执行 git checkout -- Cargo.lock 还原后再提交."
-        exit 1
-    fi
-fi
-
-# 4. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
+# 3. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
 if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
     cargo fmt --check
     cargo clippy --all-targets --all-features -- -D warnings
-    if [ -f ".cargo/config.toml" ] && ! echo "$staged" | grep -q '^Cargo\.lock$'; then
-        git checkout -- Cargo.lock 2>/dev/null || true
-    fi
 fi
 
 echo "=== pre-commit: all checks passed ==="

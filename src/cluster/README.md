@@ -24,7 +24,7 @@ MultiRaft 分布式共识与节点间通信组件, 基于 `openraft v0.10.2` 构
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md).
+- 关联决策: [ADR-0002](../../.agents/adr/0002-dual-db-and-three-cf-storage-layout.md), [ADR-0004](../../.agents/adr/0004-multiraft-pipeline-and-lightweight-rpc.md), [ADR-0010](../../.agents/adr/0010-streaming-snapshot-and-dynamic-multiraft.md).
 - 共识状态机, 双库日志与安全快照规约: [specs/consensus-and-logdb.md](./specs/consensus-and-logdb.md) | 对应组件白盒: [specs/consensus-and-logdb-test.md](./specs/consensus-and-logdb-test.md)
 - 轻量 RPC, 心跳合批与单源路由规约: [specs/rpc-and-routing.md](./specs/rpc-and-routing.md) | 对应组件白盒: [specs/rpc-and-routing-test.md](./specs/rpc-and-routing-test.md)
 - 在线 `SlotMigration` 规约: [specs/slot-migration.md](./specs/slot-migration.md) | 对应组件白盒: [specs/slot-migration-test.md](./specs/slot-migration-test.md)

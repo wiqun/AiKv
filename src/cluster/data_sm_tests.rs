@@ -1,0 +1,286 @@
+use std::collections::BTreeMap;
+
+use openraft::vote::RaftLeaderId;
+use tempfile::tempdir;
+
+use super::*;
+use crate::cluster::route::RouteSnapshot;
+use crate::cluster::snapshot_transfer::{
+    CommittedTransfer, MigrationPushReq, push_migration_files,
+};
+use crate::cluster::types::{ClusterLeaderId, NodeEndpoint};
+use crate::codec::{MetaValue, encode_meta_key};
+use crate::common::{AiKvConfig, key_slot};
+use crate::storage::export_slot_range_to_ssts;
+
+#[tokio::test]
+async fn snapshot_builder_freezes_db_view_against_concurrent_writes_regression() {
+    let dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let cfg = AiKvConfig::for_testing().storage;
+    let db = Arc::new(DataDB::open(dir.path(), &cfg).unwrap());
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        1,
+        NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: "127.0.0.1:17001".into(),
+        },
+    );
+    let route = RouteSnapshot::new_uniform(nodes, 1);
+    let route_store = RouteStore::new(route);
+    let fence = Arc::new(SlotOwnerFence::new());
+    let receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().to_path_buf()));
+    let pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+
+    let mut sm = DataStateMachine::open(
+        1,
+        1,
+        Arc::clone(&db),
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        receiver,
+        pool,
+    )
+    .unwrap();
+
+    let k1 = b"{snap_race}:before";
+    let k2 = b"{snap_race}:after";
+    let mut b1 = StorageBatch::new();
+    b1.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(k1),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"v1".to_vec(),
+        }
+        .encode(),
+    });
+    db.apply_batch(&b1, true).unwrap();
+
+    // 在同步阶段获取 SnapshotBuilder 后立即写入 k2
+    let mut builder = sm.get_snapshot_builder().await;
+    let mut b2 = StorageBatch::new();
+    b2.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(k2),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"v2".to_vec(),
+        }
+        .encode(),
+    });
+    db.apply_batch(&b2, true).unwrap();
+
+    let snap = builder.build_snapshot().await.unwrap();
+    let StagedSnapshot::DataDir(dir_ref) = snap.snapshot else {
+        panic!("expected DataDir");
+    };
+
+    // 将导出的快照安装到全新空库, 验证仅含 k1 不含 k2
+    let dst_dir = tempdir().unwrap();
+    let dst = DataDB::open(dst_dir.path(), &cfg).unwrap();
+    install_staged_dir(&dst, &dir_ref, data_meta_key(1), vec![1, 2, 3]).unwrap();
+    let _ = key_slot(k1);
+    assert!(
+        dst.get_pinned(CfKind::Meta, &encode_meta_key(k1))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        dst.get_pinned(CfKind::Meta, &encode_meta_key(k2)).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn apply_install_slot_range_fetches_missing_staged_sst_without_fatal() {
+    let leader_dir = tempdir().unwrap();
+    let follower_dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let cfg = AiKvConfig::for_testing().storage;
+
+    let leader_db = Arc::new(DataDB::open(leader_dir.path(), &cfg).unwrap());
+    let follower_db = Arc::new(DataDB::open(follower_dir.path(), &cfg).unwrap());
+    let key = b"{fetch_mig}:k1";
+    let slot = key_slot(key);
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"fetched_val".to_vec(),
+        }
+        .encode(),
+    });
+    leader_db.apply_batch(&batch, true).unwrap();
+
+    let export_dir = snap_dir.path().join("leader-export");
+    let exported = export_slot_range_to_ssts(&leader_db, slot, slot + 1, &export_dir).unwrap();
+    let meta_path = exported.meta_sst.expect("meta sst");
+    let flat_name = format!("r_{slot}_{}_meta.sst", slot + 1);
+    let flat_path = export_dir.join(&flat_name);
+    std::fs::rename(&meta_path, &flat_path).unwrap();
+    let (_, meta_crc) = file_len_and_crc32c(&flat_path).unwrap();
+    let staged_ranges = vec![StagedRangeFiles {
+        slot_start: slot,
+        slot_end: slot + 1,
+        meta_file: Some((flat_name.clone(), meta_crc)),
+        subkey_file: None,
+    }];
+
+    let follower_receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().join("follower-recv")));
+    let follower_pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    ));
+    let leader_pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    ));
+
+    let f_rec_c = Arc::clone(&follower_receiver);
+    let follower_srv = crate::cluster::rpc::RpcServer::start(
+        "127.0.0.1:0",
+        Arc::new(move |req| {
+            let r = Arc::clone(&f_rec_c);
+            Box::pin(async move {
+                match req {
+                    RpcRequest::SnapshotBegin(h) => {
+                        RpcResponse::SnapshotAck(r.begin(h).map_err(|e| e.to_string()))
+                    }
+                    RpcRequest::SnapshotChunk {
+                        transfer_id,
+                        file_name,
+                        offset,
+                        data,
+                        crc32c,
+                    } => RpcResponse::SnapshotAck(
+                        r.write_chunk(transfer_id, &file_name, offset, &data, crc32c)
+                            .map_err(|e| e.to_string()),
+                    ),
+                    RpcRequest::SnapshotCommit { transfer_id } => match r.commit(transfer_id) {
+                        Ok(CommittedTransfer::Migration) => {
+                            RpcResponse::SnapshotCommitMigration(Ok(()))
+                        }
+                        Ok(_) => RpcResponse::Err("unexpected".into()),
+                        Err(e) => RpcResponse::SnapshotCommitMigration(Err(e.to_string())),
+                    },
+                    _ => RpcResponse::Err("unexpected".into()),
+                }
+            })
+        }),
+    )
+    .await
+    .unwrap();
+
+    let l_pool_c = Arc::clone(&leader_pool);
+    let exp_dir_c = export_dir.clone();
+    let sr_c = staged_ranges.clone();
+    let leader_srv = crate::cluster::rpc::RpcServer::start(
+        "127.0.0.1:0",
+        Arc::new(move |req| {
+            let p = Arc::clone(&l_pool_c);
+            let d = exp_dir_c.clone();
+            let sr = sr_c.clone();
+            Box::pin(async move {
+                match req {
+                    RpcRequest::FetchMigrationSst {
+                        group_id,
+                        transfer_id,
+                        slot_start,
+                        slot_end,
+                        target_node,
+                    } => {
+                        let res = push_migration_files(
+                            &p,
+                            MigrationPushReq {
+                                target: target_node,
+                                group_id,
+                                migration_version: 1,
+                                slot_start,
+                                slot_end,
+                                transfer_id,
+                                dir: &d,
+                                ranges: &sr,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        RpcResponse::FetchMigrationSst(res)
+                    }
+                    _ => RpcResponse::Err("unexpected".into()),
+                }
+            })
+        }),
+    )
+    .await
+    .unwrap();
+
+    let f_ep = NodeEndpoint {
+        node_id: 2,
+        client_addr: follower_srv.local_addr().to_string(),
+        raft_addr: follower_srv.local_addr().to_string(),
+    };
+    let l_ep = NodeEndpoint {
+        node_id: 1,
+        client_addr: leader_srv.local_addr().to_string(),
+        raft_addr: leader_srv.local_addr().to_string(),
+    };
+    follower_pool.register_peers(&[l_ep.clone(), f_ep.clone()]);
+    leader_pool.register_peers(&[l_ep.clone(), f_ep.clone()]);
+
+    let mut nodes = BTreeMap::new();
+    nodes.insert(1, l_ep);
+    nodes.insert(2, f_ep);
+    let route_store = RouteStore::new(RouteSnapshot::new_uniform(nodes, 1));
+    let fence = Arc::new(SlotOwnerFence::new());
+    let mut follower_sm = DataStateMachine::open(
+        2,
+        1,
+        Arc::clone(&follower_db),
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        follower_receiver,
+        Arc::clone(&follower_pool),
+    )
+    .unwrap();
+
+    let entry = openraft::Entry {
+        log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 1),
+        payload: EntryPayload::Normal(RaftPayload::InstallSlotRange {
+            migration_version: 2,
+            manifest: StagedMigrationManifest {
+                slot_start: slot,
+                slot_end: slot + 1,
+                transfer_id: 7777,
+                leader_hint: 1,
+                meta_file: Some((flat_name, meta_crc)),
+                subkey_file: None,
+            },
+        }),
+    };
+    follower_sm
+        .apply(futures_util::stream::iter(vec![Ok((entry, None))]))
+        .await
+        .expect("apply must recover missing staged files via FetchMigrationSst");
+
+    assert!(
+        follower_db
+            .get_pinned(CfKind::Meta, &encode_meta_key(key))
+            .unwrap()
+            .is_some()
+    );
+
+    follower_pool.shutdown();
+    leader_pool.shutdown();
+    follower_srv.shutdown().await;
+    leader_srv.shutdown().await;
+}

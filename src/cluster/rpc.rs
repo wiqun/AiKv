@@ -20,9 +20,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::cluster::route::MetaCommand;
+use crate::cluster::snapshot_transfer::SnapshotTransferHeader;
 use crate::cluster::types::{
     AppendReply, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId, NodeEndpoint,
-    NodeId, SlotRangeSstBytes, decode_bin, encode_bin,
+    NodeId, StagedMigrationManifest, decode_bin, encode_bin,
 };
 use crate::common::{Error, Result};
 
@@ -58,6 +59,20 @@ pub(crate) enum RpcRequest {
         meta: ClusterSnapshotMeta,
         data: Vec<u8>,
     },
+    SnapshotBegin(SnapshotTransferHeader),
+    SnapshotChunk {
+        transfer_id: u64,
+        file_name: String,
+        offset: u64,
+        data: Vec<u8>,
+        crc32c: u32,
+    },
+    SnapshotCommit {
+        transfer_id: u64,
+    },
+    SnapshotAbort {
+        transfer_id: u64,
+    },
     TransferLeader {
         group_id: GroupId,
         req: TransferLeaderRequest<ClusterTypeConfig>,
@@ -69,6 +84,8 @@ pub(crate) enum RpcRequest {
     ProposeMeta(MetaCommand),
     ExportSlotRange {
         group_id: GroupId,
+        target_group: GroupId,
+        target_members: Vec<NodeId>,
         slot_start: u16,
         slot_end: u16,
         min_route_version: u64,
@@ -76,7 +93,14 @@ pub(crate) enum RpcRequest {
     InstallMigratedSlot {
         group_id: GroupId,
         migration_version: u64,
-        sst: SlotRangeSstBytes,
+        manifest: StagedMigrationManifest,
+    },
+    FetchMigrationSst {
+        group_id: GroupId,
+        transfer_id: u64,
+        slot_start: u16,
+        slot_end: u16,
+        target_node: NodeId,
     },
     CleanupMigratedSlot {
         group_id: GroupId,
@@ -95,11 +119,14 @@ pub(crate) enum RpcResponse {
     InstallFullSnapshot(
         std::result::Result<openraft::raft::SnapshotResponse<ClusterTypeConfig>, String>,
     ),
+    SnapshotAck(std::result::Result<(), String>),
+    SnapshotCommitMigration(std::result::Result<(), String>),
     TransferLeader(std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, String>),
     PubSubAck(usize),
     ProposeMeta(std::result::Result<u64, String>),
-    ExportSlotRange(std::result::Result<SlotRangeSstBytes, String>),
+    ExportSlotRange(std::result::Result<StagedMigrationManifest, String>),
     InstallMigratedSlot(std::result::Result<(), String>),
+    FetchMigrationSst(std::result::Result<(), String>),
     CleanupMigratedSlot(std::result::Result<(), String>),
     Err(String),
 }

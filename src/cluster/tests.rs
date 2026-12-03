@@ -643,3 +643,146 @@ async fn fresh_leader_after_transfer_falls_back_from_lease_to_read_index() {
         h.node.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test]
+async fn clu_sync_01_continuous_leader_balance_rebalances_after_skew() {
+    let nodes = start_3_node_cluster(3, 500).await;
+    let target_id = nodes[0].node.node_id();
+    for idx in 0..3 {
+        let gid = data_group_id(idx);
+        let l_idx = find_leader_idx(&nodes, gid);
+        if l_idx != 0 {
+            nodes[l_idx]
+                .node
+                .transfer_group_leader(gid, target_id)
+                .await
+                .expect("concentrate leader on node 0");
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let all_on_0 = (0..3).all(|i| {
+            let gid = data_group_id(i);
+            nodes[0].node.group_role(gid) == GroupRole::Leader
+                && nodes[0]
+                    .node
+                    .route_snapshot()
+                    .groups
+                    .get(&gid)
+                    .and_then(|g| g.leader)
+                    == Some(target_id)
+        });
+        if all_on_0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leaders did not concentrate on node 0"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut bstate =
+        crate::cluster::sync::BalanceState::new(Duration::from_millis(1), Duration::from_millis(1));
+    let bal_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        nodes[0].node.run_balance_step_for_test(&mut bstate).await;
+        let snap = nodes[0].node.route_snapshot();
+        let count0 = (0..3)
+            .filter(|&i| {
+                snap.groups.get(&data_group_id(i)).and_then(|g| g.leader) == Some(target_id)
+            })
+            .count();
+        if count0 <= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < bal_deadline,
+            "continuous balancer did not shed leaders from node 0 (count0={count0})"
+        );
+    }
+
+    for h in nodes {
+        h.node.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn clu_sync_02_fast_cold_start_convergence_and_steady_cooldown() {
+    let nodes = start_3_node_cluster(6, 500).await;
+    let target_id = nodes[0].node.node_id();
+    for idx in 0..6 {
+        let gid = data_group_id(idx);
+        let l_idx = find_leader_idx(&nodes, gid);
+        if l_idx != 0 {
+            nodes[l_idx]
+                .node
+                .transfer_group_leader(gid, target_id)
+                .await
+                .expect("concentrate leader on node 0");
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = nodes[0].node.route_snapshot();
+        let all_on_0 = (0..6).all(|i| {
+            let gid = data_group_id(i);
+            nodes[0].node.group_role(gid) == GroupRole::Leader
+                && snap.groups.get(&gid).and_then(|g| g.leader) == Some(target_id)
+        });
+        if all_on_0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "concentrate timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut bstate =
+        crate::cluster::sync::BalanceState::new(Duration::from_secs(10), Duration::from_secs(30));
+    let conv_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        nodes[0].node.run_balance_step_for_test(&mut bstate).await;
+        if bstate.is_initial_converged() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < conv_deadline,
+            "cold-start fast convergence did not finish within 5s"
+        );
+    }
+    assert!(bstate.is_initial_converged());
+
+    let gid = (0..6)
+        .map(data_group_id)
+        .find(|&g| nodes[0].node.group_role(g) != GroupRole::Leader)
+        .expect("at least one non-node0 leader");
+    let owner_idx = find_leader_idx(&nodes, gid);
+    nodes[owner_idx]
+        .node
+        .transfer_group_leader(gid, target_id)
+        .await
+        .expect("re-skew one group");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = nodes[0].node.route_snapshot();
+    let count_before = (0..6)
+        .filter(|&i| before.groups.get(&data_group_id(i)).and_then(|g| g.leader) == Some(target_id))
+        .count();
+    nodes[0].node.run_balance_step_for_test(&mut bstate).await;
+    let after = nodes[0].node.route_snapshot();
+    let count_after = (0..6)
+        .filter(|&i| after.groups.get(&data_group_id(i)).and_then(|g| g.leader) == Some(target_id))
+        .count();
+    assert_eq!(
+        count_before, count_after,
+        "steady cooldown must prevent immediate re-transfer"
+    );
+
+    for h in nodes {
+        h.node.shutdown().await.expect("shutdown");
+    }
+}

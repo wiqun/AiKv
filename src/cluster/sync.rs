@@ -1,12 +1,12 @@
 //! 集群后台 Leader 同步, 初始拓扑收敛与 `MetaRaft` 请求转发.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{ClientWriteError, ForwardReason, RaftError};
 use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use tokio::sync::watch;
 
 use crate::cluster::node::ClusterRaft;
@@ -16,6 +16,35 @@ use crate::cluster::types::{
     GroupId, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload, RaftResponse, data_group_id,
 };
 use crate::common::{Error, Result};
+
+const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+const BALANCE_COOLDOWN: Duration = Duration::from_secs(30);
+const INITIAL_BALANCE_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(crate) struct BalanceState {
+    last_check: Instant,
+    last_transfer: Option<Instant>,
+    check_interval: Duration,
+    cooldown: Duration,
+    initial_converged: bool,
+}
+
+impl BalanceState {
+    pub(crate) fn new(check_interval: Duration, cooldown: Duration) -> Self {
+        Self {
+            last_check: Instant::now() - check_interval,
+            last_transfer: None,
+            check_interval,
+            cooldown,
+            initial_converged: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_initial_converged(&self) -> bool {
+        self.initial_converged
+    }
+}
 
 pub(crate) struct SyncCtx {
     pub(crate) node_id: NodeId,
@@ -27,22 +56,49 @@ pub(crate) struct SyncCtx {
     pub(crate) initial_peers: Arc<RwLock<Vec<NodeEndpoint>>>,
 }
 
-pub(crate) async fn leader_sync_loop(ctx: SyncCtx, mut shutdown_rx: watch::Receiver<bool>) {
-    let mut ticker = tokio::time::interval(Duration::from_millis(100));
-    let mut balanced: FxHashSet<GroupId> = FxHashSet::default();
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = ticker.tick() => sync_once(&ctx, &mut balanced).await,
+impl SyncCtx {
+    pub(crate) fn new(
+        node_id: NodeId,
+        data_group_count: u16,
+        auto_balance_leaders: bool,
+        groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
+        route_store: &RouteStore,
+        rpc_pool: &Arc<RpcClientPool>,
+        initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
+    ) -> Self {
+        Self {
+            node_id,
+            data_group_count,
+            auto_balance_leaders,
+            groups: Arc::clone(groups),
+            route_store: route_store.clone(),
+            rpc_pool: Arc::clone(rpc_pool),
+            initial_peers: Arc::clone(initial_peers),
         }
     }
 }
 
-async fn sync_once(ctx: &SyncCtx, balanced: &mut FxHashSet<GroupId>) {
+pub(crate) async fn leader_sync_loop(ctx: SyncCtx, mut shutdown_rx: watch::Receiver<bool>) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let mut balance_state = BalanceState::new(BALANCE_CHECK_INTERVAL, BALANCE_COOLDOWN);
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = ticker.tick() => {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = sync_once(&ctx, &mut balance_state) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn sync_once(ctx: &SyncCtx, balance_state: &mut BalanceState) {
     maybe_init_topology(ctx).await;
     sync_group_leaders(ctx).await;
     if ctx.auto_balance_leaders {
-        maybe_balance_group_leaders(ctx, balanced).await;
+        balance_leaders_step(ctx, balance_state).await;
     }
 }
 
@@ -99,17 +155,21 @@ async fn sync_group_leaders(ctx: &SyncCtx) {
     }
 }
 
-async fn maybe_balance_group_leaders(ctx: &SyncCtx, balanced: &mut FxHashSet<GroupId>) {
-    let snap = ctx.route_store.load();
-    if snap.version == 0 || snap.nodes.len() <= 1 {
-        return;
+fn count_group_leaders(snap: &RouteSnapshot) -> FxHashMap<NodeId, usize> {
+    let mut counts: FxHashMap<NodeId, usize> = snap.nodes.keys().map(|&id| (id, 0usize)).collect();
+    for g in snap.groups.values() {
+        if let Some(lid) = g.leader
+            && let Some(c) = counts.get_mut(&lid)
+        {
+            *c += 1;
+        }
     }
-    let node_ids: Vec<NodeId> = snap.nodes.keys().copied().collect();
+    counts
+}
+
+async fn transfer_one_group(ctx: &SyncCtx, snap: &RouteSnapshot, min_node: NodeId) -> bool {
     for idx in 0..ctx.data_group_count {
         let gid = data_group_id(idx);
-        if balanced.contains(&gid) {
-            continue;
-        }
         let Some(raft) = ctx.groups.get(&gid) else {
             continue;
         };
@@ -117,16 +177,72 @@ async fn maybe_balance_group_leaders(ctx: &SyncCtx, balanced: &mut FxHashSet<Gro
         if m.state != openraft::ServerState::Leader || m.last_applied.is_none() {
             continue;
         }
-        let target = node_ids[(idx as usize) % node_ids.len()];
-        balanced.insert(gid);
-        if target != ctx.node_id
-            && snap
-                .groups
-                .get(&gid)
-                .is_some_and(|g| g.members.contains(&target))
+        if !snap
+            .groups
+            .get(&gid)
+            .is_some_and(|g| g.members.contains(&min_node))
         {
-            let _ = raft.trigger().transfer_leader(target).await;
+            continue;
         }
+        let caught_up = m
+            .replication
+            .as_ref()
+            .and_then(|rep| rep.get(&min_node))
+            .is_some_and(|rep_id| rep_id.map(|id| id.index()) >= m.last_log_index);
+        if !caught_up {
+            continue;
+        }
+        if raft.trigger().transfer_leader(min_node).await.is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) async fn balance_leaders_step(ctx: &SyncCtx, state: &mut BalanceState) {
+    let snap = ctx.route_store.load();
+    if snap.version == 0
+        || snap.nodes.len() <= 1
+        || snap.groups.values().any(|g| g.leader.is_none())
+    {
+        return;
+    }
+    let now = Instant::now();
+    let counts = count_group_leaders(&snap);
+    let my_count = counts.get(&ctx.node_id).copied().unwrap_or(0);
+    let max_count = counts.values().copied().max().unwrap_or(0);
+    let Some((&min_node, &min_count)) = counts.iter().min_by_key(|&(&nid, &c)| (c, nid)) else {
+        return;
+    };
+    if max_count.saturating_sub(min_count) < 2 {
+        if !state.initial_converged {
+            state.initial_converged = true;
+            state.last_check = now;
+        }
+        return;
+    }
+    let (interval, cooldown) = if state.initial_converged {
+        (state.check_interval, state.cooldown)
+    } else {
+        (
+            state.check_interval.min(INITIAL_BALANCE_INTERVAL),
+            state.cooldown.min(INITIAL_BALANCE_INTERVAL),
+        )
+    };
+    if now.duration_since(state.last_check) < interval {
+        return;
+    }
+    state.last_check = now;
+    if let Some(last_t) = state.last_transfer
+        && now.duration_since(last_t) < cooldown
+    {
+        return;
+    }
+    if min_node == ctx.node_id || my_count < max_count {
+        return;
+    }
+    if transfer_one_group(ctx, &snap, min_node).await {
+        state.last_transfer = Some(now);
     }
 }
 

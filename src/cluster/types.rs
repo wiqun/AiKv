@@ -1,7 +1,6 @@
 //! `cluster` 组件核心类型定义 (`ClusterTypeConfig`, `RaftPayload`, `AppendReply`, 二进制编解码).
 
 use std::fmt;
-use std::io::Cursor;
 
 use openraft::raft::{AppendError, AppendResult, ConflictHint};
 #[cfg(test)]
@@ -13,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::route::MetaCommand;
+use crate::cluster::snapshot_transfer::StagedSnapshot;
 use crate::common::{Error, Result};
 
 pub type NodeId = u64;
@@ -45,6 +45,17 @@ pub enum GroupRole {
     Stopped,
 }
 
+/// 轻量迁槽 SST 暂存清单 (写入 `RaftPayload`, 不携带大文件字节).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedMigrationManifest {
+    pub slot_start: u16,
+    pub slot_end: u16,
+    pub transfer_id: u64,
+    pub leader_hint: NodeId,
+    pub meta_file: Option<(String, u32)>,
+    pub subkey_file: Option<(String, u32)>,
+}
+
 /// 共识日志业务载荷.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftPayload {
@@ -52,7 +63,7 @@ pub enum RaftPayload {
     DataBatch(Vec<u8>),
     InstallSlotRange {
         migration_version: u64,
-        sst: SlotRangeSstBytes,
+        manifest: StagedMigrationManifest,
     },
     PurgeMigratedSlot {
         slot_start: u16,
@@ -69,11 +80,11 @@ impl fmt::Display for RaftPayload {
             Self::DataBatch(b) => write!(f, "DataBatch({}B)", b.len()),
             Self::InstallSlotRange {
                 migration_version,
-                sst,
+                manifest,
             } => write!(
                 f,
-                "InstallSlotRange({}..{}@v{migration_version})",
-                sst.slot_start, sst.slot_end
+                "InstallSlotRange({}..{}@v{migration_version},tid={})",
+                manifest.slot_start, manifest.slot_end, manifest.transfer_id
             ),
             Self::PurgeMigratedSlot {
                 slot_start,
@@ -96,22 +107,6 @@ pub enum RaftResponse {
     TopologyVersion(u64),
 }
 
-/// 单个连续 `Slot` 区间的外部 SST 快照载荷.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlotRangeSstBytes {
-    pub slot_start: u16,
-    pub slot_end: u16,
-    pub meta_sst: Option<Vec<u8>>,
-    pub subkey_sst: Option<Vec<u8>>,
-}
-
-/// 状态机快照统一载荷 (`MetaRaft` 或 `DataGroup`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RaftSnapshotPayload {
-    Meta(Vec<u8>),
-    DataSst(Vec<SlotRangeSstBytes>),
-}
-
 openraft::declare_raft_types!(
     /// `AiKv` MultiRaft 类型配置 (`openraft 0.10.2`).
     pub ClusterTypeConfig:
@@ -127,8 +122,7 @@ pub type ClusterVote = VoteOf<ClusterTypeConfig>;
 pub type ClusterEntry = EntryOf<ClusterTypeConfig>;
 pub type ClusterMembership = StoredMembershipOf<ClusterTypeConfig>;
 pub type ClusterSnapshotMeta = SnapshotMetaOf<ClusterTypeConfig>;
-pub type ClusterSnapshot = SnapshotOf<ClusterTypeConfig, SnapshotCursor>;
-pub type SnapshotCursor = Cursor<Vec<u8>>;
+pub type ClusterSnapshot = SnapshotOf<ClusterTypeConfig, StagedSnapshot>;
 
 /// 可序列化的 `AppendEntries` 响应线格式 (保留冲突提示).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

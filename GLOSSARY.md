@@ -36,6 +36,8 @@
 | `SlotMigration` | 在线槽迁移任务 | 在两个 `DataGroup` 间按 `Slot` 区间复制数据并原子切换路由归属的协同流程 | `ReshardJob`, `MoveSlot` |
 | `WorkerRuntime` | 客户端直通运行时 | 独占 `SO_REUSEPORT` 监听与单线程异步事件循环并原地直通执行常规读写命令的工作线程运行时 | `ClientLoop`, `IoReactor` |
 | `ConsensusRuntime` | 共识隔离运行时 | 专职承载 `MetaRaft`, `DataGroup` 与 `RpcTransport` 的独立异步运行时, 与客户端网络流量物理隔离 | `RaftPool`, `ClusterLoop` |
+| `SnapshotTransfer` | 流式快照传输 | 在隔离快照通道上以定长分块与逐块校验传输大体积状态镜像的节点间传输契约 | `SnapStream`, `FileSync` |
+| `StagedSnapshot` | 暂存快照句柄 | 指向本地磁盘一致性快照目录并随生命周期自动回收临时文件的只读镜像句柄 | `TempSnap`, `SnapFile` |
 
 ## 核心状态与生命周期
 
