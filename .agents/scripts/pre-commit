@@ -21,6 +21,21 @@ if echo "$staged" | grep -q '^src/' && ! echo "$staged" | grep -q '\.md$'; then
     echo "Notice: 本次提交修改了 src/ 源码但未包含 .md 文档变更, 请确认是否需要同步更新组件 specs/ 契约或 GLOSSARY.md."
 fi
 
+# 2.5 非测试 Rust 源码单文件 <= 800 行硬性门禁
+while IFS= read -r rs_file; do
+    [ -z "$rs_file" ] && continue
+    case "$rs_file" in
+        *tests.rs|*_tests.rs) continue ;;
+    esac
+    if [ -f "$rs_file" ]; then
+        line_count="$(wc -l < "$rs_file" | tr -d ' ')"
+        if [ "$line_count" -gt 800 ]; then
+            echo "ERROR: $rs_file 有 $line_count 行, 超出非测试单文件 800 行上限, 请先拆解后提交." >&2
+            exit 1
+        fi
+    fi
+done <<< "$(echo "$staged" | grep -E '^src/.*\.rs$' || true)"
+
 # 3. 按项目语言触发代码格式化与静态检查 (示例: Rust Cargo 项目自动检测)
 if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
     cargo fmt --check

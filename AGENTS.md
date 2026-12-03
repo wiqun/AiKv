@@ -15,7 +15,7 @@ uv run --project .agents/tests pytest .agents/tests/functional/              # �
 uv run --project .agents/tests pytest .agents/tests/functional/ -m business    # 黑盒: 高保真业务剧本
 uv run --project .agents/tests pytest .agents/tests/resilience/              # 黑盒: 容错稳定性黑盒 (隔离环境)
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
-docker build -t aikv:dev .                                                   # 构建服务端容器镜像
+docker build -t aikv:dev .                                                   # 单仓 git 源构建镜像 (开发期 ../aidb 联调经 lab --local-aidb 构建)
 ```
 
 黑盒环境变量 (`BLACKBOX_HOST`, `BLACKBOX_PORT` 等) 与前置检查规则见 [.agents/tests/README.md](./.agents/tests/README.md).
@@ -24,7 +24,7 @@ docker build -t aikv:dev .                                                   # �
 
 - **单机与集群共享同一套数据模型**: 单机模式直落本地 `AiDb`, 集群模式经统一 `ExecutionBackend` 路由至对应 `Slot` 的 `DataGroup`, 100% 复用同一套编解码与 `CommandEngine`.
 - **单次逻辑写等于单次批写 Raft 提案**: 复合命令 (`HSET`, `ZADD`, `Lua`, `ATOM.EXEC`) 在本地生成 `WriteBatch` 后作为单次提案复制; `RaftLogDB` 与 `DataDB` 必须物理隔离.
-- **异步网络与阻塞操作解耦**: `openraft` 共识节点运行在独立 `ConsensusRuntime` 隔离保护; 单机常规读写在 `SO_REUSEPORT` 单线程 `WorkerRuntime` 原地同步直通 `CommandEngine` + `DataDB`, `Lua 5.1` 脚本与 `KEYS`/`SCAN`/刷盘压实运维命令卸载至专用线程池; 跨槽多 Key 请求在路由入口尽早拦截并返回 `CROSSSLOT`.
+- **异步网络与阻塞操作解耦**: `openraft` 共识节点运行在独立 `ConsensusRuntime` 隔离保护; 单机与集群非阻塞常规读写均在 `SO_REUSEPORT` 单线程 `WorkerRuntime` 原地同步直通 `CommandEngine` + `DataDB`, `Lua 5.1` 脚本与 `KEYS`/`SCAN`/刷盘压实运维命令卸载至专用线程池; 跨槽多 Key 请求在路由入口尽早拦截并返回 `CROSSSLOT`.
 - **存储引擎边界与先底层后上层**: 开发期通过 `Cargo.toml` (`aidb = { path = "../aidb" }`) 直接联调同级 `../aidb`, 严禁绕过 `AiDb` 公开 API 或将协议/集群语义下沉至 `AiDb`; 底层能力不足时先演进 `../aidb` 再接入上层, 独立发布或单仓容器构建前再切回 `git` 源.
 
 ## 3. 代码, 性能与协议边界约束

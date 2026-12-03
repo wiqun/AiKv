@@ -134,6 +134,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::peers` | `Vec<ClusterPeerConfig>` | `[]` | 集群启用时校验无重复 `node_id` 且各 `client_addr`/`raft_addr` 非空 |
 | `ClusterConfig::snapshot_logs_threshold` | `u64` | `10_000` | `>= 1` (触发 Raft 日志快照阈值) |
 | `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |
+| `ClusterConfig::replication_factor` | `u16` | `3` | `>= 1` (每个 `DataGroup` 目标副本数) |
+| `ClusterConfig::meta_voter_cap` | `u16` | `3` | `>= 1` (`MetaRaft` 最大 Voter 数量, 超出节点以 Learner 加入) |
+| `ClusterConfig::join` | `bool` | `false` | 为 `true` (或命令行 `--join`) 时以空节点启动并等待 `CLUSTER ADDNODE` 接入 |
 
 #### `ClusterPeerConfig`
 
@@ -147,10 +150,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 - **内存预算区分**: `block_cache_bytes` 与 `write_buffer_manager_bytes` 为存储引擎内部账本配额, **不等于进程 `RSS` 上限**. 实际常驻内存会叠加 `Block::restarts` (`~10%–20%`), `SkipList` 节点元数据放大 (`~1.6x–2.0x`), `TableCache` 常驻 Bloom/Index 以及后台 Compaction 临时缓冲; 可通过 `INFO storage` 观测实际账面占用.
 - **WAL 刷盘**: `storage.sync_wal` 默认 `false` (异步 OS 页缓存刷盘); 强持久化场景设为 `true` (每次写批 `fdatasync`).
-- **静态 TOML 组网**: 集群模式通过静态配置文件组网 (不依赖 `CLUSTER MEET` / `ADDSLOTS`):
+- **静态 TOML 组网与在线扩缩容**: 初始集群通过静态配置文件引导 (不使用 `CLUSTER MEET` / `ADDSLOTS`):
   1. 为各节点分配唯一 `node_id` 与独立的 `storage.data_dir` / `cluster.raft_log_dir`;
-  2. 仅首节点设置 `bootstrap = true`, 其余节点保持 `bootstrap = false`;
-  3. 容器或跨机部署时显式填写 `advertise_client_addr`, `advertise_raft_addr` 与全量 `[[cluster.peers]]`.
+  2. 仅首节点设置 `bootstrap = true`, 其余初始节点保持 `bootstrap = false`;
+  3. 容器或跨机部署时显式填写 `advertise_client_addr`, `advertise_raft_addr` 与全量 `[[cluster.peers]]`;
+  4. 后续在线扩容节点以 `join = true` (或命令行 `--join`) 无 `peers` 启动, 再由集群执行 `CLUSTER ADDNODE`, `CLUSTER REBALANCE [DRAIN <node_id>]` 与 `CLUSTER DELNODE` 完成扩缩容.
 
 ```toml
 [server]

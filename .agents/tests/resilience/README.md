@@ -15,12 +15,13 @@ uv run --project .agents/tests pytest .agents/tests/resilience/
 AIKV_ORACLE_SEED=0xA1002026 AIKV_ORACLE_OPS=200 uv run --project .agents/tests pytest .agents/tests/resilience/ -m sim
 ```
 
-## 3. 容错与稳定性场景清单 (`3` `[RF]` + `2` `[RS]`)
+## 3. 容错与稳定性场景清单 (`4` `[RF]` + `2` `[RS]`)
 
 | 场景名称 | 被测功能 | 对应应用场景 | 破坏 / 故障注入方式 | 恢复动作与预期验收结果 |
 | :--- | :--- | :--- | :--- | :--- |
 | `[RF] 危险全局命令隔离验证` | `FLUSHDB`, `SAVE`, `SHUTDOWN` | 独立隔离单机实例运维指令 | 清空库, 刷盘后执行 `SHUTDOWN` 并原地重启 | 进程优雅退出 (`exit code == 0`), 重启后持久化键值与集合完整恢复 |
 | `[RF] 主节点 SIGKILL 强杀切主与追平` | MultiRaft 选主, `READONLY` 与重启恢复 | 单节点进程崩溃或宕机 | `SIGKILL` 强杀目标 `Slot` 当前 Leader | 剩余节点存活并自动重选主继续读写, 原节点重启通过 `READONLY` 追平增量 |
 | `[RF] 并发写入期在线 SlotMigration` | `CLUSTER MIGRATE` / `MIGRATION` 与 `ASK`/`MOVED` | 集群在线扩缩容与动态均衡 | 并发持续写入期迁移含 `64 KiB` / `1.5 MiB` `ChunkedString` 与集合的 `Slot` | 切主成功, 全部已确认并发写零丢失, 大分块局部读写与邻槽隔离完整 |
+| `[RF] 并发写入期在线扩缩容 3->4->3` | `--join`, `CLUSTER ADDNODE`/`REBALANCE [DRAIN]`/`DELNODE` | 集群在线扩容与节点下线缩容 | 并发持续写入期扩容第 4 节点并均衡副本, 随后排空并摘除第 4 节点 | 扩容后 4 节点均衡维持 `RF=3`, 排空并摘除后恢复 3 节点且全量与并发写入零丢失 |
 | `[RS] 单机共享热键竞争与 SIGKILL 模拟` | `KeyLock`/`SlotLock` 与 `sync_wal` 崩溃恢复 | 多线程热键争抢叠加进程强杀 | `4` 线程共享热键原子写 + 分区 `GoldenOracle` 后 `SIGKILL` 重启 | 热键累计总和与全量状态 `100%` 一致, 节点健康恢复 |
 | `[RS] 集群共享热键竞争与节点重启模拟` | MultiRaft 并发写与副本节点重启恢复 | 集群高并发同槽竞争与单节点滚动重启 | `4` 线程同槽共享热键 + 分区 `GoldenOracle` 后重启节点 | 热键累计总和与全量状态 `100%` 一致, 全集群节点健康 |

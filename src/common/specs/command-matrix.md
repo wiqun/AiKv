@@ -217,7 +217,7 @@ flowchart LR
 
 | 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
-| `CLUSTER` | ✓ | ✓ | ✓ | AiKv 基于 MultiRaft, 支持 `INFO`/`SLOTS`/`NODES`/`SHARDS`/`MYID`/`KEYSLOT`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT`/`MIGRATE`/`MIGRATION`/`SETSLOT`/`HELP`; 不使用 `CLUSTER MEET`/`ADDSLOTS` |
+| `CLUSTER` | ✓ | ✓ | ✓ | AiKv 基于 MultiRaft, 支持 `INFO`/`SLOTS`/`NODES`/`SHARDS`/`MYID`/`KEYSLOT`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT`/`MIGRATE`/`MIGRATION`/`SETSLOT`/`ADDNODE`/`DELNODE`/`REBALANCE`/`HELP`; 不使用 `CLUSTER MEET`/`ADDSLOTS` |
 | `READONLY` | ✓ | ✓ | ✓ | ✓ |
 | `READWRITE` | ✓ | ✓ | ✓ | ✓ |
 | `ASKING` | ✓ | ✓ | ✓ | ✓ |
@@ -237,4 +237,4 @@ flowchart LR
 | `RENAME` / `RENAMENX` / `COPY` | ✗ | ✗ (仅部分版本) | ✓ | 暂不支持跨键重命名/复制 |
 | `ACL *` | ✗ | ✗ | ✓ | 鉴权仅通过 `requirepass` |
 | `REPLICAOF` / `SLAVEOF` / `PSYNC` | ✗ | ✓ | ✓ | AiKv 集群复制由内置 MultiRaft 接管, 无外部主从复制命令 |
-| `CLUSTER MEET` / `CLUSTER ADDSLOTS` | ✗ | ✓ (部分) | ✓ | AiKv 通过 TOML 静态 `cluster.peers` 与 `bootstrap = true` 组网, 详见 [error-and-config.md](./error-and-config.md) |
+| `CLUSTER MEET` / `CLUSTER ADDSLOTS` | ✗ | ✓ (部分) | ✓ | AiKv 初始通过 TOML 静态 `cluster.peers` 与 `bootstrap = true` 组网, 后续通过 `--join` + `CLUSTER ADDNODE`/`REBALANCE`/`DELNODE` 在线扩缩容, 详见 [error-and-config.md](./error-and-config.md) |
