@@ -148,8 +148,8 @@ impl CommandEngine {
 fn supports_direct_write(name: &str, args: &[Bytes]) -> bool {
     match name {
         "SET" | "SETEX" | "PSETEX" | "SETNX" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
-        | "INCRBYFLOAT" | "APPEND" | "GETSET" | "SETRANGE" | "EXPIRE" | "PEXPIRE"
-        | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "ZINCRBY" => true,
+        | "INCRBYFLOAT" | "APPEND" | "GETSET" | "SETRANGE" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
+        | "PEXPIREAT" | "PERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "ZINCRBY" => true,
         "DEL" | "UNLINK" => args.len() == 1,
         "HSET" | "HSETNX" | "ZADD" => args.len() == 3,
         "HDEL" | "ZREM" | "SADD" | "SREM" => args.len() == 2,

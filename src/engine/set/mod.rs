@@ -187,8 +187,7 @@ mod tests {
                 "SSCAN",
                 &[b"ss", &cursor, b"MATCH", b"m:*", b"COUNT", b"10"],
             )
-            .expect("sscan")
-            else {
+            .expect("sscan") else {
                 panic!("sscan array");
             };
             let RespValue::BulkString(Some(next_cur)) = &parts[0] else {

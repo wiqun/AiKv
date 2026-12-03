@@ -18,6 +18,7 @@ use crate::server::admin::{AdminCtx, ConnMeta, dispatch_admin};
 use crate::server::backend::{BatchItem, ExecRoute, ExecutionBackend};
 use crate::server::coalescer::StandaloneCoalescer;
 use crate::server::locks::LockManager;
+use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
 
 pub(crate) enum DispatchOutcome {
@@ -36,6 +37,7 @@ pub(crate) struct Dispatcher {
     pub(crate) coalescer: Option<Arc<StandaloneCoalescer>>,
     pub(crate) pubsub: Arc<PubSubHub>,
     pub(crate) metrics: Arc<ServerMetrics>,
+    pub(crate) slowlog: Arc<SlowLog>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
 }
 
@@ -135,11 +137,16 @@ impl Dispatcher {
                     backend: &self.backend,
                     io_pool: &self.io_pool,
                     metrics: &self.metrics,
+                    slowlog: &self.slowlog,
                     shutdown_tx: &self.shutdown_tx,
                     now_ms: self.engine.now_ms(),
                 };
                 let (resp, close) = dispatch_admin(&ctx, conn, meta.name, &args).await?;
-                self.record_metric(MetricOp::ClusterAdmin, started);
+                if matches!(meta.name, "AUTH" | "SLOWLOG") {
+                    self.record_metric(MetricOp::ClusterAdmin, started);
+                } else {
+                    self.finish_op(conn, meta.name, &args, MetricOp::ClusterAdmin, started);
+                }
                 Ok(if close {
                     DispatchOutcome::Close(resp)
                 } else {
@@ -251,7 +258,7 @@ impl Dispatcher {
         if !ro && !out.batch.is_empty() {
             self.backend.commit_batch(slot, asking, out.batch).await?;
         }
-        self.record_metric(MetricOp::Script, started);
+        self.finish_op(conn, meta.name, &args, MetricOp::Script, started);
         Ok(DispatchOutcome::Reply(out.value))
     }
 
@@ -313,6 +320,7 @@ impl Dispatcher {
         asking: bool,
         started: Instant,
     ) -> Result<DispatchOutcome> {
+        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
         let keys = extract_atom_exec_keys(&args[0])?;
         let slot = self.resolve_slot_and_route(&keys, true, asking, conn.readonly)?;
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
@@ -337,7 +345,11 @@ impl Dispatcher {
             self.exec_standalone_write_locked(&key_refs, route, meta, &args)
                 .await?
         };
-        self.record_metric(MetricOp::AtomExec, started);
+        if let Some(ref sa) = slow_args {
+            self.finish_op(conn, meta.name, sa, MetricOp::AtomExec, started);
+        } else {
+            self.record_metric(MetricOp::AtomExec, started);
+        }
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -358,6 +370,7 @@ impl Dispatcher {
         let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
         let keys = extract_keys(meta, &arg_slices)?;
         let slot = self.resolve_slot_and_route(&keys, !is_ro, asking, conn.readonly)?;
+        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
         let resp = if !is_ro
             && keys.len() == 1
             && let (Some(coalescer), Some(s)) = (&self.coalescer, slot)
@@ -403,14 +416,16 @@ impl Dispatcher {
                     .await?
             }
         };
-        self.record_metric(
-            if is_ro {
-                MetricOp::Read
-            } else {
-                MetricOp::Write
-            },
-            started,
-        );
+        let op = if is_ro {
+            MetricOp::Read
+        } else {
+            MetricOp::Write
+        };
+        if let Some(ref sa) = slow_args {
+            self.finish_op(conn, meta.name, sa, op, started);
+        } else {
+            self.record_metric(op, started);
+        }
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -425,6 +440,7 @@ impl Dispatcher {
     ) -> Result<DispatchOutcome> {
         let key_ref = [args[0].as_ref()];
         let slot = self.resolve_slot_and_route(&key_ref, !is_ro, asking, conn.readonly)?;
+        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
         let resp = if !is_ro && let (Some(coalescer), Some(s)) = (&self.coalescer, slot) {
             if let Some(fast) = coalescer.try_fast_direct(&args[0], s, meta, &args) {
                 fast?
@@ -466,14 +482,16 @@ impl Dispatcher {
                     .await?
             }
         };
-        self.record_metric(
-            if is_ro {
-                MetricOp::Read
-            } else {
-                MetricOp::Write
-            },
-            started,
-        );
+        let op = if is_ro {
+            MetricOp::Read
+        } else {
+            MetricOp::Write
+        };
+        if let Some(ref sa) = slow_args {
+            self.finish_op(conn, meta.name, sa, op, started);
+        } else {
+            self.record_metric(op, started);
+        }
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -501,6 +519,25 @@ impl Dispatcher {
     fn record_metric(&self, op: MetricOp, started: Instant) {
         self.metrics
             .record_op(op, started.elapsed().as_micros() as u64);
+    }
+
+    fn finish_op(
+        &self,
+        conn: &ConnMeta,
+        cmd: &str,
+        args: &[Bytes],
+        op: MetricOp,
+        started: Instant,
+    ) {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        self.metrics.record_op(op, elapsed_us);
+        self.slowlog.maybe_record(
+            cmd,
+            args,
+            elapsed_us,
+            conn.peer_addr.as_deref().unwrap_or(""),
+            conn.name.as_deref(),
+        );
     }
 
     pub(crate) async fn dispatch_pipeline(

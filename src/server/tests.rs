@@ -786,3 +786,165 @@ async fn srv_reuseport_multi_worker_direct_writes_and_lua_exclusion() {
     );
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn srv_slowlog_record_get_len_reset_and_truncation() {
+    let dir = tempdir().expect("tmp");
+    let mut cfg = AiKvConfig::for_testing();
+    cfg.server.bind = "127.0.0.1:0".into();
+    cfg.server.slowlog_log_slower_than = 0;
+    cfg.server.slowlog_max_len = 2;
+    cfg.storage.data_dir = dir.path().to_string_lossy().into_owned();
+    let srv = AiKvServer::start(cfg).await.expect("start");
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"CLIENT", b"SETNAME", b"slow-cli"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    let long_val = vec![b'x'; 200];
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k1", &long_val]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"k1"]).await,
+        RespValue::BulkString(Some(Bytes::from(long_val)))
+    );
+
+    // max_len = 2, 此时应仅保留最近 2 条 (GET k1 与 SET k1 ...)
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"LEN"]).await,
+        RespValue::Integer(2)
+    );
+
+    let RespValue::Array(Some(entries)) = cli.send_cmd(&[b"SLOWLOG", b"GET", b"1"]).await else {
+        panic!("expected array from SLOWLOG GET");
+    };
+    assert_eq!(entries.len(), 1);
+    let RespValue::Array(Some(fields)) = &entries[0] else {
+        panic!("expected entry array");
+    };
+    assert_eq!(fields.len(), 6);
+    assert!(matches!(fields[0], RespValue::Integer(_)));
+    assert!(matches!(fields[1], RespValue::Integer(ts) if ts > 0));
+    assert!(matches!(fields[2], RespValue::Integer(us) if us >= 0));
+    assert_eq!(
+        fields[3],
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"GET"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"k1"))),
+        ]))
+    );
+    assert!(matches!(
+        &fields[4],
+        RespValue::BulkString(Some(addr)) if !addr.is_empty()
+    ));
+    assert_eq!(
+        fields[5],
+        RespValue::BulkString(Some(Bytes::from_static(b"slow-cli")))
+    );
+
+    // 验证超长参数截断 (200 字节 -> 128 字节 + "... (72 more bytes)")
+    let RespValue::Array(Some(all_entries)) = cli.send_cmd(&[b"SLOWLOG", b"GET"]).await else {
+        panic!("expected array from SLOWLOG GET");
+    };
+    assert_eq!(all_entries.len(), 2);
+    let RespValue::Array(Some(set_fields)) = &all_entries[1] else {
+        panic!("expected entry array");
+    };
+    let RespValue::Array(Some(set_argv)) = &set_fields[3] else {
+        panic!("expected argv array");
+    };
+    let RespValue::BulkString(Some(arg_val)) = &set_argv[2] else {
+        panic!("expected truncated bulk arg");
+    };
+    let arg_text = String::from_utf8_lossy(arg_val);
+    assert!(arg_text.ends_with("... (72 more bytes)"), "got {arg_text}");
+
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"RESET"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"LEN"]).await,
+        RespValue::Integer(0)
+    );
+    srv.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn srv_slowlog_dynamic_config_get_set_and_disable() {
+    let dir = tempdir().expect("tmp");
+    let mut cfg = AiKvConfig::for_testing();
+    cfg.server.bind = "127.0.0.1:0".into();
+    cfg.storage.data_dir = dir.path().to_string_lossy().into_owned();
+    let srv = AiKvServer::start(cfg).await.expect("start");
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    assert_eq!(
+        cli.send_cmd(&[b"CONFIG", b"GET", b"slowlog-*"]).await,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"slowlog-log-slower-than"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"5000"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"slowlog-max-len"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"2048"))),
+        ]))
+    );
+
+    assert_eq!(
+        cli.send_cmd(&[b"CONFIG", b"SET", b"slowlog-log-slower-than", b"0"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k1", b"v1"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"EVAL", b"return redis.call('GET', KEYS[1])", b"1", b"k1"])
+            .await,
+        RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    // CONFIG SET slowlog-log-slower-than 0 本身也会被记录, 共 3 条
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"LEN"]).await,
+        RespValue::Integer(3)
+    );
+
+    assert_eq!(
+        cli.send_cmd(&[b"CONFIG", b"SET", b"slowlog-max-len", b"1"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"LEN"]).await,
+        RespValue::Integer(1)
+    );
+
+    assert_eq!(
+        cli.send_cmd(&[b"CONFIG", b"SET", b"slowlog-log-slower-than", b"-1"])
+            .await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SET", b"k2", b"v2"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        cli.send_cmd(&[b"SLOWLOG", b"LEN"]).await,
+        RespValue::Integer(1)
+    );
+
+    assert!(matches!(
+        cli.send_cmd(&[b"CONFIG", b"SET", b"slowlog-max-len", b"-1"])
+            .await,
+        RespValue::Error(_)
+    ));
+    assert!(matches!(
+        cli.send_cmd(&[b"CONFIG", b"SET", b"bind", b"0.0.0.0:6379"])
+            .await,
+        RespValue::Error(_)
+    ));
+    srv.shutdown().await.expect("shutdown");
+}

@@ -407,6 +407,13 @@ static COMMAND_TABLE: &[CommandMeta] = &[
         KeySpec::None,
     ),
     cmd(
+        "SLOWLOG",
+        CommandCategory::Server,
+        -2,
+        ADMIN_STALE,
+        KeySpec::None,
+    ),
+    cmd(
         "OBJECT",
         CommandCategory::Server,
         -2,
