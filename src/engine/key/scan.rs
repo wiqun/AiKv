@@ -106,6 +106,19 @@ fn match_live_meta_key(
     Some(user_key.to_vec())
 }
 
+pub(super) fn count_live_keys(view: &dyn StoreView, now_ms: u64) -> Result<usize> {
+    let mut count = 0usize;
+    view.scan_range(CfKind::Meta, &[], None, false, &mut |_, v| {
+        if let Ok(hdr) = decode_meta_header(v)
+            && !is_expired(hdr.expire_ms, now_ms)
+        {
+            count += 1;
+        }
+        Ok(true)
+    })?;
+    Ok(count)
+}
+
 pub(super) fn collect_live_keys(
     view: &dyn StoreView,
     now_ms: u64,

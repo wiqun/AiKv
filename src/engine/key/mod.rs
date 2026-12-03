@@ -239,5 +239,9 @@ mod tests {
             exec(&engine, &base, "EXISTS", &[b"pk"]).expect("expired"),
             RespValue::Integer(0)
         );
+        assert_eq!(
+            exec(&engine, &base, "DBSIZE", &[]).expect("dbsize after expire"),
+            RespValue::Integer(0)
+        );
     }
 }
