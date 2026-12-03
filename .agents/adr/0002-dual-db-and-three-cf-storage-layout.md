@@ -43,4 +43,4 @@ reason:
 ## 4. 影响与妥协代价
 
 - **获得收益**: 彻底隔离共识日志与业务存储的写停顿与刷盘策略; 后台线程数恒定 O(1); `MetaCF` / `SubkeyCF` 物理分离根除子键误删与 `SCAN` 泄漏; 单次 `WriteBatch` 跨 CF 原子更新状态机与位点.
-- **妥协与限制**: `DataDB` 使用多列族时当前上游 `AiDb` 写路径采用串行多 CF 写组, 需依靠批量 Apply 与独立 `RaftLogDB` 保持高吞吐; `SubkeyFilter` 与 `RaftLogDB` 刷盘依赖上游 P0 补齐 `CompactionPointReader::get_cf` 与 `DB::sync_wal`, 冷孤儿回收仍需配套 `periodic_compaction_secs`.
+- **妥协与限制**: 集群模式下 `DataDB` 仍默认开启 WAL (`disable_wal` 留待 `lab/` 实测后配合安全 `flushed_seq` 门控评估); `SubkeyFilter` 与 `RaftLogDB` 刷盘依赖上游 `CompactionPointReader::get_cf` 与 `DB::sync_wal`, 冷孤儿回收仍需配套 `periodic_compaction_secs`.

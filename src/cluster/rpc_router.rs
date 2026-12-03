@@ -1,6 +1,5 @@
 //! 入站 RPC 路由器: 统一承接 `AppendWorkerPool` 与全部 `RpcRequest` 分发.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use openraft::Snapshot;
@@ -11,6 +10,7 @@ use crate::cluster::migration::MigrationManager;
 use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{MetaCommand, RouteStore};
 use crate::cluster::rpc::{RpcDispatchFn, RpcRequest, RpcResponse};
+use crate::cluster::snapshot_transfer::{CommittedTransfer, SnapshotReceiver, StagedSnapshot};
 use crate::cluster::types::{
     AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, RaftPayload, RaftResponse,
 };
@@ -22,12 +22,14 @@ pub(crate) fn build_rpc_router(
     pubsub: &Arc<PubSubHub>,
     route_store: &RouteStore,
     migration: &Arc<MigrationManager>,
+    snap_receiver: &Arc<SnapshotReceiver>,
 ) -> RpcDispatchFn {
     let groups = Arc::clone(groups);
     let workers = Arc::clone(append_workers);
     let ps = Arc::clone(pubsub);
     let rs = route_store.clone();
     let mig = Arc::clone(migration);
+    let srec = Arc::clone(snap_receiver);
     Arc::new(move |req| {
         if let RpcRequest::AppendEntries { group_id, rpc } = req {
             return workers.enqueue(group_id, rpc);
@@ -36,7 +38,8 @@ pub(crate) fn build_rpc_router(
         let p = Arc::clone(&ps);
         let r = rs.clone();
         let m = Arc::clone(&mig);
-        Box::pin(async move { dispatch_rpc(&g, &p, &r, &m, req).await })
+        let sr = Arc::clone(&srec);
+        Box::pin(async move { dispatch_rpc(&g, &p, &r, &m, &sr, req).await })
     })
 }
 
@@ -45,6 +48,7 @@ async fn dispatch_rpc(
     pubsub: &PubSubHub,
     route_store: &RouteStore,
     migration: &MigrationManager,
+    snap_receiver: &SnapshotReceiver,
     req: RpcRequest,
 ) -> RpcResponse {
     match req {
@@ -63,6 +67,27 @@ async fn dispatch_rpc(
             meta,
             data,
         } => dispatch_snapshot(groups, group_id, vote, meta, data).await,
+        RpcRequest::SnapshotBegin(header) => {
+            RpcResponse::SnapshotAck(snap_receiver.begin(header).map_err(|e| e.to_string()))
+        }
+        RpcRequest::SnapshotChunk {
+            transfer_id,
+            file_name,
+            offset,
+            data,
+            crc32c,
+        } => RpcResponse::SnapshotAck(
+            snap_receiver
+                .write_chunk(transfer_id, &file_name, offset, &data, crc32c)
+                .map_err(|e| e.to_string()),
+        ),
+        RpcRequest::SnapshotCommit { transfer_id } => {
+            dispatch_snapshot_commit(groups, snap_receiver, transfer_id).await
+        }
+        RpcRequest::SnapshotAbort { transfer_id } => {
+            snap_receiver.abort(transfer_id);
+            RpcResponse::SnapshotAck(Ok(()))
+        }
         RpcRequest::TransferLeader { group_id, req } => match groups.get(&group_id) {
             Some(r) => RpcResponse::TransferLeader(
                 r.handle_transfer_leader(req)
@@ -114,13 +139,43 @@ async fn dispatch_snapshot(
     };
     let snap = Snapshot {
         meta,
-        snapshot: Cursor::new(data),
+        snapshot: StagedSnapshot::Meta(Arc::new(data)),
     };
     RpcResponse::InstallFullSnapshot(
         r.install_full_snapshot(vote, snap)
             .await
             .map_err(|e| e.to_string()),
     )
+}
+
+async fn dispatch_snapshot_commit(
+    groups: &FxHashMap<GroupId, ClusterRaft>,
+    snap_receiver: &SnapshotReceiver,
+    transfer_id: u64,
+) -> RpcResponse {
+    match snap_receiver.commit(transfer_id) {
+        Ok(CommittedTransfer::FullSnapshot {
+            group_id,
+            vote,
+            meta,
+            staged,
+        }) => {
+            let Some(r) = groups.get(&group_id) else {
+                return RpcResponse::Err(format!("unknown group {group_id}"));
+            };
+            let snap = Snapshot {
+                meta,
+                snapshot: staged,
+            };
+            RpcResponse::InstallFullSnapshot(
+                r.install_full_snapshot(vote, snap)
+                    .await
+                    .map_err(|e| e.to_string()),
+            )
+        }
+        Ok(CommittedTransfer::Migration) => RpcResponse::SnapshotCommitMigration(Ok(())),
+        Err(e) => RpcResponse::Err(e.to_string()),
+    }
 }
 
 async fn dispatch_propose_meta(
@@ -146,22 +201,49 @@ async fn dispatch_migration_rpc(migration: &MigrationManager, req: RpcRequest) -
     match req {
         RpcRequest::ExportSlotRange {
             group_id,
+            target_group,
+            target_members,
             slot_start,
             slot_end,
             min_route_version,
         } => RpcResponse::ExportSlotRange(
             migration
-                .handle_export_slot_range(group_id, slot_start, slot_end, min_route_version)
+                .handle_export_slot_range(
+                    group_id,
+                    target_group,
+                    target_members,
+                    slot_start,
+                    slot_end,
+                    min_route_version,
+                )
                 .await
                 .map_err(|e| e.to_string()),
         ),
         RpcRequest::InstallMigratedSlot {
             group_id,
             migration_version,
-            sst,
+            manifest,
         } => RpcResponse::InstallMigratedSlot(
             migration
-                .handle_install_migrated_slot(group_id, migration_version, sst)
+                .handle_install_migrated_slot(group_id, migration_version, manifest)
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        RpcRequest::FetchMigrationSst {
+            group_id,
+            transfer_id,
+            slot_start,
+            slot_end,
+            target_node,
+        } => RpcResponse::FetchMigrationSst(
+            migration
+                .handle_fetch_migration_sst(
+                    group_id,
+                    transfer_id,
+                    slot_start,
+                    slot_end,
+                    target_node,
+                )
                 .await
                 .map_err(|e| e.to_string()),
         ),

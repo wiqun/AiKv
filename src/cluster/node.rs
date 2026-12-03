@@ -31,6 +31,7 @@ use crate::cluster::route::{
 };
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcServer};
 use crate::cluster::rpc_router::build_rpc_router;
+use crate::cluster::snapshot_transfer::SnapshotReceiver;
 use crate::cluster::sync::{SyncCtx, leader_sync_loop, propose_meta_via_leader};
 use crate::cluster::types::{
     ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
@@ -118,6 +119,7 @@ impl ClusterNode {
         let (log_db, route_store, rpc_pool, batcher, snap_dir, raft_cfg) =
             init_cluster_infra(cfg, &data_db, snapshot_logs)?;
         let slot_fence = Arc::new(SlotOwnerFence::new());
+        let snap_receiver = Arc::new(SnapshotReceiver::new(snap_dir.join("recv")));
         let gctx = GroupSpawnCtx {
             node_id,
             data_group_count: cfg.data_group_count,
@@ -129,6 +131,7 @@ impl ClusterNode {
             rpc_pool: &rpc_pool,
             batcher: &batcher,
             snap_dir: &snap_dir,
+            snap_receiver: &snap_receiver,
         };
         let groups = Arc::new(spawn_all_groups(gctx).await?);
         let initial_peers = Arc::new(SyncRwLock::new(Vec::new()));
@@ -137,6 +140,7 @@ impl ClusterNode {
             raft_bind_addr,
             &data_db,
             snap_dir,
+            &snap_receiver,
             &route_store,
             &groups,
             &rpc_pool,
@@ -231,6 +235,17 @@ impl ClusterNode {
             cmd,
         )
         .await
+    }
+
+    pub async fn wait_route_version(&self, target_ver: u64) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.route_store.load().version < target_ver {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::TryAgain("route version sync timeout".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     pub async fn propose_data_batch(&self, group_id: GroupId, batch: StorageBatch) -> Result<()> {
@@ -511,18 +526,35 @@ impl ClusterNode {
             .map_err(raft_err)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn run_balance_step_for_test(
+        &self,
+        state: &mut crate::cluster::sync::BalanceState,
+    ) {
+        let ctx = SyncCtx::new(
+            self.node_id,
+            self.data_group_count,
+            true,
+            &self.groups,
+            &self.route_store,
+            &self.rpc_pool,
+            &self.initial_peers,
+        );
+        crate::cluster::sync::balance_leaders_step(&ctx, state).await;
+    }
+
     pub async fn stop(&self) -> Result<()> {
         let Some(rt) = self.runtime.lock().await.take() else {
             return Ok(());
         };
         let _ = rt.shutdown_tx.send(true);
         self.rpc_pool.shutdown();
-        rt.append_workers.shutdown().await;
-        let _ = rt.heartbeat_task.await;
-        let _ = rt.leader_sync_task.await;
         for raft in self.groups.values() {
             let _ = raft.shutdown().await;
         }
+        rt.append_workers.shutdown().await;
+        let _ = rt.heartbeat_task.await;
+        let _ = rt.leader_sync_task.await;
         rt.rpc_server.shutdown().await;
         let log_db = Arc::clone(&self.log_db);
         tokio::task::spawn_blocking(move || log_db.flush())
@@ -583,8 +615,13 @@ async fn heartbeat_loop(
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             _ = ticker.tick() => {
-                for raft in groups.values() {
-                    let _ = raft.trigger().heartbeat().await;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = async {
+                        for raft in groups.values() {
+                            let _ = raft.trigger().heartbeat().await;
+                        }
+                    } => {}
                 }
             }
         }
@@ -597,6 +634,7 @@ async fn start_node_services(
     raft_bind_addr: &str,
     data_db: &Arc<DataDB>,
     snap_dir: PathBuf,
+    snap_receiver: &Arc<SnapshotReceiver>,
     route_store: &RouteStore,
     groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
     rpc_pool: &Arc<RpcClientPool>,
@@ -607,38 +645,30 @@ async fn start_node_services(
         u64::from(cfg.node_id),
         Arc::clone(data_db),
         snap_dir,
+        Arc::clone(snap_receiver),
         route_store.clone(),
         Arc::clone(groups),
         Arc::clone(rpc_pool),
     ));
-    let sync_ctx = build_sync_ctx(cfg, groups, route_store, rpc_pool, initial_peers);
+    let sync_ctx = SyncCtx::new(
+        u64::from(cfg.node_id),
+        cfg.data_group_count,
+        cfg.auto_balance_leaders,
+        groups,
+        route_store,
+        rpc_pool,
+        initial_peers,
+    );
     let rt = start_runtime(
         raft_bind_addr,
         cfg.heartbeat_interval_ms,
         sync_ctx,
         pubsub,
         &migration,
+        snap_receiver,
     )
     .await?;
     Ok((migration, rt))
-}
-
-fn build_sync_ctx(
-    cfg: &ClusterConfig,
-    groups: &Arc<FxHashMap<GroupId, ClusterRaft>>,
-    route_store: &RouteStore,
-    rpc_pool: &Arc<RpcClientPool>,
-    initial_peers: &Arc<SyncRwLock<Vec<NodeEndpoint>>>,
-) -> SyncCtx {
-    SyncCtx {
-        node_id: u64::from(cfg.node_id),
-        data_group_count: cfg.data_group_count,
-        auto_balance_leaders: cfg.auto_balance_leaders,
-        groups: Arc::clone(groups),
-        route_store: route_store.clone(),
-        rpc_pool: Arc::clone(rpc_pool),
-        initial_peers: Arc::clone(initial_peers),
-    }
 }
 
 type ClusterInfra = (
@@ -682,6 +712,7 @@ struct GroupSpawnCtx<'a> {
     rpc_pool: &'a Arc<RpcClientPool>,
     batcher: &'a AppendBatcher,
     snap_dir: &'a Path,
+    snap_receiver: &'a Arc<SnapshotReceiver>,
 }
 
 async fn start_runtime(
@@ -690,6 +721,7 @@ async fn start_runtime(
     sync_ctx: SyncCtx,
     pubsub: &Arc<PubSubHub>,
     migration: &Arc<MigrationManager>,
+    snap_receiver: &Arc<SnapshotReceiver>,
 ) -> Result<NodeRuntime> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
@@ -699,6 +731,7 @@ async fn start_runtime(
         pubsub,
         &sync_ctx.route_store,
         migration,
+        snap_receiver,
     );
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
     let heartbeat_task = tokio::spawn(heartbeat_loop(
@@ -744,6 +777,8 @@ async fn spawn_all_groups(ctx: GroupSpawnCtx<'_>) -> Result<FxHashMap<GroupId, C
             ctx.route_store.clone(),
             Arc::clone(ctx.slot_fence),
             ctx.snap_dir.to_path_buf(),
+            Arc::clone(ctx.snap_receiver),
+            Arc::clone(ctx.rpc_pool),
         )?;
         let data_raft = spawn_raft_group(
             ctx.node_id,

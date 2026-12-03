@@ -37,6 +37,7 @@ pub struct DataSnapshot<'a> {
 }
 
 /// 持有 `Arc<DataDB>` 所有权的持久化快照视图, 可安全跨线程传递.
+#[derive(Clone)]
 pub struct OwnedDataSnapshot {
     snap: Snapshot,
     db: Arc<DataDB>,
@@ -198,6 +199,17 @@ impl DataDB {
             IngestExternalFileOptions::default(),
         )?;
         Ok(())
+    }
+
+    pub fn delete_files_in_range(
+        &self,
+        cf: CfKind,
+        begin_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<usize> {
+        Ok(self
+            .db
+            .delete_files_in_range_cf(self.cf_handle(cf), begin_key, end_key)?)
     }
 
     pub fn block_cache_stats(&self) -> CacheStats {

@@ -25,18 +25,28 @@ pub fn export_slot_range_to_ssts(
     slot_end_exclusive: u16,
     out_dir: &Path,
 ) -> Result<SlotExportResult> {
-    std::fs::create_dir_all(out_dir)?;
     let snap = db.snapshot();
+    export_slot_range_from_view(&snap, slot_start, slot_end_exclusive, out_dir)
+}
+
+/// 基于既有只读 `StoreView` (如提前捕获的 `OwnedDataSnapshot`) 按 `[slot_start, slot_end_exclusive)` 导出外部 SST.
+pub fn export_slot_range_from_view(
+    view: &dyn StoreView,
+    slot_start: u16,
+    slot_end_exclusive: u16,
+    out_dir: &Path,
+) -> Result<SlotExportResult> {
+    std::fs::create_dir_all(out_dir)?;
     let (start_key, end_key) = slot_span_bounds(slot_start, slot_end_exclusive);
     let meta_sst = export_cf_sst(
-        &snap,
+        view,
         CfKind::Meta,
         &start_key,
         &end_key,
         &out_dir.join("meta.sst"),
     )?;
     let subkey_sst = export_cf_sst(
-        &snap,
+        view,
         CfKind::Subkey,
         &start_key,
         &end_key,

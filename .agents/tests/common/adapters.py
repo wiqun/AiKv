@@ -251,6 +251,8 @@ class ManagedCluster:
         self.procs: dict[int, subprocess.Popen[bytes]] = {}
         self._log_files: dict[int, Any] = {}
         self._peak_rss_cache: float | None = None
+        self._primary_port: int | None = None
+        self._slot_range: tuple[int, int] = (0, 16383)
 
     def __enter__(self) -> ManagedCluster:
         self.start()
@@ -269,7 +271,7 @@ class ManagedCluster:
 
     @property
     def entry_port(self) -> int:
-        return self.specs[1].client_port
+        return self._primary_port if self._primary_port is not None else self.specs[1].client_port
 
     @property
     def is_cluster(self) -> bool:
@@ -287,6 +289,25 @@ class ManagedCluster:
             self.specs[nid] = NodeSpec(nid, cport, rport, nid == 1, cfg, log)
             self._spawn_node(nid)
         self._wait_ready()
+        if self.mode == "cluster":
+            self._probe_primary_slot()
+
+    def _probe_primary_slot(self) -> None:
+        c = self.client(1)
+        try:
+            slots = c.execute_command("CLUSTER", "SLOTS")
+        finally:
+            c.close()
+        if not slots:
+            raise RuntimeError("ManagedCluster CLUSTER SLOTS 为空")
+        counts: dict[int, int] = {}
+        for entry in slots:
+            port = int(entry[2][1])
+            counts[port] = counts.get(port, 0) + 1
+        min_count = min(counts.values())
+        chosen = next(e for e in slots if counts[int(e[2][1])] == min_count)
+        self._primary_port = int(chosen[2][1])
+        self._slot_range = (int(chosen[0]), int(chosen[1]))
 
     def _write_toml(
         self,
@@ -385,14 +406,7 @@ class ManagedCluster:
         return [("127.0.0.1", spec.client_port) for spec in self.specs.values()]
 
     def slot_range(self) -> tuple[int, int]:
-        if not self.is_cluster:
-            return (0, 16383)
-        c = self.client(1)
-        try:
-            slots = c.execute_command("CLUSTER", "SLOTS")
-            return int(slots[0][0]), int(slots[0][1])
-        finally:
-            c.close()
+        return self._slot_range
 
     def client(self, node_id: int = 1, decode_responses: bool = True) -> redis.Redis[Any]:
         """创建指向指定节点的单节点客户端."""

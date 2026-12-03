@@ -183,15 +183,19 @@ impl ClusterBackend {
         } else {
             None
         };
-        let db = Arc::clone(self.cluster.data_db());
-        let engine = Arc::clone(&self.engine);
-        let (resp, batch) = self
-            .io_pool
-            .run(move || {
-                let snap = db.snapshot();
-                engine.execute_meta(&snap, meta, &args)
-            })
-            .await??;
+        let (resp, batch) = if meta.is_blocking_offload() {
+            let db = Arc::clone(self.cluster.data_db());
+            let engine = Arc::clone(&self.engine);
+            self.io_pool
+                .run(move || {
+                    let snap = db.snapshot();
+                    engine.execute_meta(&snap, meta, &args)
+                })
+                .await??
+        } else {
+            let snap = self.cluster.data_db().snapshot();
+            self.engine.execute_meta(&snap, meta, &args)?
+        };
         if !batch.is_empty() {
             match gid {
                 Some((s, g)) => {

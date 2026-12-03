@@ -19,8 +19,9 @@ use openraft::raft::{
 
 use crate::cluster::batcher::AppendBatcher;
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
+use crate::cluster::snapshot_transfer::{StagedSnapshot, send_full_snapshot};
 use crate::cluster::types::{
-    ClusterLogId, ClusterSnapshot, ClusterTypeConfig, ClusterVote, GroupId, NodeId, SnapshotCursor,
+    ClusterLogId, ClusterSnapshot, ClusterTypeConfig, ClusterVote, GroupId, NodeId,
 };
 
 /// 为指定 `GroupId` 创建隔离通道连接 (`Replication` / `Heartbeat` / `Snapshot`) 的网络工厂.
@@ -84,7 +85,7 @@ pub(crate) struct GroupNetwork {
 }
 
 impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
-    type SnapshotData = SnapshotCursor;
+    type SnapshotData = StagedSnapshot;
 
     async fn append_entries(
         &mut self,
@@ -214,28 +215,16 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
         _option: RPCOption,
     ) -> std::result::Result<SnapshotResponse<ClusterTypeConfig>, StreamingError<ClusterTypeConfig>>
     {
-        let req = RpcRequest::InstallFullSnapshot {
-            group_id: self.group_id,
+        send_full_snapshot(
+            &self.pool,
+            self.target,
+            self.group_id,
             vote,
-            meta: snapshot.meta,
-            data: snapshot.snapshot.into_inner(),
-        };
-        let fut = self.pool.call(self.target, ChannelKind::Snapshot, &req);
-        tokio::select! {
-            closed = cancel => Err(StreamingError::Closed(closed)),
-            res = fut => match res {
-                Ok(RpcResponse::InstallFullSnapshot(Ok(r))) => Ok(r),
-                Ok(RpcResponse::InstallFullSnapshot(Err(msg))) | Ok(RpcResponse::Err(msg)) => {
-                    Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(msg))))
-                }
-                Ok(_) => Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(
-                    "unexpected snapshot RPC response",
-                )))),
-                Err(err) => Err(StreamingError::Unreachable(Unreachable::new(&AnyError::error(
-                    err.to_string(),
-                )))),
-            }
-        }
+            snapshot.meta,
+            snapshot.snapshot,
+            cancel,
+        )
+        .await
     }
 
     async fn transfer_leader(

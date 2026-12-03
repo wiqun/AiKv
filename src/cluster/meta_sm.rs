@@ -1,7 +1,6 @@
 //! `MetaRaft` 状态机 (`group_id = 0`): 持久化并原子发布权威 `RouteSnapshot`.
 
 use std::io;
-use std::io::Cursor;
 use std::sync::Arc;
 
 use futures_util::{Stream, TryStreamExt};
@@ -11,9 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::route::{RouteSnapshot, RouteStore, apply_meta_command};
+use crate::cluster::snapshot_transfer::StagedSnapshot;
 use crate::cluster::types::{
     ClusterLogId, ClusterMembership, ClusterSnapshot, ClusterSnapshotMeta, ClusterTypeConfig,
-    RaftPayload, RaftResponse, RaftSnapshotPayload, SnapshotCursor, decode_bin, encode_bin,
+    RaftPayload, RaftResponse, decode_bin, encode_bin,
 };
 use crate::common::Result;
 use crate::storage::{CfKind, DataDB, StorageBatch, StorageOp, StoreView};
@@ -35,7 +35,7 @@ pub(crate) struct MetaStateMachine {
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
     snapshot: RouteSnapshot,
-    current_snap: Option<(ClusterSnapshotMeta, Vec<u8>)>,
+    current_snap: Option<(ClusterSnapshotMeta, StagedSnapshot)>,
 }
 
 impl MetaStateMachine {
@@ -91,26 +91,25 @@ impl MetaStateMachine {
 }
 
 impl RaftSnapshotBuilder<ClusterTypeConfig> for MetaStateMachine {
-    type SnapshotData = SnapshotCursor;
+    type SnapshotData = StagedSnapshot;
 
     async fn build_snapshot(&mut self) -> std::result::Result<ClusterSnapshot, io::Error> {
         let snap_bytes = encode_bin(&self.snapshot).map_err(|e| io::Error::other(e.to_string()))?;
-        let payload = encode_bin(&RaftSnapshotPayload::Meta(snap_bytes))
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let staged = StagedSnapshot::Meta(Arc::new(snap_bytes));
         let meta = SnapshotMeta {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
         };
-        self.current_snap = Some((meta.clone(), payload.clone()));
+        self.current_snap = Some((meta.clone(), staged.clone()));
         Ok(Snapshot {
             meta,
-            snapshot: Cursor::new(payload),
+            snapshot: staged,
         })
     }
 }
 
 impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
-    type SnapshotData = SnapshotCursor;
+    type SnapshotData = StagedSnapshot;
     type SnapshotBuilder = Self;
 
     async fn applied_state(
@@ -170,23 +169,20 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
     async fn install_snapshot(
         &mut self,
         meta: &ClusterSnapshotMeta,
-        snapshot: SnapshotCursor,
+        snapshot: StagedSnapshot,
     ) -> std::result::Result<(), io::Error> {
-        let bytes = snapshot.into_inner();
-        let payload: RaftSnapshotPayload =
-            decode_bin(&bytes).map_err(|e| io::Error::other(e.to_string()))?;
-        let RaftSnapshotPayload::Meta(route_raw) = payload else {
+        let StagedSnapshot::Meta(ref route_raw) = snapshot else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected Meta snapshot payload",
+                "expected Meta StagedSnapshot",
             ));
         };
         let route: RouteSnapshot =
-            decode_bin(&route_raw).map_err(|e| io::Error::other(e.to_string()))?;
+            decode_bin(route_raw).map_err(|e| io::Error::other(e.to_string()))?;
         self.last_applied = meta.last_log_id;
         self.last_membership = meta.last_membership.clone();
         self.snapshot = route;
-        self.current_snap = Some((meta.clone(), bytes));
+        self.current_snap = Some((meta.clone(), snapshot));
         self.persist_state().await?;
         self.slot_fence.sync_from_route(&self.snapshot);
         self.route_store.publish(self.snapshot.clone());
@@ -196,10 +192,10 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<ClusterSnapshot>, io::Error> {
-        if let Some((m, b)) = &self.current_snap {
+        if let Some((m, s)) = &self.current_snap {
             return Ok(Some(Snapshot {
                 meta: m.clone(),
-                snapshot: Cursor::new(b.clone()),
+                snapshot: s.clone(),
             }));
         }
         if self.last_applied.is_some() {
@@ -305,16 +301,14 @@ mod tests {
             });
             entered_rx2.await.expect("blocker2 entered");
 
-            let snap_payload = encode_bin(&RaftSnapshotPayload::Meta(
-                encode_bin(&route).expect("enc route"),
-            ))
-            .expect("enc snap");
+            let snap_staged =
+                StagedSnapshot::Meta(Arc::new(encode_bin(&route).expect("enc route")));
             let meta = SnapshotMeta {
                 last_log_id: Some(ClusterLogId::new(ClusterLeaderId::new(1, 1), 3)),
                 last_membership: ClusterMembership::default(),
             };
             let res2 = {
-                let mut fut2 = pin!(sm.install_snapshot(&meta, Cursor::new(snap_payload.clone())));
+                let mut fut2 = pin!(sm.install_snapshot(&meta, snap_staged.clone()));
                 tokio::time::timeout(Duration::from_millis(50), &mut fut2).await
             };
             assert!(
@@ -324,7 +318,7 @@ mod tests {
             let _ = release_tx2.send(());
             blocker2.await.expect("blocker2 join");
 
-            sm.install_snapshot(&meta, Cursor::new(snap_payload))
+            sm.install_snapshot(&meta, snap_staged)
                 .await
                 .expect("install after release");
             let reopened2 =

@@ -242,9 +242,7 @@ fn slot_node_item(ep: &NodeEndpoint) -> RespValue {
 }
 
 fn effective_leader(cluster: &ClusterNode, snap: &RouteSnapshot, gid: GroupId) -> Option<NodeId> {
-    cluster
-        .group_current_leader(gid)
-        .or_else(|| snap.groups.get(&gid).and_then(|g| g.leader))
+    cluster.resolved_group_leader(snap, gid)
 }
 
 async fn scan_slot_keys(
@@ -311,7 +309,10 @@ async fn handle_migrate(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespVal
         (s, e + 1, &args[2])
     };
     let snap = cluster.route_snapshot();
-    let target_gid = parse_target_group(&snap, target_arg)?;
+    let exclude = snap.slot_entry(slot_start).map(|e| e.group_id);
+    let target_gid = parse_target_group(&snap, target_arg, exclude, |gid| {
+        effective_leader(cluster, &snap, gid)
+    })?;
     cluster
         .migrate_slots(slot_start, slot_end, target_gid)
         .await?;
@@ -357,7 +358,9 @@ async fn handle_setslot(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespVal
             state: SlotState::Stable,
         },
         ("MIGRATING", Some(target)) => {
-            let gid = parse_target_group(&snap, target)?;
+            let gid = parse_target_group(&snap, target, Some(current_gid), |gid| {
+                effective_leader(cluster, &snap, gid)
+            })?;
             if gid == current_gid {
                 return Err(Error::Command("Target group equals current owner".into()));
             }
@@ -367,14 +370,18 @@ async fn handle_setslot(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespVal
             }
         }
         ("IMPORTING", Some(source)) => {
-            let gid = parse_target_group(&snap, source)?;
+            let gid = parse_target_group(&snap, source, None, |gid| {
+                effective_leader(cluster, &snap, gid)
+            })?;
             MetaCommand::SetSlotState {
                 slot,
                 state: SlotState::Importing { source_group: gid },
             }
         }
         ("NODE", Some(target)) => {
-            let gid = parse_target_group(&snap, target)?;
+            let gid = parse_target_group(&snap, target, Some(current_gid), |gid| {
+                effective_leader(cluster, &snap, gid)
+            })?;
             MetaCommand::CommitSlotOwner {
                 slot,
                 new_group: gid,
@@ -386,28 +393,59 @@ async fn handle_setslot(cluster: &ClusterNode, args: &[Bytes]) -> Result<RespVal
             )));
         }
     };
-    cluster.propose_meta(cmd).await?;
+    let ver = cluster.propose_meta(cmd).await?;
+    cluster.wait_route_version(ver).await?;
     Ok(RespValue::SimpleString("OK".into()))
 }
 
-fn parse_target_group(snap: &RouteSnapshot, raw: &Bytes) -> Result<GroupId> {
+fn parse_target_group(
+    snap: &RouteSnapshot,
+    raw: &Bytes,
+    exclude_group: Option<GroupId>,
+    resolve_leader: impl Fn(GroupId) -> Option<NodeId>,
+) -> Result<GroupId> {
     let s = std::str::from_utf8(raw).map_err(|_| Error::Command("Invalid target id".into()))?;
+    if s.len() == 40 {
+        if let Ok(nid) = u64::from_str_radix(s, 16)
+            && snap.nodes.contains_key(&nid)
+            && let Some(gid) = pick_group_for_node(snap, nid, exclude_group, &resolve_leader)
+        {
+            return Ok(gid);
+        }
+        return Err(Error::Command(format!("Unknown cluster target '{s}'")));
+    }
     if let Ok(gid) = s.parse::<GroupId>()
         && snap.groups.contains_key(&gid)
     {
         return Ok(gid);
     }
-    if s.len() == 40
-        && let Ok(nid) = u64::from_str_radix(s, 16)
-        && snap.nodes.contains_key(&nid)
-        && let Some((&gid, _)) = snap
-            .groups
-            .iter()
-            .find(|(_, g)| g.leader == Some(nid) || g.members.contains(&nid))
-    {
-        return Ok(gid);
-    }
     Err(Error::Command(format!("Unknown cluster target '{s}'")))
+}
+
+fn pick_group_for_node(
+    snap: &RouteSnapshot,
+    nid: NodeId,
+    exclude_group: Option<GroupId>,
+    resolve_leader: &impl Fn(GroupId) -> Option<NodeId>,
+) -> Option<GroupId> {
+    let pick = |leader_only: bool, exclude: Option<GroupId>| {
+        snap.groups
+            .iter()
+            .filter(|&(&gid, g)| {
+                Some(gid) != exclude
+                    && if leader_only {
+                        resolve_leader(gid) == Some(nid)
+                    } else {
+                        g.members.contains(&nid)
+                    }
+            })
+            .map(|(&gid, _)| gid)
+            .min()
+    };
+    pick(true, exclude_group)
+        .or_else(|| pick(false, exclude_group))
+        .or_else(|| pick(true, None))
+        .or_else(|| pick(false, None))
 }
 
 fn format_node_id(node_id: NodeId) -> String {
@@ -528,5 +566,48 @@ mod tests {
         let _ = cluster.propose_meta(MetaCommand::InitTopology(snap)).await;
         cluster.shutdown().await.expect("shutdown");
         uninit.shutdown().await.expect("shutdown uninit");
+    }
+
+    #[test]
+    fn parse_target_group_prefers_node_leader_over_member() {
+        let peers = vec![
+            NodeEndpoint {
+                node_id: 1,
+                client_addr: "127.0.0.1:7001".into(),
+                raft_addr: "127.0.0.1:17001".into(),
+            },
+            NodeEndpoint {
+                node_id: 2,
+                client_addr: "127.0.0.1:7002".into(),
+                raft_addr: "127.0.0.1:17002".into(),
+            },
+            NodeEndpoint {
+                node_id: 3,
+                client_addr: "127.0.0.1:7003".into(),
+                raft_addr: "127.0.0.1:17003".into(),
+            },
+        ];
+        let mut snap = RouteSnapshot::from_peers_uniform(&peers, 2, true);
+        if let Some(g1) = snap.groups.get_mut(&data_group_id(0)) {
+            g1.leader = Some(2);
+        }
+        if let Some(g2) = snap.groups.get_mut(&data_group_id(1)) {
+            g2.leader = Some(1);
+        }
+        let target = Bytes::from(format_node_id(1));
+        assert_eq!(
+            parse_target_group(&snap, &target, Some(data_group_id(0)), |gid| {
+                snap.groups.get(&gid).and_then(|g| g.leader)
+            })
+            .expect("resolve node 1"),
+            data_group_id(1)
+        );
+        assert_eq!(
+            parse_target_group(&snap, &Bytes::from_static(b"1"), None, |gid| {
+                snap.groups.get(&gid).and_then(|g| g.leader)
+            })
+            .expect("resolve group 1"),
+            data_group_id(0)
+        );
     }
 }

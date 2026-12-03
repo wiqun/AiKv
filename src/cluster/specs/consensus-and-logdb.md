@@ -16,8 +16,8 @@ flowchart LR
 
 - **物理资源隔离**: `RaftLogDB::open` 独立分配小配额 `BlockCache` (`ClusterConfig::raft_block_cache_bytes`) 与 `WriteBufferManager` (`ClusterConfig::raft_write_buffer_bytes`), 仅按需共享 `DataDB` 的 `TableCache`, 彻底防止业务 `WriteStall` 传导至共识日志刷盘.
 - **单默认列族与键值布局**: 采用 `[group_id: 8B BE][tag: 1B][opt index: 8B BE]` 逻辑前缀区分投票状态 (`0x01`), 裁剪位点 (`0x02`), 提交位点 (`0x03`) 与日志条目 (`0x10`).
-- **单线程合批落盘与热尾缓存**: `RaftLogDB` 为每个 `DataGroup` 维护有界内存热尾缓存, 并由专用 OS 线程顺序消费写队列, 将并发跨组 `append` 与 `save_committed` 合并为单次 `WriteBatch` 并按 `WriteOptions { sync: has_append }` 同步刷盘后再统一触发 `IOFlushed` 回调; `save_vote`, `truncate_after` 与 `purge` 作为严格 FIFO 屏障执行.
-- **快照阈值与初始均衡**: 通过 `ClusterConfig` 配置 `snapshot_logs_threshold` (默认 `10_000`) 与 `auto_balance_leaders`, 支持按节点均匀迁移初始 `DataGroup` Leader.
+- **异步有界队列与范围裁剪**: `RaftLogDB` 为每个 `DataGroup` 维护有界内存热尾缓存, 并由专用 OS 线程通过有界 `tokio::sync::mpsc` 队列与 `SaveCommitted` 覆写槽接收请求 (严禁在 `ConsensusRuntime` 上同步阻塞), 合并并发跨组 `append` 与 `save_committed` 为单次 `WriteBatch` 并按 `WriteOptions { sync: has_append }` 同步刷盘后回调 `IOFlushed`; `save_vote`, `truncate_after` 与 `purge` 作为严格 FIFO 屏障执行, 其中 `truncate_after` 与 `purge` 采用单条半开区间 `delete_range_cf` 并在 `purge` 后尽力调用 `delete_files_in_range_cf` 释放 `L1+` 日志文件.
+- **快照阈值与持续自动均衡**: 通过 `ClusterConfig` 配置 `snapshot_logs_threshold` (默认 `10_000`) 与 `auto_balance_leaders`, 开启时冷启动按 `200ms` 步进快速均摊各组 Leader 直至 `max - min < 2`, 稳态切回 `10s` 巡检与 `30s` 冷却期持续自动将过载节点的 Leader 迁移至已追平的最小负载成员.
 - **连续性不变量**: `save_vote`, `truncate_after` (逆序删尾部) 与 `purge` (先落盘 `last_purged_log_id` 再删旧区间) 均保证日志严禁出现空洞.
 
 ## 2. `MetaRaft` 与 `DataGroup` 状态机
@@ -29,7 +29,7 @@ flowchart LR
 
 ## 3. 在线安全 `Slot` 区间 `Snapshot`
 
-- **导出**: 依据当前 `RouteSnapshot::group_slot_ranges(group_id)` 调用 `storage::export_slot_range_to_ssts` 打包每段 `MetaCF` / `SubkeyCF` 外部 SST 字节 (`RaftSnapshotPayload::DataSst`).
-- **安装**: 在 `install_snapshot` 内将 SST 写入临时目录后调用 `storage::install_slot_range_from_ssts`, 全程保持 `DataDB` 打开与 `MetaFilter`/`SubkeyFilter` 挂载, 绝不误删其他 `DataGroup` 的槽位数据.
+- **导出**: `DataStateMachine::get_snapshot_builder` 在同步阶段立即捕获 `DataDB::owned_snapshot()` 与当前 `RouteSnapshot::group_slot_ranges(group_id)`, 随后在阻塞池调用 `storage::export_slot_range_from_view` 导出至本地 `StagedSnapshot` 磁盘目录并计算 CRC32C.
+- **流式传输与安装**: `SnapshotTransfer` 在隔离 `ChannelKind::Snapshot` 通道上以 `4 MiB` 分块与逐块 CRC32C 流式推送至对端 `SnapshotReceiver`, 接收端校验完整后直接在 `install_snapshot` 内调用 `storage::install_slot_range_from_ssts`, 全程保持 `DataDB` 打开与 `MetaFilter`/`SubkeyFilter` 挂载, 绝不误删其他 `DataGroup` 的槽位数据.
 
 对应组件白盒测试见 [consensus-and-logdb-test.md](./consensus-and-logdb-test.md).
