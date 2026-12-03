@@ -13,8 +13,7 @@
     "issues"
   ],
   "forbidden_paths": [
-    "docs/adr",
-    "docs/agents",
+    "docs",
     "GLOSSARY-MAP.md",
     "CODING_STANDARDS.md"
   ],

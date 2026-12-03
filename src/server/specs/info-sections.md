@@ -1,7 +1,16 @@
-# INFO 输出说明 (`AiKv` vs `Kvrocks 2.17.0` vs `Redis 8.8.4`)
+# server: `INFO` 输出分段与字段规约
 
-> 参照 [Apache Kvrocks INFO 文档](https://kvrocks.apache.org/docs/info-sections) 的分段组织方式编写.
-> `INFO [section ...]` 支持按分段名过滤 (大小写不敏感); 无参数或传入 `all` / `default` / `everything` 时返回全部分段; 未识别的分段名将被忽略.
+> 参照 Apache Kvrocks INFO 分段组织方式编写.
+> `INFO [section ...]` 支持按分段名过滤 (大小写不敏感); 无参数或传入 `all` / `default` / `everything` 时返回全部分段; 未识别的分段名将被忽略. 对应白盒测试见 [info-sections-test.md](./info-sections-test.md).
+
+```mermaid
+flowchart LR
+    Req["INFO [section ...]"] --> Parse["解析 section 参数 (大小写不敏感)"]
+    Parse -->|"空 / all / default"| All["汇总全部分段"]
+    Parse -->|"指定分段"| Filter["按分段名过滤"]
+    All --> Out["采集 ServerMetrics + DataDB 统计并格式化"]
+    Filter --> Out
+```
 
 ---
 

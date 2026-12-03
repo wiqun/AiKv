@@ -79,6 +79,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | :--- | :--- | :--- | :--- |
 | `bind` | `String` | `"127.0.0.1:6379"` | 非空字符串 |
 | `max_clients` | `usize` | `10_000` | `>= 1` |
+| `worker_threads` | `usize` | `0` | `0` 表示按可用 CPU 核数自动创建 `SO_REUSEPORT` `WorkerRuntime` |
 | `storage_worker_threads` | `usize` | `8` | `>= 1` |
 | `script_worker_threads` | `usize` | `4` | `>= 1` |
 | `key_lock_buckets` | `usize` | `4096` | `>= 64` 且为 2 的幂 |
@@ -98,10 +99,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `data_dir` | `String` | `"./data"` | 非空字符串 |
 | `sync_wal` | `bool` | `false` | 单机默认异步 WAL, 集群 `RaftLogDB` 独立强刷 |
 | `block_cache_bytes` | `usize` | `256 MiB` | `>= 1 MiB` |
-| `write_buffer_manager_bytes` | `usize` | `256 MiB` | `>= 1 MiB` |
-| `table_cache_capacity` | `usize` | `1000` | `>= 16` |
+| `write_buffer_manager_bytes` | `usize` | `128 MiB` | `>= 1 MiB` |
+| `table_cache_capacity` | `usize` | `256` | `>= 16` |
 | `meta_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |
-| `subkey_cf_write_buffer_bytes` | `usize` | `64 MiB` | `>= 64 KiB` |
+| `subkey_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |
 | `compression` | `CompressionType` | `Lz4` | `Zstd` 仅在启用 `zstd` feature 时允许 |
 | `periodic_compaction_secs` | `u64` | `86_400` | `0` 表示禁用周期压实 |
 | `tombstone_grace_secs` | `u64` | `300` | `>= 0` (`Subkey` 过期宽限期秒数) |
@@ -139,3 +140,31 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `node_id` | `u16` | `<= 1023`, 集群内唯一 |
 | `client_addr` | `String` | 非空字符串 (`host:port`) |
 | `raft_addr` | `String` | 非空字符串 (`host:port`) |
+
+### 运行时调优与集群组网要点
+
+- **内存预算区分**: `block_cache_bytes` 与 `write_buffer_manager_bytes` 为存储引擎内部账本配额, **不等于进程 `RSS` 上限**. 实际常驻内存会叠加 `Block::restarts` (`~10%–20%`), `SkipList` 节点元数据放大 (`~1.6x–2.0x`), `TableCache` 常驻 Bloom/Index 以及后台 Compaction 临时缓冲; 可通过 `INFO storage` 观测实际账面占用.
+- **WAL 刷盘**: `storage.sync_wal` 默认 `false` (异步 OS 页缓存刷盘); 强持久化场景设为 `true` (每次写批 `fdatasync`).
+- **静态 TOML 组网**: 集群模式通过静态配置文件组网 (不依赖 `CLUSTER MEET` / `ADDSLOTS`):
+  1. 为各节点分配唯一 `node_id` 与独立的 `storage.data_dir` / `cluster.raft_log_dir`;
+  2. 仅首节点设置 `bootstrap = true`, 其余节点保持 `bootstrap = false`;
+  3. 容器或跨机部署时显式填写 `advertise_client_addr`, `advertise_raft_addr` 与全量 `[[cluster.peers]]`.
+
+```toml
+[server]
+bind = "0.0.0.0:6379"
+
+[cluster]
+enabled = true
+node_id = 1
+data_group_count = 16
+raft_bind = "0.0.0.0:16379"
+advertise_client_addr = "192.168.1.101:6379"
+advertise_raft_addr = "192.168.1.101:16379"
+bootstrap = true
+
+[[cluster.peers]]
+node_id = 1
+client_addr = "192.168.1.101:6379"
+raft_addr = "192.168.1.101:16379"
+```

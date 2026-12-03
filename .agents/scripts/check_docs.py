@@ -40,6 +40,7 @@ INTERNAL_CONTAINER_RE = re.compile(
     r"\b(?:Mutex|RwLock|VecDeque|Condvar|ArcSwap|RefCell|DashMap|FxHashMap|HashMap|BTreeMap)\b"
 )
 DEFAULT_FORBIDDEN_PATHS: dict[str, str] = {
+    "docs": "禁止游离 docs/ 目录: 组件契约归属 src/*/specs/, 决策归属 .agents/adr/, 工具归属 .agents/",
     "docs/adr": "ADR 统一归属 .agents/adr/ (黑盒归属 .agents/tests/adr/)",
     "docs/agents": "Agent 门禁与工具配置统一归属 .agents/",
     "GLOSSARY-MAP.md": "术语统一维护于仓根 GLOSSARY.md (黑盒增量见 .agents/tests/GLOSSARY.md)",

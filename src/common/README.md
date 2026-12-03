@@ -29,4 +29,5 @@
 - 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0006](../../.agents/adr/0006-lua-sandbox-isolation-and-scope-boundaries.md).
 - 错误, 配置与编译期开关规约: [specs/error-and-config.md](./specs/error-and-config.md) | 对应组件白盒: [specs/error-and-config-test.md](./specs/error-and-config-test.md)
 - 槽位计算与命令元数据规约: [specs/slot-and-command.md](./specs/slot-and-command.md) | 对应组件白盒: [specs/slot-and-command-test.md](./specs/slot-and-command-test.md)
+- 命令支持矩阵与三引擎对比规约: [specs/command-matrix.md](./specs/command-matrix.md) | 对应组件白盒: [specs/command-matrix-test.md](./specs/command-matrix-test.md)
 - 实例级原子指标规约: [specs/metrics.md](./specs/metrics.md) | 对应组件白盒: [specs/metrics-test.md](./specs/metrics-test.md)
