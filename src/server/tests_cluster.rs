@@ -158,7 +158,7 @@ fn find_slot_leader_idx(nodes: &[AiKvServer], slot: u16) -> usize {
         .expect("leader idx")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn srv_clu_01_three_node_cluster_commands_and_redirects() {
     let specs = make_3node_specs(4);
     let nodes = start_cluster(&specs).await;
@@ -256,7 +256,7 @@ async fn srv_clu_01_three_node_cluster_commands_and_redirects() {
     drop(specs);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn srv_clu_02_failover_restart_and_cross_node_pubsub() {
     let specs = make_3node_specs(4);
     let mut nodes = start_cluster(&specs).await;
@@ -414,7 +414,7 @@ async fn write_with_cluster_retry(
     Err("retry exhausted".into())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() {
     let mut specs = make_3node_specs(4);
     for s in &mut specs {

@@ -235,7 +235,8 @@ fn write_storage_section(out: &mut String, backend: &Arc<dyn ExecutionBackend>) 
         "# Storage\r\n\
          block_cache_high_pri_hits:{}\r\nblock_cache_high_pri_misses:{}\r\n\
          block_cache_data_hits:{}\r\nblock_cache_data_misses:{}\r\nblock_cache_evictions:{}\r\n\
-         table_cache_hits:{}\r\ntable_cache_misses:{}\r\n\
+         block_cache_usage_bytes:{}\r\nwrite_buffer_manager_used_bytes:{}\r\n\
+         table_cache_hits:{}\r\ntable_cache_misses:{}\r\ntable_cache_entries:{}\r\n\
          bloom_useful:{}\r\nbloom_false_positive:{}\r\n\
          logical_write_bytes:{}\r\nwal_written_bytes:{}\r\nflush_written_bytes:{}\r\n\
          compaction_read_bytes:{}\r\ncompaction_written_bytes:{}\r\n\
@@ -248,8 +249,11 @@ fn write_storage_section(out: &mut String, backend: &Arc<dyn ExecutionBackend>) 
         st.block_cache_data_hits,
         st.block_cache_data_misses,
         st.block_cache_evictions,
+        db.block_cache_usage_bytes(),
+        db.write_buffer_manager_used_bytes(),
         tc.hits,
         tc.misses,
+        db.table_cache_entries(),
         st.bloom_useful,
         st.bloom_false_positive,
         st.logical_write_bytes,

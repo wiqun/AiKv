@@ -95,3 +95,41 @@ def test_string_binary_and_chunked_partial_rw(
     assert c.mget([m1, m2]) == ["v1", "v2"]
     assert c.msetnx({m1: "vx", ns.k("m3"): "v3"}) == 0
     assert c.get(m1) == "v1"
+
+
+@pytest.mark.core
+def test_info_storage_memory_gauges_and_config_get(target: TargetContext) -> None:
+    """校验 INFO 全量/分段过滤(含新增 Storage 内存账本指标)与 CONFIG GET."""
+    raw = target.raw_client
+    full = raw.execute_command("INFO")
+    if isinstance(full, bytes):
+        full_text = full.decode("utf-8")
+        for field in (
+            "aikv_version:",
+            "bitfield_mode:",
+            "block_cache_usage_bytes:",
+            "write_buffer_manager_used_bytes:",
+            "table_cache_entries:",
+            "cluster_enabled:",
+        ):
+            assert field in full_text, f"INFO 缺少关键字段 {field}"
+    else:
+        assert "aikv_version" in full
+        for field in (
+            "block_cache_usage_bytes",
+            "write_buffer_manager_used_bytes",
+            "table_cache_entries",
+        ):
+            assert int(full[field]) >= 0
+
+    storage_only = raw.execute_command("INFO", "storage")
+    if isinstance(storage_only, bytes):
+        s_text = storage_only.decode("utf-8")
+        assert "block_cache_usage_bytes:" in s_text
+        assert "# Server" not in s_text
+    else:
+        assert "block_cache_usage_bytes" in storage_only
+        assert "aikv_version" not in storage_only
+
+    cfg = raw.execute_command("CONFIG", "GET", "*")
+    assert cfg, "CONFIG GET * 不应为空"

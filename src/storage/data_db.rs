@@ -27,6 +27,7 @@ pub struct DataDB {
     raft_meta_cf: ColumnFamilyHandle,
     block_cache: Arc<BlockCache>,
     table_cache: Arc<TableCache>,
+    write_buffer_manager: Arc<WriteBufferManager>,
     sync_wal_default: bool,
 }
 
@@ -70,7 +71,7 @@ impl DataDB {
         let resources = DBSharedResources {
             block_cache: Some(Arc::clone(&block_cache)),
             table_cache: Some(Arc::clone(&table_cache)),
-            write_buffer_manager: Some(wbm),
+            write_buffer_manager: Some(Arc::clone(&wbm)),
         };
         let db_opts = DbOptions {
             max_open_files: cfg.table_cache_capacity,
@@ -89,6 +90,7 @@ impl DataDB {
             raft_meta_cf,
             block_cache,
             table_cache,
+            write_buffer_manager: wbm,
             sync_wal_default: cfg.sync_wal,
         })
     }
@@ -212,6 +214,18 @@ impl DataDB {
 
     pub fn table_cache(&self) -> &Arc<TableCache> {
         &self.table_cache
+    }
+
+    pub fn block_cache_usage_bytes(&self) -> usize {
+        self.block_cache.usage_bytes()
+    }
+
+    pub fn write_buffer_manager_used_bytes(&self) -> usize {
+        self.write_buffer_manager.memory_usage()
+    }
+
+    pub fn table_cache_entries(&self) -> usize {
+        self.table_cache.len()
     }
 }
 

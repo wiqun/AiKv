@@ -6,8 +6,8 @@
 
 - **单一同步命令引擎**: 普通命令, `Lua 5.1` (`redis.call`) 与 `ATOM.EXEC` 100% 复用唯一一套同步 `CommandEngine` (`StoreView` + `TxOverlay` -> `WriteBatch`), 单机与集群仅在异步 `ExecutionBackend` 分流.
 - **节点级双库物理隔离**: 节点级 `DataDB` (`MetaCF` / `SubkeyCF` / `RaftMetaCF`) 与 `RaftLogDB` 物理隔离并各自独立 `WriteBufferManager` 与 `BlockCache` (仅按需共享 `TableCache`), 隔离共识刷盘与业务 `WriteStall` 故障域; 集合统一 `MetaKey` + `CollectionVersion` + `Subkey` 实现 O(1) `DEL`, String 支持 `32 KiB` 阈值 `InlineString` / `4 KiB` 稀疏 `ChunkedString` 局部读写.
-- **异步网络与阻塞计算解耦**: `tokio` 网络层零 `$O(N^2)$` 拷贝增量解析, `AiDb` 磁盘 I/O 与线程独占 `LuaSandbox` 均隔离在专用工作线程池; 集群采用 `OpenRaft` 流水线与轻量复用 TCP `RpcTransport`.
-- **独立黑盒持续验收**: 协议级黑盒验收套件与 `src/` 物理隔离, 支持按常规功能, 容错稳定性与性能基准三级递进验证.
+- **异步网络与阻塞计算解耦**: `tokio` 网络层零 `$O(N^2)$` 拷贝增量解析. 单机常规命令在 `WorkerRuntime` 内直通执行. `LuaSandbox` 仍使用独立脚本线程. 集群写走共识提交.
+- **独立黑盒持续验收**: 协议级功能与容错黑盒与 `src/` 物理隔离. 吞吐基准由 `lab` 的 `CampaignSpec` 承接.
 
 ## 架构分层
 
@@ -34,7 +34,7 @@ flowchart LR
 ### 环境依赖
 
 - Rust >= 1.100 (最新稳定版)
-- 上游 `AiDb` 引擎 (`Cargo.toml` 默认锁定 Git `rev`, 本地联调可通过 `.cargo/config.toml` patch 指向同级 `../aidb`)
+- 上游 `AiDb` 引擎 (`Cargo.toml` 默认追踪 `main` 分支并由 `Cargo.lock` 锁定提交, 本地联调可通过 `.cargo/config.toml` patch 指向同级 `../aidb`)
 - Python >= 3.15 与 `uv` >= 0.13 (用于文档门禁, 工程看板与 `.agents/tests/` 黑盒验收)
 - 容器镜像构建另需 Docker Engine 23+ (BuildKit). 本机黑盒仍使用 `cargo build --release` 的二进制.
 
@@ -58,3 +58,6 @@ docker build -t aikv:dev .
 - 系统架构与组件目录: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - 装配顺序与验收标准: [ROADMAP.md](./ROADMAP.md)
 - 外部黑盒测试总览: [.agents/tests/README.md](./.agents/tests/README.md)
+- 命令对照: [docs/commands.md](./docs/commands.md)
+- `INFO` 字段: [docs/info.md](./docs/info.md)
+- 配置默认值: [docs/config.md](./docs/config.md)
