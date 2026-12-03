@@ -1,9 +1,16 @@
-# 命令对比 (`AiKv` vs `Kvrocks 2.17.0` vs `Redis 8.8.4`)
+# common: 命令支持矩阵与三引擎对比规约
 
-> 对照基准与 [reference/README.md](../../reference/README.md) 一致: `Kvrocks` 以 `v2.17.0` 为准, `Redis` 以 `8.8.4` 核心命令集为准 (不含 Redis Stack 模块).
-> 表中 `✓` 表示支持或语义一致, `✗` 表示不支持; 存在差异时在「语义」列直接说明区别.
+> 对照基准: `Kvrocks` 以 `v2.17.0` 为准, `Redis` 以 `8.8.4` 核心命令集为准 (不含 Redis Stack 模块).
+> 表中 `✓` 表示支持或语义一致, `✗` 表示不支持; 存在差异时在「语义」列直接说明区别. 对应白盒测试见 [command-matrix-test.md](./command-matrix-test.md).
 
-> **补充说明 (`arity`)**: 旧版文档中的 `arity` 是 Redis 内部参数个数约定 (含命令名本身, 如 `2` 表示必须正好 2 个 token, `-3` 表示至少 3 个 token). 本表已改为面向使用者的支持与语义对比.
+```mermaid
+flowchart LR
+    Meta["CommandMeta 注册表 (common)"] --> Dispatch["Dispatcher 分发"]
+    Dispatch --> Engine["engine: String/Hash/List/Set/ZSet/Stream/JSON/Key/ATOM"]
+    Dispatch --> Script["script: EVAL/EVALSHA/SCRIPT"]
+    Dispatch --> PubSub["pubsub: PUBLISH/SUBSCRIBE/UNSUBSCRIBE"]
+    Dispatch --> Server["server / cluster: 会话/运维/集群命令"]
+```
 
 ---
 
@@ -196,7 +203,7 @@
 | `DBSIZE` | ✓ | ✓ | ✓ | ✓ |
 | `FLUSHDB` | ✓ | ✓ | ✓ | ✓ |
 | `FLUSHALL` | ✓ | ✓ | ✓ | ✓ |
-| `INFO` | ✓ | ✓ | ✓ | 字段与分段存在差异, 详见 [info.md](info.md) |
+| `INFO` | ✓ | ✓ | ✓ | 字段与分段存在差异, 详见 [info-sections.md](../../server/specs/info-sections.md) |
 | `CONFIG` | ✓ | ✓ | ✓ | AiKv 仅支持 `CONFIG GET <pattern>` (7 项只读镜像), 不支持 `CONFIG SET`/`REWRITE` |
 | `COMMAND` | ✓ | ✓ | ✓ | ✓ (`COMMAND`/`COUNT`/`DOCS`/`INFO`) |
 | `CLIENT` | ✓ | ✓ | ✓ | AiKv 支持 `SETINFO`/`SETNAME`/`GETNAME`/`ID`/`PING` |
@@ -229,4 +236,4 @@
 | `RENAME` / `RENAMENX` / `COPY` | ✗ | ✗ (仅部分版本) | ✓ | 暂不支持跨键重命名/复制 |
 | `ACL *` | ✗ | ✗ | ✓ | 鉴权仅通过 `requirepass` |
 | `REPLICAOF` / `SLAVEOF` / `PSYNC` | ✗ | ✓ | ✓ | AiKv 集群复制由内置 MultiRaft 接管, 无外部主从复制命令 |
-| `CLUSTER MEET` / `CLUSTER ADDSLOTS` | ✗ | ✓ (部分) | ✓ | AiKv 通过 TOML 静态 `cluster.peers` 与 `bootstrap = true` 组网, 详见 [config.md](config.md) |
+| `CLUSTER MEET` / `CLUSTER ADDSLOTS` | ✗ | ✓ (部分) | ✓ | AiKv 通过 TOML 静态 `cluster.peers` 与 `bootstrap = true` 组网, 详见 [error-and-config.md](./error-and-config.md) |
