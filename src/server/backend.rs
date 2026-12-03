@@ -18,33 +18,6 @@ use crate::storage::{DataDB, DataSnapshot, StoreView, TxOverlay};
 
 pub(crate) type BatchItem = (&'static CommandMeta, Vec<Bytes>);
 
-/// 判断只读命令是否需要一致性 `DataSnapshot` (多键, 范围扫描或分块读取需要).
-pub(crate) fn needs_read_snapshot(meta: &CommandMeta) -> bool {
-    !matches!(
-        meta.name,
-        "GET"
-            | "HGET"
-            | "HMGET"
-            | "HEXISTS"
-            | "HLEN"
-            | "ZSCORE"
-            | "ZCARD"
-            | "LLEN"
-            | "LINDEX"
-            | "SCARD"
-            | "SISMEMBER"
-            | "STRLEN"
-            | "TTL"
-            | "PTTL"
-            | "TYPE"
-            | "GETBIT"
-            | "XLEN"
-            | "JSON.GET"
-            | "PING"
-            | "ECHO"
-    )
-}
-
 /// 单机命令执行路由上下文.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ExecRoute {
@@ -258,7 +231,7 @@ impl StandaloneBackend {
             slot,
             is_write: !is_ro,
         };
-        if matches!(meta.name, "KEYS" | "SCAN") {
+        if meta.is_blocking_offload() {
             let db = Arc::clone(&self.db);
             let engine = Arc::clone(&self.engine);
             let sync_wal = self.sync_wal;
@@ -442,7 +415,7 @@ pub(crate) fn exec_standalone_single(
     sync_wal: bool,
 ) -> Result<RespValue> {
     if !route.is_write {
-        return if needs_read_snapshot(meta) {
+        return if meta.needs_read_snapshot() {
             let snap = db.snapshot();
             engine.execute_readonly_meta(&snap, meta, args)
         } else {
@@ -469,7 +442,7 @@ fn run_readonly_batch(
     let mut snap: Option<DataSnapshot<'_>> = None;
     let mut out = Vec::with_capacity(items.len());
     for (meta, args) in items {
-        let res = if needs_read_snapshot(meta) {
+        let res = if meta.needs_read_snapshot() {
             let s = snap.get_or_insert_with(|| db.snapshot());
             engine.execute_readonly_meta(s, meta, args)
         } else {

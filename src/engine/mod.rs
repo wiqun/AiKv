@@ -123,7 +123,7 @@ impl CommandEngine {
         meta: &'static CommandMeta,
         args: &[Bytes],
     ) -> Result<(RespValue, StorageBatch)> {
-        let mut overlay = if supports_direct_write(meta.name, args) {
+        let mut overlay = if meta.supports_direct_write(args.len()) {
             TxOverlay::new_direct(view)
         } else {
             TxOverlay::new(view)
@@ -141,20 +141,6 @@ impl CommandEngine {
     ) -> Result<RespValue> {
         let mut overlay = TxOverlay::new_direct(view);
         self.execute_meta_in_overlay(&mut overlay, meta, args)
-    }
-}
-
-/// 判断单条命令是否无单条内写后读依赖, 可安全跳过 `TxOverlay` `BTreeMap` 直写 `StorageBatch`.
-fn supports_direct_write(name: &str, args: &[Bytes]) -> bool {
-    match name {
-        "SET" | "SETEX" | "PSETEX" | "SETNX" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
-        | "INCRBYFLOAT" | "APPEND" | "GETSET" | "SETRANGE" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
-        | "PEXPIREAT" | "PERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "ZINCRBY" => true,
-        "DEL" | "UNLINK" => args.len() == 1,
-        "HSET" | "HSETNX" | "ZADD" => args.len() == 3,
-        "HDEL" | "ZREM" | "SADD" | "SREM" => args.len() == 2,
-        "LPUSH" | "RPUSH" | "LPOP" | "RPOP" => args.len() <= 2,
-        _ => false,
     }
 }
 
@@ -291,50 +277,5 @@ pub(crate) mod tests {
             panic!("bulk");
         };
         assert!(String::from_utf8_lossy(&j1_raw).contains("\"V\":1"));
-    }
-
-    #[test]
-    fn supports_direct_write_cmds_registered() {
-        const DIRECT_CMDS: &[&str] = &[
-            "SET",
-            "SETEX",
-            "PSETEX",
-            "SETNX",
-            "INCR",
-            "DECR",
-            "INCRBY",
-            "DECRBY",
-            "INCRBYFLOAT",
-            "APPEND",
-            "GETSET",
-            "SETRANGE",
-            "EXPIRE",
-            "PEXPIRE",
-            "EXPIREAT",
-            "PEXPIREAT",
-            "PERSIST",
-            "HINCRBY",
-            "HINCRBYFLOAT",
-            "ZINCRBY",
-            "DEL",
-            "UNLINK",
-            "HSET",
-            "HSETNX",
-            "ZADD",
-            "HDEL",
-            "ZREM",
-            "SADD",
-            "SREM",
-            "LPUSH",
-            "RPUSH",
-            "LPOP",
-            "RPOP",
-        ];
-        for name in DIRECT_CMDS {
-            assert!(
-                crate::common::lookup_bytes(name.as_bytes()).is_some(),
-                "direct-write command {name} missing from command registry"
-            );
-        }
     }
 }
