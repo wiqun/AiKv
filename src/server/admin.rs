@@ -48,7 +48,7 @@ impl ConnMeta {
 
 pub(crate) struct AdminCtx<'a> {
     pub(crate) config: &'a AiKvConfig,
-    pub(crate) backend: &'a Arc<dyn ExecutionBackend>,
+    pub(crate) backend: &'a ExecutionBackend,
     pub(crate) io_pool: &'a Arc<StorageWorkerPool>,
     pub(crate) metrics: &'a Arc<ServerMetrics>,
     pub(crate) slowlog: &'a Arc<SlowLog>,
@@ -94,7 +94,7 @@ pub(crate) async fn dispatch_admin(
 
 fn handle_hello(
     cfg: &AiKvConfig,
-    backend: &Arc<dyn ExecutionBackend>,
+    backend: &ExecutionBackend,
     conn: &mut ConnMeta,
     args: &[Bytes],
 ) -> Result<RespValue> {
@@ -398,7 +398,7 @@ fn command_entry_resp(m: &CommandMeta) -> RespValue {
 }
 
 async fn handle_save(
-    backend: &Arc<dyn ExecutionBackend>,
+    backend: &ExecutionBackend,
     io_pool: &Arc<StorageWorkerPool>,
 ) -> Result<RespValue> {
     let db = Arc::clone(backend.data_db());

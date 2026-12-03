@@ -39,7 +39,6 @@ mod tests_cluster;
 
 use backend::{ExecutionBackend, StandaloneBackend};
 use cluster_backend::ClusterBackend;
-use coalescer::StandaloneCoalescer;
 use locks::LockManager;
 use slowlog::SlowLog;
 use worker::StorageWorkerPool;
@@ -115,18 +114,22 @@ impl AiKvServer {
         let db = Arc::new(DataDB::open(&cfg.storage.data_dir, &cfg.storage)?);
         let io_pool = Arc::new(StorageWorkerPool::start(cfg.server.storage_worker_threads)?);
         let pubsub = Arc::new(PubSubHub::new());
+        let engine = Arc::new(CommandEngine::new(cfg.cluster.node_id)?);
+        let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
         if cfg.cluster.enabled {
-            return start_cluster_server(cfg, state, db, io_pool, pubsub).await;
+            return start_cluster_server(cfg, state, db, io_pool, pubsub, engine, locks).await;
         }
-        let backend: Arc<dyn ExecutionBackend> = Arc::new(StandaloneBackend::new(
+        let backend = ExecutionBackend::Standalone(Arc::new(StandaloneBackend::new(
             Arc::clone(&db),
             Arc::clone(&io_pool),
             Arc::clone(&pubsub),
+            Arc::clone(&engine),
+            locks,
             cfg.storage.sync_wal,
-        ));
+        )));
         let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
         Self::start_with_listeners(
-            cfg, state, db, io_pool, pubsub, backend, local_addr, listeners, None, None,
+            cfg, state, db, io_pool, pubsub, engine, backend, local_addr, listeners, None, None,
         )
     }
 
@@ -137,7 +140,8 @@ impl AiKvServer {
         db: Arc<DataDB>,
         io_pool: Arc<StorageWorkerPool>,
         pubsub: Arc<PubSubHub>,
-        backend: Arc<dyn ExecutionBackend>,
+        engine: Arc<CommandEngine>,
+        backend: ExecutionBackend,
         local_addr: SocketAddr,
         listeners: Vec<std::net::TcpListener>,
         cluster: Option<Arc<ClusterNode>>,
@@ -147,6 +151,7 @@ impl AiKvServer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let dispatcher = build_dispatcher(
             &cfg,
+            engine,
             backend,
             &io_pool,
             pubsub,
@@ -225,35 +230,25 @@ impl AiKvServer {
 
 fn build_dispatcher(
     cfg: &AiKvConfig,
-    backend: Arc<dyn ExecutionBackend>,
+    engine: Arc<CommandEngine>,
+    backend: ExecutionBackend,
     io_pool: &Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
     metrics: &Arc<ServerMetrics>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<Arc<Dispatcher>> {
-    let engine = Arc::new(CommandEngine::new(cfg.cluster.node_id)?);
     let scripts = Arc::new(ScriptRuntime::with_metrics(
         Arc::clone(&engine),
         &cfg.script,
         cfg.server.script_worker_threads,
         Some(Arc::clone(metrics)),
     )?);
-    let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
-    let coalescer = (!backend.is_cluster_enabled()).then(|| {
-        Arc::new(StandaloneCoalescer::new(
-            Arc::clone(&locks),
-            Arc::clone(&engine),
-            Arc::clone(&backend),
-        ))
-    });
     Ok(Arc::new(Dispatcher {
         config: Arc::new(cfg.clone()),
         engine,
         scripts,
         backend,
         io_pool: Arc::clone(io_pool),
-        locks,
-        coalescer,
         pubsub,
         metrics: Arc::clone(metrics),
         slowlog: Arc::new(SlowLog::new(
@@ -327,6 +322,8 @@ async fn start_cluster_server(
     db: Arc<DataDB>,
     io_pool: Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
+    engine: Arc<CommandEngine>,
+    locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
     let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
     let consensus_rt = tokio::runtime::Builder::new_multi_thread()
@@ -341,16 +338,19 @@ async fn start_cluster_server(
         .spawn(async move { init_cluster_node(&cfg_c, local_addr, &db_c, &pubsub_c).await })
         .await
         .map_err(|e| Error::Command(format!("consensus runtime join failed: {e}")))??;
-    let backend: Arc<dyn ExecutionBackend> = Arc::new(ClusterBackend::new(
+    let backend = ExecutionBackend::Cluster(Arc::new(ClusterBackend::new(
         Arc::clone(&cluster),
         Arc::clone(&io_pool),
-    ));
+        Arc::clone(&engine),
+        locks,
+    )));
     AiKvServer::start_with_listeners(
         cfg,
         state,
         db,
         io_pool,
         pubsub,
+        engine,
         backend,
         local_addr,
         listeners,

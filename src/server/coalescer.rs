@@ -10,8 +10,9 @@ use tokio::sync::oneshot;
 use crate::common::{CommandMeta, Error, Result};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
-use crate::server::backend::{BatchItem, ExecRoute, ExecutionBackend};
+use crate::server::backend::{BatchItem, ExecRoute, exec_standalone_single, run_write_batch};
 use crate::server::locks::LockManager;
+use crate::storage::DataDB;
 
 const STRIPE_COUNT: usize = 1024;
 const MAX_COALESCE_BATCH: usize = 64;
@@ -36,7 +37,8 @@ pub(crate) struct StandaloneCoalescer {
     stripes: Arc<Vec<Mutex<StripeQueue>>>,
     locks: Arc<LockManager>,
     engine: Arc<CommandEngine>,
-    backend: Arc<dyn ExecutionBackend>,
+    db: Arc<DataDB>,
+    sync_wal: bool,
 }
 
 struct LeaderGuard {
@@ -91,7 +93,8 @@ impl StandaloneCoalescer {
     pub(crate) fn new(
         locks: Arc<LockManager>,
         engine: Arc<CommandEngine>,
-        backend: Arc<dyn ExecutionBackend>,
+        db: Arc<DataDB>,
+        sync_wal: bool,
     ) -> Self {
         let stripes = (0..STRIPE_COUNT)
             .map(|_| {
@@ -105,7 +108,8 @@ impl StandaloneCoalescer {
             stripes: Arc::new(stripes),
             locks,
             engine,
-            backend,
+            db,
+            sync_wal,
         }
     }
 
@@ -125,14 +129,10 @@ impl StandaloneCoalescer {
         let route = ExecRoute {
             slot: Some(slot),
             is_write: true,
-            asking: false,
-            readonly_conn: false,
         };
-        let res = self
-            .backend
-            .execute_standalone_direct(&self.engine, route, meta, args);
+        let res = exec_standalone_single(&self.db, &self.engine, route, meta, args, self.sync_wal);
         drop(lock_guard);
-        res
+        Some(res)
     }
 
     pub(crate) async fn submit(
@@ -194,18 +194,10 @@ impl StandaloneCoalescer {
             let route = ExecRoute {
                 slot: Some(slot),
                 is_write: true,
-                asking: false,
-                readonly_conn: false,
             };
             let res = {
                 let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
-                match self
-                    .backend
-                    .execute_standalone_direct(&self.engine, route, meta, &args)
-                {
-                    Some(r) => r,
-                    None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
-                }
+                exec_standalone_single(&self.db, &self.engine, route, meta, &args, self.sync_wal)
             };
             drop(slot_guard);
             self.try_complete_if_empty(q_idx, &mut guard);
@@ -220,13 +212,12 @@ impl StandaloneCoalescer {
         }
         let exec_res = {
             let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
-            match self
-                .backend
-                .execute_write_batch_direct(&self.engine, &items)
-            {
-                Some(r) => Ok(r),
-                None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
-            }
+            Ok(run_write_batch(
+                &self.db,
+                &self.engine,
+                &items,
+                self.sync_wal,
+            ))
         };
         drop(slot_guard);
         self.try_complete_if_empty(q_idx, &mut guard);
@@ -253,13 +244,12 @@ impl StandaloneCoalescer {
                 batch.into_iter().map(|p| ((p.meta, p.args), p.tx)).unzip();
             let exec_res = {
                 let _key_guard = self.locks.lock_sync_keys_only(&[first_key.as_ref()]);
-                match self
-                    .backend
-                    .execute_write_batch_direct(&self.engine, &items)
-                {
-                    Some(r) => Ok(r),
-                    None => unreachable!("StandaloneCoalescer requires StandaloneBackend"),
-                }
+                Ok(run_write_batch(
+                    &self.db,
+                    &self.engine,
+                    &items,
+                    self.sync_wal,
+                ))
             };
             drop(slot_guard);
             deliver_batch_results(exec_res, txs);

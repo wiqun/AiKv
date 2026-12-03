@@ -1,19 +1,20 @@
 //! 统一执行后端契约 (`ExecutionBackend`) 与单机后端实现 (`StandaloneBackend`).
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::sync::oneshot;
 
-use crate::common::{CommandMeta, Error, Result};
+use crate::common::{CommandFlags, CommandMeta, Error, KeySpec, Result, extract_keys, key_slot};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::pubsub::PubSubHub;
+use crate::script::{EvalRequest, ScriptOutput, ScriptRuntime};
+use crate::server::cluster_backend::ClusterBackend;
+use crate::server::coalescer::StandaloneCoalescer;
+use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{DataDB, DataSnapshot, StorageBatch, StoreView, TxOverlay};
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use crate::storage::{DataDB, DataSnapshot, StoreView, TxOverlay};
 
 pub(crate) type BatchItem = (&'static CommandMeta, Vec<Bytes>);
 
@@ -44,260 +45,395 @@ pub(crate) fn needs_read_snapshot(meta: &CommandMeta) -> bool {
     )
 }
 
-/// 命令执行路由上下文.
+/// 单机命令执行路由上下文.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct ExecRoute {
-    pub slot: Option<u16>,
-    pub is_write: bool,
-    pub asking: bool,
-    pub readonly_conn: bool,
+pub(crate) struct ExecRoute {
+    pub(crate) slot: Option<u16>,
+    pub(crate) is_write: bool,
 }
 
-/// 单机与集群统一的异步命令与批量提交后端契约.
-pub trait ExecutionBackend: Send + Sync + 'static {
-    fn check_route(
-        &self,
-        _slot: Option<u16>,
-        _is_write: bool,
-        _asking: bool,
-        _readonly_conn: bool,
-    ) -> Result<()> {
-        Ok(())
+/// 单机与集群统一的闭合执行后端 Seam: 各自拥有模式内的锁, 合批, 路由与提交策略.
+#[derive(Clone)]
+pub(crate) enum ExecutionBackend {
+    Standalone(Arc<StandaloneBackend>),
+    Cluster(Arc<ClusterBackend>),
+}
+
+impl ExecutionBackend {
+    pub(crate) fn is_cluster_enabled(&self) -> bool {
+        matches!(self, Self::Cluster(_))
     }
 
-    fn prepare_read(
-        &self,
-        _slot: Option<u16>,
-        _asking: bool,
-        _readonly_conn: bool,
-    ) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async { Ok(()) })
+    pub(crate) fn supports_pipeline_batch(&self) -> bool {
+        matches!(self, Self::Standalone(_))
     }
 
-    fn read_snapshot(&self) -> Arc<dyn StoreView>;
+    pub(crate) fn data_db(&self) -> &Arc<DataDB> {
+        match self {
+            Self::Standalone(s) => &s.db,
+            Self::Cluster(c) => c.data_db(),
+        }
+    }
 
-    fn execute_and_commit(
+    pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
+        match self {
+            Self::Standalone(s) => s.pubsub.publish(channel, payload),
+            Self::Cluster(c) => c.publish_message(channel, payload),
+        }
+    }
+
+    pub(crate) async fn handle_cluster_command(
         &self,
-        engine: Arc<CommandEngine>,
-        route: ExecRoute,
+        args: &[Bytes],
+        now_ms: u64,
+    ) -> Result<RespValue> {
+        match self {
+            Self::Standalone(_) => Err(Error::Command(
+                "This instance has cluster support disabled".into(),
+            )),
+            Self::Cluster(c) => c.handle_cluster_command(args, now_ms).await,
+        }
+    }
+
+    pub(crate) async fn execute_data_cmd(
+        &self,
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
-    ) -> BoxFuture<'_, Result<RespValue>>;
-
-    fn execute_readonly_batch(
-        &self,
-        _engine: Arc<CommandEngine>,
-        _items: Vec<BatchItem>,
-    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
-        Box::pin(async {
-            Err(Error::Command(
-                "readonly batch not supported on this backend".into(),
-            ))
-        })
-    }
-
-    fn execute_write_batch(
-        &self,
-        _engine: Arc<CommandEngine>,
-        _items: Vec<BatchItem>,
-    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
-        Box::pin(async {
-            Err(Error::Command(
-                "write batch not supported on this backend".into(),
-            ))
-        })
-    }
-
-    fn commit_batch(
-        &self,
-        slot: Option<u16>,
         asking: bool,
-        batch: StorageBatch,
-    ) -> BoxFuture<'_, Result<()>>;
-
-    fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize;
-
-    fn data_db(&self) -> &Arc<DataDB>;
-
-    fn is_cluster_enabled(&self) -> bool {
-        false
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        match self {
+            Self::Standalone(s) => s.execute_data_cmd(meta, args).await,
+            Self::Cluster(c) => c.execute_data_cmd(meta, args, asking, readonly_conn).await,
+        }
     }
 
-    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行常规读写命令.
-    fn execute_standalone_direct(
+    pub(crate) async fn execute_atom_cmd(
         &self,
-        _engine: &CommandEngine,
-        _route: ExecRoute,
-        _meta: &'static CommandMeta,
-        _args: &[Bytes],
-    ) -> Option<Result<RespValue>> {
-        None
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+        keys: &[Vec<u8>],
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        match self {
+            Self::Standalone(s) => s.execute_atom_cmd(meta, args, keys).await,
+            Self::Cluster(c) => {
+                c.execute_atom_cmd(meta, args, keys, asking, readonly_conn)
+                    .await
+            }
+        }
     }
 
-    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行只读流水线批.
-    fn execute_readonly_batch_direct(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_script_eval(
         &self,
-        _engine: &CommandEngine,
-        _items: &[BatchItem],
-    ) -> Option<Vec<Result<RespValue>>> {
-        None
+        scripts: &ScriptRuntime,
+        cmd_name: &str,
+        head: &Bytes,
+        keys: Vec<Bytes>,
+        argv: Vec<Bytes>,
+        read_only: bool,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<RespValue> {
+        match self {
+            Self::Standalone(s) => {
+                s.execute_script_eval(scripts, cmd_name, head, keys, argv, read_only)
+                    .await
+            }
+            Self::Cluster(c) => {
+                c.execute_script_eval(
+                    scripts,
+                    cmd_name,
+                    head,
+                    keys,
+                    argv,
+                    read_only,
+                    asking,
+                    readonly_conn,
+                )
+                .await
+            }
+        }
     }
 
-    /// 单机模式下允许直接在当前 `WorkerRuntime` 线程同步执行写流水线批.
-    fn execute_write_batch_direct(
+    pub(crate) async fn execute_pipeline_batch(
         &self,
-        _engine: &CommandEngine,
-        _items: &[BatchItem],
-    ) -> Option<Vec<Result<RespValue>>> {
-        None
-    }
-
-    fn handle_cluster_command<'a>(
-        &'a self,
-        _args: &'a [Bytes],
-        _now_ms: u64,
-    ) -> BoxFuture<'a, Result<RespValue>> {
-        Box::pin(async {
-            Err(Error::Command(
-                "This instance has cluster support disabled".into(),
-            ))
-        })
-    }
-}
-
-/// 单机模式执行后端: 在 `StorageWorkerPool` 内完成单跳快照读取, 命令执行与 `DataDB` 落盘.
-pub struct StandaloneBackend {
-    db: Arc<DataDB>,
-    io_pool: Arc<StorageWorkerPool>,
-    pubsub: Arc<PubSubHub>,
-    sync_wal: bool,
-}
-
-impl StandaloneBackend {
-    pub fn new(
-        db: Arc<DataDB>,
-        io_pool: Arc<StorageWorkerPool>,
-        pubsub: Arc<PubSubHub>,
-        sync_wal: bool,
-    ) -> Self {
-        Self {
-            db,
-            io_pool,
-            pubsub,
-            sync_wal,
+        items: Vec<BatchItem>,
+        has_write: bool,
+    ) -> Result<Vec<Result<RespValue>>> {
+        match self {
+            Self::Standalone(s) => s.execute_pipeline_batch(items, has_write).await,
+            Self::Cluster(_) => Err(Error::Command(
+                "pipeline batch not supported in cluster mode".into(),
+            )),
         }
     }
 }
 
-impl ExecutionBackend for StandaloneBackend {
-    fn read_snapshot(&self) -> Arc<dyn StoreView> {
-        Arc::new(self.db.owned_snapshot())
+/// 单机模式执行后端: 拥有同步/异步 `LockManager`, `StandaloneCoalescer`, 流水线合批与脚本原地提交.
+pub(crate) struct StandaloneBackend {
+    db: Arc<DataDB>,
+    io_pool: Arc<StorageWorkerPool>,
+    pubsub: Arc<PubSubHub>,
+    engine: Arc<CommandEngine>,
+    locks: Arc<LockManager>,
+    coalescer: StandaloneCoalescer,
+    sync_wal: bool,
+}
+
+impl StandaloneBackend {
+    pub(crate) fn new(
+        db: Arc<DataDB>,
+        io_pool: Arc<StorageWorkerPool>,
+        pubsub: Arc<PubSubHub>,
+        engine: Arc<CommandEngine>,
+        locks: Arc<LockManager>,
+        sync_wal: bool,
+    ) -> Self {
+        let coalescer = StandaloneCoalescer::new(
+            Arc::clone(&locks),
+            Arc::clone(&engine),
+            Arc::clone(&db),
+            sync_wal,
+        );
+        Self {
+            db,
+            io_pool,
+            pubsub,
+            engine,
+            locks,
+            coalescer,
+            sync_wal,
+        }
     }
 
-    fn execute_and_commit(
+    async fn execute_data_cmd(
         &self,
-        engine: Arc<CommandEngine>,
-        route: ExecRoute,
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
-    ) -> BoxFuture<'_, Result<RespValue>> {
-        let db = Arc::clone(&self.db);
-        let sync_wal = self.sync_wal;
-        Box::pin(async move {
-            self.io_pool
-                .run(move || exec_standalone_single(&db, &engine, route, meta, &args, sync_wal))
-                .await?
-        })
-    }
-
-    fn execute_readonly_batch(
-        &self,
-        engine: Arc<CommandEngine>,
-        items: Vec<BatchItem>,
-    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
-        let db = Arc::clone(&self.db);
-        Box::pin(async move {
-            self.io_pool
-                .run(move || run_readonly_batch(&db, &engine, &items))
-                .await
-        })
-    }
-
-    fn execute_write_batch(
-        &self,
-        engine: Arc<CommandEngine>,
-        items: Vec<BatchItem>,
-    ) -> BoxFuture<'_, Result<Vec<Result<RespValue>>>> {
-        let db = Arc::clone(&self.db);
-        let sync_wal = self.sync_wal;
-        Box::pin(async move {
-            self.io_pool
-                .run(move || run_write_batch(&db, &engine, &items, sync_wal))
-                .await
-        })
-    }
-
-    fn commit_batch(
-        &self,
-        _slot: Option<u16>,
-        _asking: bool,
-        batch: StorageBatch,
-    ) -> BoxFuture<'_, Result<()>> {
-        let db = Arc::clone(&self.db);
-        let sync_wal = self.sync_wal;
-        Box::pin(async move {
-            if batch.is_empty() {
-                return Ok(());
+    ) -> Result<RespValue> {
+        let is_ro = meta.flags.contains(CommandFlags::READONLY);
+        if has_single_first_key(meta, &args) {
+            let slot = key_slot(&args[0]);
+            if !is_ro {
+                if let Some(fast) = self.coalescer.try_fast_direct(&args[0], slot, meta, &args) {
+                    return fast;
+                }
+                return self
+                    .coalescer
+                    .submit(args[0].clone(), slot, meta, args)
+                    .await;
             }
-            self.io_pool
-                .run(move || db.apply_batch(&batch, sync_wal))
-                .await?
-        })
+            let route = ExecRoute {
+                slot: Some(slot),
+                is_write: false,
+            };
+            return exec_standalone_single(
+                &self.db,
+                &self.engine,
+                route,
+                meta,
+                &args,
+                self.sync_wal,
+            );
+        }
+
+        let arg_slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
+        let keys = extract_keys(meta, &arg_slices)?;
+        let slot = keys.first().map(|k| key_slot(k));
+        if !is_ro
+            && keys.len() == 1
+            && let Some(s) = slot
+        {
+            if let Some(fast) = self.coalescer.try_fast_direct(keys[0], s, meta, &args) {
+                return fast;
+            }
+            let key = Bytes::copy_from_slice(keys[0]);
+            return self.coalescer.submit(key, s, meta, args).await;
+        }
+
+        let route = ExecRoute {
+            slot,
+            is_write: !is_ro,
+        };
+        if matches!(meta.name, "KEYS" | "SCAN") {
+            let db = Arc::clone(&self.db);
+            let engine = Arc::clone(&self.engine);
+            let sync_wal = self.sync_wal;
+            return self
+                .io_pool
+                .run(move || exec_standalone_single(&db, &engine, route, meta, &args, sync_wal))
+                .await?;
+        }
+        if is_ro {
+            return exec_standalone_single(
+                &self.db,
+                &self.engine,
+                route,
+                meta,
+                &args,
+                self.sync_wal,
+            );
+        }
+        self.exec_write_locked(&keys, route, meta, &args).await
     }
 
-    fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
-        self.pubsub.publish(channel, payload)
-    }
-
-    fn data_db(&self) -> &Arc<DataDB> {
-        &self.db
-    }
-
-    fn execute_standalone_direct(
+    async fn execute_atom_cmd(
         &self,
-        engine: &CommandEngine,
+        meta: &'static CommandMeta,
+        args: Vec<Bytes>,
+        keys: &[Vec<u8>],
+    ) -> Result<RespValue> {
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let route = ExecRoute {
+            slot: key_refs.first().map(|k| key_slot(k)),
+            is_write: true,
+        };
+        self.exec_write_locked(&key_refs, route, meta, &args).await
+    }
+
+    async fn exec_write_locked(
+        &self,
+        keys: &[&[u8]],
         route: ExecRoute,
         meta: &'static CommandMeta,
         args: &[Bytes],
-    ) -> Option<Result<RespValue>> {
-        Some(exec_standalone_single(
+    ) -> Result<RespValue> {
+        if let Some(_guard) = self.locks.try_lock_keys_write_sync(keys) {
+            return exec_standalone_single(
+                &self.db,
+                &self.engine,
+                route,
+                meta,
+                args,
+                self.sync_wal,
+            );
+        }
+        let _slot_guards = self.locks.lock_slot_reads_async(keys).await;
+        let _key_guards = self.locks.lock_sync_keys_only(keys);
+        exec_standalone_single(&self.db, &self.engine, route, meta, args, self.sync_wal)
+    }
+
+    async fn execute_script_eval(
+        &self,
+        scripts: &ScriptRuntime,
+        cmd_name: &str,
+        head: &Bytes,
+        keys: Vec<Bytes>,
+        argv: Vec<Bytes>,
+        read_only: bool,
+    ) -> Result<RespValue> {
+        let _guard = if read_only {
+            None
+        } else {
+            let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
+            Some(self.locks.lock_slots_exclusive(&key_refs).await)
+        };
+        let view: Arc<dyn StoreView> = if !read_only && !keys.is_empty() {
+            Arc::clone(&self.db) as Arc<dyn StoreView>
+        } else {
+            Arc::new(self.db.owned_snapshot())
+        };
+        let commit_target = (!read_only).then(|| (Arc::clone(&self.db), self.sync_wal));
+        let (tx, rx) = oneshot::channel();
+        let on_done = move |mut res: Result<ScriptOutput>| {
+            if let (Ok(out), Some((db, sync_wal))) = (&mut res, &commit_target)
+                && !out.batch.is_empty()
+                && let Err(err) = db.apply_batch(&out.batch, *sync_wal)
+            {
+                res = Err(err);
+            }
+            let _ = tx.send(res);
+        };
+        let req = EvalRequest {
+            view,
+            keys,
+            argv,
+            read_only,
+        };
+        submit_script_eval(scripts, cmd_name, head, req, on_done)?;
+        let out = rx
+            .await
+            .map_err(|_| Error::Script("script worker dropped before completion".into()))??;
+        Ok(out.value)
+    }
+
+    async fn execute_pipeline_batch(
+        &self,
+        items: Vec<BatchItem>,
+        has_write: bool,
+    ) -> Result<Vec<Result<RespValue>>> {
+        if !has_write {
+            return Ok(run_readonly_batch(&self.db, &self.engine, &items));
+        }
+        let mut write_keys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        for (meta, args) in &items {
+            if !meta.flags.contains(CommandFlags::READONLY) {
+                let slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
+                for k in extract_keys(meta, &slices)? {
+                    write_keys.push(k.to_vec());
+                }
+            }
+        }
+        let key_refs: Vec<&[u8]> = write_keys.iter().map(Vec::as_slice).collect();
+        if let Some(_guard) = self.locks.try_lock_keys_write_sync(&key_refs) {
+            return Ok(run_write_batch(
+                &self.db,
+                &self.engine,
+                &items,
+                self.sync_wal,
+            ));
+        }
+        let _slot_guards = self.locks.lock_slot_reads_async(&key_refs).await;
+        let _key_guards = self.locks.lock_sync_keys_only(&key_refs);
+        Ok(run_write_batch(
             &self.db,
-            engine,
-            route,
-            meta,
-            args,
+            &self.engine,
+            &items,
             self.sync_wal,
         ))
     }
-
-    fn execute_readonly_batch_direct(
-        &self,
-        engine: &CommandEngine,
-        items: &[BatchItem],
-    ) -> Option<Vec<Result<RespValue>>> {
-        Some(run_readonly_batch(&self.db, engine, items))
-    }
-
-    fn execute_write_batch_direct(
-        &self,
-        engine: &CommandEngine,
-        items: &[BatchItem],
-    ) -> Option<Vec<Result<RespValue>>> {
-        Some(run_write_batch(&self.db, engine, items, self.sync_wal))
-    }
 }
 
-fn exec_standalone_single(
+pub(crate) fn submit_script_eval<F>(
+    scripts: &ScriptRuntime,
+    cmd_name: &str,
+    head: &Bytes,
+    req: EvalRequest,
+    on_done: F,
+) -> Result<()>
+where
+    F: FnOnce(Result<ScriptOutput>) + Send + 'static,
+{
+    if cmd_name.starts_with("EVALSHA") {
+        let sha = std::str::from_utf8(head)
+            .map_err(|_| Error::NoScript("No matching script. Please use EVAL.".into()))?;
+        scripts.submit_evalsha(sha, req, on_done)?;
+    } else {
+        scripts.submit_eval(head, req, on_done)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn has_single_first_key(meta: &CommandMeta, args: &[Bytes]) -> bool {
+    !args.is_empty()
+        && matches!(
+            meta.key_spec,
+            KeySpec::Range {
+                first: 1,
+                last: 1,
+                step: 1
+            } | KeySpec::Range {
+                first: 1,
+                last: -1,
+                step: 1
+            } if matches!(meta.key_spec, KeySpec::Range { last: 1, .. }) || args.len() == 1
+        )
+}
+
+pub(crate) fn exec_standalone_single(
     db: &DataDB,
     engine: &CommandEngine,
     route: ExecRoute,
