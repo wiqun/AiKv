@@ -25,12 +25,13 @@ use crate::cluster::migration::{
 };
 use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::raft_log_db::RaftLogDB;
-use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState};
-use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcDispatchFn, RpcRequest, RpcServer};
-use crate::cluster::sync::{
-    SyncCtx, dispatch_rpc, leader_sync_loop, map_raft_read_err_for_slot,
-    map_raft_write_err_for_slot, propose_meta_via_leader,
+use crate::cluster::route::{
+    MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState, map_raft_read_err_for_slot,
+    map_raft_write_err_for_slot,
 };
+use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcServer};
+use crate::cluster::rpc_router::build_rpc_router;
+use crate::cluster::sync::{SyncCtx, leader_sync_loop, propose_meta_via_leader};
 use crate::cluster::types::{
     ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
     data_group_id,
@@ -184,10 +185,8 @@ impl ClusterNode {
     /// 引导全部共识组 (`MetaRaft` + `DataGroup`) 成员并由 Leader 发布初始均匀路由快照.
     pub async fn bootstrap(&self, peers: Vec<NodeEndpoint>) -> Result<()> {
         self.register_peers(&peers);
-        let mut nodes_map = BTreeMap::new();
         let mut raft_nodes = BTreeMap::new();
         for ep in &peers {
-            nodes_map.insert(ep.node_id, ep.clone());
             raft_nodes.insert(ep.node_id, BasicNode::new(ep.raft_addr.clone()));
         }
         for (&gid, raft) in self.groups.iter() {
@@ -198,7 +197,7 @@ impl ClusterNode {
             }
             let _ = gid;
         }
-        let initial_route = RouteSnapshot::new_uniform(nodes_map, self.data_group_count);
+        let initial_route = RouteSnapshot::from_peers_uniform(&peers, self.data_group_count, false);
         let meta_leader = self
             .wait_group_leader(META_GROUP_ID, Duration::from_secs(5))
             .await
@@ -694,7 +693,13 @@ async fn start_runtime(
 ) -> Result<NodeRuntime> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let append_workers = Arc::new(AppendWorkerPool::start(&sync_ctx.groups, &shutdown_rx));
-    let handler = build_rpc_dispatcher(&sync_ctx, &append_workers, pubsub, migration);
+    let handler = build_rpc_router(
+        &sync_ctx.groups,
+        &append_workers,
+        pubsub,
+        &sync_ctx.route_store,
+        migration,
+    );
     let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
     let heartbeat_task = tokio::spawn(heartbeat_loop(
         Arc::clone(&sync_ctx.groups),
@@ -708,29 +713,6 @@ async fn start_runtime(
         shutdown_tx,
         heartbeat_task,
         leader_sync_task,
-    })
-}
-
-fn build_rpc_dispatcher(
-    sync_ctx: &SyncCtx,
-    append_workers: &Arc<AppendWorkerPool>,
-    pubsub: &Arc<PubSubHub>,
-    migration: &Arc<MigrationManager>,
-) -> RpcDispatchFn {
-    let groups = Arc::clone(&sync_ctx.groups);
-    let workers = Arc::clone(append_workers);
-    let ps = Arc::clone(pubsub);
-    let rs = sync_ctx.route_store.clone();
-    let mig = Arc::clone(migration);
-    Arc::new(move |req| {
-        if let RpcRequest::AppendEntries { group_id, rpc } = req {
-            return workers.enqueue(group_id, rpc);
-        }
-        let g = Arc::clone(&groups);
-        let p = Arc::clone(&ps);
-        let r = rs.clone();
-        let m = Arc::clone(&mig);
-        Box::pin(async move { dispatch_rpc(&g, &p, &r, &m, req).await })
     })
 }
 

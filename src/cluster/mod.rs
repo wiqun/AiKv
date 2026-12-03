@@ -10,6 +10,7 @@ mod node;
 mod raft_log_db;
 mod route;
 mod rpc;
+mod rpc_router;
 mod sync;
 mod types;
 
