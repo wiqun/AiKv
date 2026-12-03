@@ -124,7 +124,7 @@ fn find_leader_idx(harnesses: &[TestNodeHarness], group_id: GroupId) -> usize {
         .expect("must have leader")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clu_raft_batch_pubsub_01_three_node_replication_failover_and_broadcast() {
     let mut nodes = start_3_node_cluster(2, 500).await;
 

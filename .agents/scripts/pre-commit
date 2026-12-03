@@ -41,6 +41,9 @@ fi
 if [ -f "Cargo.toml" ] && echo "$staged" | grep -qE '(\.rs$|Cargo\.(toml|lock)$)'; then
     cargo fmt --check
     cargo clippy --all-targets --all-features -- -D warnings
+    if [ -f ".cargo/config.toml" ] && ! echo "$staged" | grep -q '^Cargo\.lock$'; then
+        git checkout -- Cargo.lock 2>/dev/null || true
+    fi
 fi
 
 echo "=== pre-commit: all checks passed ==="
