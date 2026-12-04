@@ -6,50 +6,58 @@
 
 ```mermaid
 flowchart LR
-    Worker["连接 / 工作线程"] -->|"Relaxed 原子自增 / 直方图记录"| Metrics["ServerMetrics 实例"]
+    Worker["连接 / 工作线程"] -->|"按 CommandMeta.id 原子自增 / 直方图"| Metrics["ServerMetrics 实例"]
+    Sampler["200ms 采样器"] -->|"sample_tick()"| Metrics
     Metrics -->|"snapshot() 无锁采集"| Snap["MetricsSnapshot"]
     Snap --> Info["INFO / 运维观测消费"]
 ```
 
 - **实例级隔离**: `ServerMetrics` 严禁依赖进程级全局可变静态变量; 不同测试或服务实例各自持有独立 `Arc<ServerMetrics>`, 互不干扰.
-- **零外部遥测 SDK**: 全热路径仅执行原子计数与直方图记录, 不引入 OTel 或 Prometheus 重型依赖.
+- **零外部遥测 SDK 与零堆锁**: 全热路径仅执行定长静态槽 (`COMMAND_COUNT = 146` 与 13 槽 `ErrorStatKind`) 原子计数与直方图记录, 16 槽滑动窗口仅由 200ms 采样器刷新, 不引入 OTel 或 Prometheus 重型依赖.
 
 ## 2. 接口定义与指标分组
 
 ```rust
-#[repr(usize)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetricOp {
-    Read = 0,
-    Write = 1,
-    Script = 2,
-    AtomExec = 3,
-    PubSub = 4,
-    ClusterAdmin = 5,
+pub enum ErrorStatKind {
+    Err, WrongType, CrossSlot, Moved, Ask, TryAgain, ClusterDown,
+    NoScript, BusyKey, NoAuth, ReadOnly, WrongPass, NoProto,
 }
 
-pub struct ServerMetrics { /* 无锁原子字段 */ }
+pub struct CommandStatSnapshot {
+    pub calls: u64,
+    pub failed_calls: u64,
+    pub duration: HistogramSnapshot,
+}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     pub active_connections: u64,
     pub total_connections: u64,
+    pub rejected_connections: u64,
     pub total_commands: u64,
     pub total_errors: u64,
+    pub net_input_bytes: u64,
+    pub net_output_bytes: u64,
+    pub keyspace_hits: u64,
+    pub keyspace_misses: u64,
     pub cross_slot_rejects: u64,
     pub redirect_moved: u64,
     pub redirect_ask: u64,
     pub eval_cache_hits: u64,
     pub eval_cache_misses: u64,
     pub pubsub_published: u64,
-    pub op_counts: [u64; 6],
-    pub op_durations: [HistogramSnapshot; 6],
+    pub instantaneous_ops_per_sec: u64,
+    pub instantaneous_input_kbps: f64,
+    pub instantaneous_output_kbps: f64,
+    pub cmd_stats: Vec<CommandStatSnapshot>,
+    pub error_counts: [u64; 13],
 }
 ```
 
 - **操作方法**:
-  - `ServerMetrics::new() -> Self`: 构造全零初始化指标实例;
-  - `connection_opened(&self)` / `connection_closed(&self)`: 维护活跃连接数与累计连接数 (`connection_closed` 采用 CAS 饱和减 1, 确保活跃连接数不会因重复关闭下溢回卷);
-  - `record_op(&self, op: MetricOp, duration_us: u64)`: 递增 `total_commands` 与对应 `op_counts[op]`, 并向 `op_durations[op]` 记录微秒耗时;
-  - `record_error(&self)`, `record_cross_slot_reject(&self)`, `record_redirect_moved(&self)`, `record_redirect_ask(&self)`, `record_eval_cache_hit(&self)`, `record_eval_cache_miss(&self)`, `record_pubsub_published(&self)`;
-  - `snapshot(&self) -> MetricsSnapshot`: 采集当前原子快照与各操作延迟直方图快照.
+  - `ServerMetrics::new() -> Self`: 构造全零初始化指标实例 (堆上分配 `Box<[PaddedCmdStat; COMMAND_COUNT]>`);
+  - `connection_opened(&self)` / `connection_closed(&self)` / `record_rejected_connection(&self)`;
+  - `record_command(&self, cmd_id: u16, duration_us: u64, failed: bool)`: 递增 `total_commands` 与 `cmd_stats[cmd_id]`;
+  - `record_error_kind(&self, kind: ErrorStatKind)` / `record_error_resp(&self, msg: &str)`;
+  - `record_net_input_bytes(&self, bytes: u64)` / `record_net_output_bytes(&self, bytes: u64)`;
+  - `record_keyspace_hit(&self)` / `record_keyspace_miss(&self)`;
+  - `sample_tick(&self)` / `sample_tick_at(&self, now_ms: u64)` 与 `snapshot(&self) -> MetricsSnapshot`.

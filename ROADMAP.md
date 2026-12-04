@@ -10,7 +10,7 @@
   3. 补齐 `CompactionPointReader::get_cf(&self, cf_id: u32, user_key: &[u8])` (支撑 `SubkeyFilter` 跨 CF 无锁点查 `MetaCF`);
   4. 补齐 `WriteOptions { sync: true }` 同步刷盘与 `DB::sync_wal(&self) -> Result<()>` (支撑 `RaftLogDB` 异步 `IOFlushed` 攒批刷盘).
 - **P1 增量扩展 (已在 `AiDb` 上游落地并接入)**:
-  1. `DB::cf_level_stats` 与 `DB::approximate_size_cf` (支撑 `INFO` 运维指标与按 `Slot` 体积均衡);
+  1. `DB::storage_metrics` (支撑 `INFO # AiDb` LSM 层级观测与 `# Keyspace` 体积/序列号统计);
   2. `DB::delete_files_in_range_cf` (支撑 `SlotMigration`, 离组清理与日志裁剪后零墓碑物理卸载整文件 SST).
 
 ## 1. 组件装配拓扑与分阶段门禁

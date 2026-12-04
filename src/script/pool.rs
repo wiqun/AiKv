@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -153,6 +153,7 @@ struct QueueState {
 /// 专用 OS 线程池, 每线程独占 `1` 个 `!Send` `LuaSandbox`.
 pub(crate) struct WorkerPool {
     state: Arc<(Mutex<QueueState>, Condvar)>,
+    worker_mem_bytes: Vec<Arc<AtomicUsize>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -173,6 +174,7 @@ impl WorkerPool {
         ));
         let mut handles = Vec::with_capacity(count);
         let mut init_rxs = Vec::with_capacity(count);
+        let mut worker_mem_bytes = Vec::with_capacity(count);
 
         for idx in 0..count {
             let (tx, rx) = mpsc::sync_channel::<Result<()>>(1);
@@ -181,9 +183,12 @@ impl WorkerPool {
             let eng = Arc::clone(&engine);
             let ep = Arc::clone(&epoch);
             let scfg = cfg.clone();
+            let mem = Arc::new(AtomicUsize::new(0));
+            let mem_w = Arc::clone(&mem);
+            worker_mem_bytes.push(mem);
             let handle = thread::Builder::new()
                 .name(format!("aikv-lua-{idx}"))
-                .spawn(move || worker_loop(scfg, st, eng, ep, tx))
+                .spawn(move || worker_loop(scfg, st, eng, ep, mem_w, tx))
                 .map_err(|e| Error::Script(format!("failed spawning Lua worker thread: {e}")))?;
             handles.push(handle);
         }
@@ -192,7 +197,18 @@ impl WorkerPool {
             rx.recv()
                 .map_err(|_| Error::Script("Lua worker exited during initialization".into()))??;
         }
-        Ok(Self { state, handles })
+        Ok(Self {
+            state,
+            worker_mem_bytes,
+            handles,
+        })
+    }
+
+    pub(crate) fn used_memory_bytes(&self) -> usize {
+        self.worker_mem_bytes
+            .iter()
+            .map(|m| m.load(Ordering::Relaxed))
+            .sum()
     }
 
     pub(crate) fn submit(&self, task: WorkerTask) -> Result<()> {
@@ -226,10 +242,12 @@ fn worker_loop(
     state: Arc<(Mutex<QueueState>, Condvar)>,
     engine: Arc<CommandEngine>,
     epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
+    mem_bytes: Arc<AtomicUsize>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
     let mut sandbox = match LuaSandbox::new(&cfg, engine) {
         Ok(sb) => {
+            mem_bytes.store(sb.used_memory(), Ordering::Relaxed);
             let _ = init_tx.send(Ok(()));
             sb
         }
@@ -261,11 +279,14 @@ fn worker_loop(
                 on_done,
             } => {
                 let res = sandbox.execute(epoch(), &input);
+                mem_bytes.store(sandbox.used_memory(), Ordering::Relaxed);
                 drop(guard);
                 on_done(res);
             }
             WorkerTask::Validate { source, on_done } => {
-                on_done(sandbox.validate_syntax(&source));
+                let res = sandbox.validate_syntax(&source);
+                mem_bytes.store(sandbox.used_memory(), Ordering::Relaxed);
+                on_done(res);
             }
         }
     }

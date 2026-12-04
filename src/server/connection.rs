@@ -63,11 +63,11 @@ pub(crate) async fn serve_connection(
             maybe_msg = sub_rx.recv(), if !conn.subscribed_channels.is_empty() => {
                 let Some(msg) = maybe_msg else { break; };
                 encode(&pubsub_to_resp(msg), conn.protocol, &mut write_buf);
-                if write_flush(&mut stream, &mut write_buf).await.is_err() {
+                if write_flush(&mut stream, &mut write_buf, &dispatcher.metrics).await.is_err() {
                     break;
                 }
             }
-            read_res = read_into_parser(&mut stream, &mut parser, timeout_dur) => {
+            read_res = read_into_parser(&mut stream, &mut parser, timeout_dur, &dispatcher.metrics) => {
                 let Ok(true) = read_res else { break; };
                 if !handle_parsed_frames(&mut stream, &mut parser, &dispatcher, &mut conn, &mut write_buf).await {
                     break;
@@ -97,22 +97,25 @@ async fn handle_parsed_frames(
             conn.protocol,
             write_buf,
         );
-        let _ = write_flush(stream, write_buf).await;
+        let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
         return false;
     }
     match drain_parsed_frames(parser, dispatcher, conn, write_buf).await {
-        Ok(true) => write_flush(stream, write_buf).await.is_ok(),
+        Ok(true) => write_flush(stream, write_buf, &dispatcher.metrics)
+            .await
+            .is_ok(),
         Ok(false) => {
-            let _ = write_flush(stream, write_buf).await;
+            let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
             false
         }
         Err(err) => {
+            dispatcher.metrics.record_error_resp(&err.to_resp_error());
             encode(
                 &RespValue::Error(err.to_resp_error()),
                 conn.protocol,
                 write_buf,
             );
-            let _ = write_flush(stream, write_buf).await;
+            let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
             false
         }
     }
@@ -176,11 +179,17 @@ fn encode_list(list: &[RespValue], ver: ProtocolVersion, dst: &mut BytesMut) {
     }
 }
 
-async fn write_flush(stream: &mut TcpStream, buf: &mut BytesMut) -> std::io::Result<()> {
+async fn write_flush(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    metrics: &crate::common::ServerMetrics,
+) -> std::io::Result<()> {
     if buf.is_empty() {
         return Ok(());
     }
+    let len = buf.len() as u64;
     stream.write_all(buf).await?;
+    metrics.record_net_output_bytes(len);
     buf.clear();
     Ok(())
 }
@@ -189,6 +198,7 @@ async fn read_into_parser(
     stream: &mut TcpStream,
     parser: &mut RespParser,
     timeout: Option<Duration>,
+    metrics: &crate::common::ServerMetrics,
 ) -> std::io::Result<bool> {
     let (buf, max_buf) = parser.read_buf_parts();
     if buf.len() > max_buf {
@@ -205,6 +215,9 @@ async fn read_into_parser(
             })??,
         None => stream.read_buf(buf).await?,
     };
+    if n > 0 {
+        metrics.record_net_input_bytes(n as u64);
+    }
     Ok(n > 0)
 }
 

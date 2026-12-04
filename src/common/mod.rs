@@ -19,5 +19,6 @@ pub(crate) use config::{
     INLINE_STRING_THRESHOLD_BYTES, MAX_COLLECTION_ELEMENT_BYTES, is_bitfield_lsb_first,
 };
 pub use error::{Error, Result};
-pub use metrics::{MetricOp, MetricsSnapshot, ServerMetrics};
+pub(crate) use metrics::ALL_ERROR_KINDS;
+pub use metrics::{CommandStatSnapshot, ErrorStatKind, MetricsSnapshot, ServerMetrics};
 pub(crate) use slot::{SLOT_COUNT, key_slot, single_slot};

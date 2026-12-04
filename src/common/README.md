@@ -22,7 +22,7 @@
 - 错误与开关: `Error`, `Result`, `is_bitfield_lsb_first`
 - 配置与常量: `AiKvConfig`, `ServerConfig`, `StorageConfig`, `ScriptConfig`, `ClusterConfig`, `DEFAULT_DB_INDEX`, `INLINE_STRING_THRESHOLD_BYTES`, `CHUNKED_STRING_SEGMENT_BYTES`, `MAX_COLLECTION_ELEMENT_BYTES`, `COLLECTION_KEY_FORBIDDEN_BYTE`
 - 路由与命令: `SLOT_COUNT`, `key_slot`, `single_slot`, `CommandCategory`, `CommandFlags`, `KeySpec`, `CommandMeta`, `lookup_bytes`, `all_commands`, `command_count`, `check_arity`, `extract_keys`
-- 原子指标: `MetricOp`, `ServerMetrics`, `MetricsSnapshot`
+- 原子指标: `CommandStatSnapshot`, `ErrorStatKind`, `ServerMetrics`, `MetricsSnapshot`
 
 ## 4. 关联决策与详细契约导航
 

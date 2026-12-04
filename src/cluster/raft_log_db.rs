@@ -451,10 +451,22 @@ fn encode_entry_key(group_id: GroupId, index: u64) -> Vec<u8> {
     k
 }
 
+/// `RaftLogDB` 精简观测快照.
+#[derive(Debug, Clone, Default)]
+pub struct RaftLogMetrics {
+    pub storage: aidb::StorageMetrics,
+    pub block_cache_usage_bytes: usize,
+    pub write_buffer_manager_used_bytes: usize,
+    pub wal_written_bytes: u64,
+    pub write_stall_count: u64,
+}
+
 /// 节点级物理隔离共识日志实例 (`RaftLogDB`), 独占写缓冲与块缓存, 可选共享 `TableCache`.
 pub struct RaftLogDB {
     db: Arc<DB>,
     cf: ColumnFamilyHandle,
+    block_cache: Arc<BlockCache>,
+    wbm: Arc<WriteBufferManager>,
     caches: CacheMap,
     worker: LogIoWorker,
 }
@@ -468,9 +480,9 @@ impl RaftLogDB {
         let block_cache = BlockCache::with_capacity(cfg.raft_block_cache_bytes, None);
         let wbm = Arc::new(WriteBufferManager::new(cfg.raft_write_buffer_bytes, true));
         let resources = DBSharedResources {
-            block_cache: Some(block_cache),
+            block_cache: Some(Arc::clone(&block_cache)),
             table_cache: shared_table_cache,
-            write_buffer_manager: Some(wbm),
+            write_buffer_manager: Some(Arc::clone(&wbm)),
         };
         let cf_opts = ColumnFamilyOptions {
             write_buffer_size: cfg.raft_write_buffer_bytes,
@@ -488,9 +500,23 @@ impl RaftLogDB {
         Ok(Self {
             db,
             cf,
+            block_cache,
+            wbm,
             caches,
             worker,
         })
+    }
+
+    pub fn metrics_snapshot(&self) -> RaftLogMetrics {
+        let st = self.db.statistics().snapshot();
+        let write_stall_count: u64 = st.write_stall_counts.iter().sum();
+        RaftLogMetrics {
+            storage: self.db.storage_metrics(),
+            block_cache_usage_bytes: self.block_cache.usage_bytes(),
+            write_buffer_manager_used_bytes: self.wbm.memory_usage(),
+            wal_written_bytes: st.wal_written_bytes,
+            write_stall_count,
+        }
     }
 
     pub fn group_log_store(self: &Arc<Self>, group_id: GroupId) -> GroupLogStore {

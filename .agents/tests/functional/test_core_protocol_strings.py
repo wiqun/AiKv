@@ -99,20 +99,25 @@ def test_string_binary_and_chunked_partial_rw(
 
 @pytest.mark.core
 def test_info_storage_memory_gauges_and_config_get(target: TargetContext) -> None:
-    """校验 INFO 全量/分段过滤(含新增 Storage 内存账本指标)与 CONFIG GET."""
+    """校验 INFO 默认/全量/分段过滤 (含 # AiDb 内存账本与标准分段) 与 CONFIG GET."""
     raw = target.raw_client
     full = raw.execute_command("INFO")
     if isinstance(full, bytes):
         full_text = full.decode("utf-8")
         for field in (
             "aikv_version:",
+            "redis_version:",
             "bitfield_mode:",
+            "used_memory_rss:",
+            "total_connections_received:",
             "block_cache_usage_bytes:",
             "write_buffer_manager_used_bytes:",
             "table_cache_entries:",
+            "num_files_at_level[default]:",
             "cluster_enabled:",
         ):
             assert field in full_text, f"INFO 缺少关键字段 {field}"
+        assert "# Commandstats" not in full_text
     else:
         assert "aikv_version" in full
         for field in (
@@ -122,14 +127,21 @@ def test_info_storage_memory_gauges_and_config_get(target: TargetContext) -> Non
         ):
             assert int(full[field]) >= 0
 
-    storage_only = raw.execute_command("INFO", "storage")
-    if isinstance(storage_only, bytes):
-        s_text = storage_only.decode("utf-8")
+    all_info = raw.execute_command("INFO", "all")
+    if isinstance(all_info, bytes):
+        all_text = all_info.decode("utf-8")
+        assert "# Commandstats" in all_text
+        assert "# Latencystats" in all_text
+
+    aidb_only = raw.execute_command("INFO", "aidb")
+    if isinstance(aidb_only, bytes):
+        s_text = aidb_only.decode("utf-8")
+        assert "# AiDb" in s_text
         assert "block_cache_usage_bytes:" in s_text
         assert "# Server" not in s_text
     else:
-        assert "block_cache_usage_bytes" in storage_only
-        assert "aikv_version" not in storage_only
+        assert "block_cache_usage_bytes" in aidb_only
+        assert "aikv_version" not in aidb_only
 
     cfg = raw.execute_command("CONFIG", "GET", "*")
     assert cfg, "CONFIG GET * 不应为空"

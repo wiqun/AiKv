@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use parking_lot::RwLock;
 
-use crate::codec::VersionGenerator;
-use crate::common::{CommandCategory, CommandMeta, Error, Result, check_arity};
-use crate::engine::context::ExecCtx;
+use crate::codec::{VersionGenerator, decode_meta_header};
+use crate::common::{
+    CommandCategory, CommandFlags, CommandMeta, Error, Result, ServerMetrics, check_arity,
+};
+use crate::engine::context::{ExecCtx, is_expired};
 use crate::protocol::RespValue;
-use crate::storage::{StorageBatch, StoreView, TxOverlay};
+use crate::storage::{CfKind, StorageBatch, StoreView, TxOverlay};
 
 mod atom;
 mod bitmap;
@@ -27,22 +30,57 @@ pub(crate) use atom::extract_atom_exec_keys;
 pub(crate) use context::ManualClock;
 pub(crate) use context::{Clock, SystemClock};
 
+/// 最近一次 `DBSIZE` 扫描的精确键空间统计快照.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyspaceScanSnapshot {
+    pub keys: u64,
+    pub expires: u64,
+    pub avg_ttl_ms: u64,
+    pub scanned_at_sec: u64,
+}
+
 /// 唯一同步命令引擎.
 pub struct CommandEngine {
     versions: VersionGenerator,
     clock: Arc<dyn Clock>,
+    metrics: Option<Arc<ServerMetrics>>,
+    keyspace_cache: RwLock<KeyspaceScanSnapshot>,
 }
 
 impl CommandEngine {
+    #[cfg(test)]
     pub fn new(node_id: u16) -> Result<Self> {
-        Self::with_clock(node_id, Arc::new(SystemClock))
+        Self::with_clock_and_metrics(node_id, Arc::new(SystemClock), None)
     }
 
+    pub fn with_metrics(node_id: u16, metrics: Arc<ServerMetrics>) -> Result<Self> {
+        Self::with_clock_and_metrics(node_id, Arc::new(SystemClock), Some(metrics))
+    }
+
+    #[cfg(test)]
     pub fn with_clock(node_id: u16, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::with_clock_and_metrics(node_id, clock, None)
+    }
+
+    pub fn with_clock_and_metrics(
+        node_id: u16,
+        clock: Arc<dyn Clock>,
+        metrics: Option<Arc<ServerMetrics>>,
+    ) -> Result<Self> {
         Ok(Self {
             versions: VersionGenerator::new(node_id)?,
             clock,
+            metrics,
+            keyspace_cache: RwLock::new(KeyspaceScanSnapshot::default()),
         })
+    }
+
+    pub fn keyspace_scan_snapshot(&self) -> KeyspaceScanSnapshot {
+        *self.keyspace_cache.read()
+    }
+
+    pub(crate) fn update_keyspace_cache(&self, snap: KeyspaceScanSnapshot) {
+        *self.keyspace_cache.write() = snap;
     }
 
     pub fn versions(&self) -> &VersionGenerator {
@@ -79,28 +117,29 @@ impl CommandEngine {
         args: &[Bytes],
     ) -> Result<RespValue> {
         check_arity(meta, args.len() + 1)?;
+        let now_ms = self.clock.now_ms();
+        if meta.flags.contains(CommandFlags::READONLY)
+            && let Some(metrics) = &self.metrics
+        {
+            let tracked = ReadLookupView {
+                base: overlay,
+                metrics,
+                now_ms,
+            };
+            let mut ro_overlay = TxOverlay::new_direct(&tracked);
+            let mut ctx = ExecCtx {
+                engine: self,
+                overlay: &mut ro_overlay,
+                now_ms,
+            };
+            return dispatch_category(&mut ctx, meta, args);
+        }
         let mut ctx = ExecCtx {
             engine: self,
             overlay,
-            now_ms: self.clock.now_ms(),
+            now_ms,
         };
-        match meta.category {
-            CommandCategory::String => string::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Bitmap => bitmap::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Hash => hash::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Set => set::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::List => list::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::ZSet => zset::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Stream => stream::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Json => json::dispatch(&mut ctx, meta.name, args),
-            CommandCategory::Transaction if meta.name == "ATOM.EXEC" => {
-                atom::dispatch(&mut ctx, args)
-            }
-            CommandCategory::Key | CommandCategory::Server => {
-                key::dispatch(&mut ctx, meta.name, args)
-            }
-            _ => Err(Error::UnknownCommand(meta.name.to_string())),
-        }
+        dispatch_category(&mut ctx, meta, args)
     }
 
     /// 独立执行单条命令并返回 `(RespValue, StorageBatch)`.
@@ -141,6 +180,76 @@ impl CommandEngine {
     ) -> Result<RespValue> {
         let mut overlay = TxOverlay::new_direct(view);
         self.execute_meta_in_overlay(&mut overlay, meta, args)
+    }
+}
+
+fn dispatch_category(
+    ctx: &mut ExecCtx<'_, '_>,
+    meta: &'static CommandMeta,
+    args: &[Bytes],
+) -> Result<RespValue> {
+    match meta.category {
+        CommandCategory::String => string::dispatch(ctx, meta.name, args),
+        CommandCategory::Bitmap => bitmap::dispatch(ctx, meta.name, args),
+        CommandCategory::Hash => hash::dispatch(ctx, meta.name, args),
+        CommandCategory::Set => set::dispatch(ctx, meta.name, args),
+        CommandCategory::List => list::dispatch(ctx, meta.name, args),
+        CommandCategory::ZSet => zset::dispatch(ctx, meta.name, args),
+        CommandCategory::Stream => stream::dispatch(ctx, meta.name, args),
+        CommandCategory::Json => json::dispatch(ctx, meta.name, args),
+        CommandCategory::Transaction if meta.name == "ATOM.EXEC" => atom::dispatch(ctx, args),
+        CommandCategory::Key | CommandCategory::Server => key::dispatch(ctx, meta.name, args),
+        _ => Err(Error::UnknownCommand(meta.name.to_string())),
+    }
+}
+
+struct ReadLookupView<'a> {
+    base: &'a dyn StoreView,
+    metrics: &'a ServerMetrics,
+    now_ms: u64,
+}
+
+impl ReadLookupView<'_> {
+    fn record_meta_result(&self, raw: Option<&Bytes>) {
+        let hit = raw.is_some_and(|bytes| {
+            decode_meta_header(bytes).is_ok_and(|hdr| !is_expired(hdr.expire_ms, self.now_ms))
+        });
+        if hit {
+            self.metrics.record_keyspace_hit();
+        } else {
+            self.metrics.record_keyspace_miss();
+        }
+    }
+}
+
+impl StoreView for ReadLookupView<'_> {
+    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+        let res = self.base.get_pinned(cf, key)?;
+        if cf == CfKind::Meta {
+            self.record_meta_result(res.as_ref());
+        }
+        Ok(res)
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let res = self.base.multi_get_pinned(cf, keys)?;
+        if cf == CfKind::Meta {
+            for item in &res {
+                self.record_meta_result(item.as_ref());
+            }
+        }
+        Ok(res)
+    }
+
+    fn scan_range(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.base.scan_range(cf, start, end, reverse, visitor)
     }
 }
 

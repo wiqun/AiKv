@@ -106,17 +106,36 @@ fn match_live_meta_key(
     Some(user_key.to_vec())
 }
 
-pub(super) fn count_live_keys(view: &dyn StoreView, now_ms: u64) -> Result<usize> {
-    let mut count = 0usize;
+pub(super) fn scan_keyspace_stats(
+    view: &dyn StoreView,
+    now_ms: u64,
+) -> Result<crate::engine::KeyspaceScanSnapshot> {
+    let mut keys = 0u64;
+    let mut expires = 0u64;
+    let mut ttl_sum_ms = 0u128;
     view.scan_range(CfKind::Meta, &[], None, false, &mut |_, v| {
         if let Ok(hdr) = decode_meta_header(v)
             && !is_expired(hdr.expire_ms, now_ms)
         {
-            count += 1;
+            keys += 1;
+            if hdr.expire_ms > 0 {
+                expires += 1;
+                ttl_sum_ms += u128::from(hdr.expire_ms.saturating_sub(now_ms));
+            }
         }
         Ok(true)
     })?;
-    Ok(count)
+    let avg_ttl_ms = if expires > 0 {
+        (ttl_sum_ms / u128::from(expires)) as u64
+    } else {
+        0
+    };
+    Ok(crate::engine::KeyspaceScanSnapshot {
+        keys,
+        expires,
+        avg_ttl_ms,
+        scanned_at_sec: now_ms / 1000,
+    })
 }
 
 pub(super) fn collect_live_keys(

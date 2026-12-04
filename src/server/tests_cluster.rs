@@ -250,6 +250,41 @@ async fn srv_clu_01_three_node_cluster_commands_and_redirects() {
         "READONLY replica read must observe replicated value"
     );
 
+    // 校验集群模式下 INFO server / cluster / aidb (含 MultiRaft 与 RaftLogDB)
+    let RespValue::BulkString(Some(clu_info_raw)) =
+        lc.cmd(&[b"INFO", b"server", b"cluster", b"aidb"]).await
+    else {
+        panic!("expected bulk string for cluster INFO");
+    };
+    let clu_info = String::from_utf8_lossy(&clu_info_raw);
+    for expected in [
+        "redis_mode:cluster\r\n",
+        "aikv_mode:cluster\r\n",
+        "cluster_enabled:1\r\n",
+        "cluster_node_id:",
+        "route_version:",
+        "meta_raft_role:",
+        "raft_groups_total:4\r\n",
+        "raft_leader_groups:",
+        "raft_follower_groups:",
+        "raft_migration_active:0\r\n",
+        "raft_pending_membership_changes:0\r\n",
+        "raft_batcher_flushes:",
+        "raft_batcher_entries:",
+        "raft_log_sst_bytes:",
+        "raft_log_mem_tables:",
+        "raft_log_num_files_at_level:",
+        "raft_log_block_cache_usage:",
+        "raft_log_write_buffer_used_bytes:",
+        "raft_log_wal_written_bytes:",
+        "raft_log_write_stall_count:",
+    ] {
+        assert!(
+            clu_info.contains(expected),
+            "cluster INFO missing {expected}"
+        );
+    }
+
     for s in nodes {
         s.shutdown().await.expect("shutdown");
     }

@@ -97,6 +97,10 @@ async fn run() -> Result<()> {
         println!("Usage: aikv [--config PATH] [--bind ADDR] [--data-dir DIR] [--requirepass PASS]");
         return Ok(());
     }
+    let config_path = cli
+        .config
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
     let mut cfg = match cli.config {
         Some(ref path) => load_config_file(path)?,
         None => AiKvConfig::default(),
@@ -129,7 +133,7 @@ async fn run() -> Result<()> {
         cfg.cluster.join = true;
     }
 
-    let server = AiKvServer::start(cfg).await?;
+    let server = AiKvServer::start_with_config_path(cfg, config_path).await?;
     let mut shutdown_rx = server.subscribe_shutdown();
     tokio::select! {
         _ = wait_signal() => {}

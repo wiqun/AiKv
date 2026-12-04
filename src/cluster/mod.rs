@@ -26,7 +26,8 @@ mod reconciler_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use node::ClusterNode;
+pub(crate) use node::{ClusterInfoSummary, ClusterNode};
+pub(crate) use raft_log_db::RaftLogMetrics;
 pub(crate) use route::{MetaCommand, RouteSnapshot, SlotState};
 pub(crate) use types::{GroupId, NodeEndpoint, NodeId, data_group_id};
 

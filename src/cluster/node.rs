@@ -22,7 +22,7 @@ use crate::cluster::membership::{MetaMembershipCtx, add_cluster_node, remove_clu
 use crate::cluster::migration::{
     MigrationManager, MigrationStatus, MigrationSummary, SlotOwnerFence,
 };
-use crate::cluster::raft_log_db::RaftLogDB;
+use crate::cluster::raft_log_db::{RaftLogDB, RaftLogMetrics};
 use crate::cluster::reconciler::{ReconcileCtx, reconcile_loop, schedule_rebalance};
 use crate::cluster::route::{
     MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState, map_raft_read_err_for_slot,
@@ -47,6 +47,22 @@ struct NodeRuntime {
     heartbeat_task: JoinHandle<()>,
     leader_sync_task: JoinHandle<()>,
     reconcile_task: JoinHandle<()>,
+}
+
+/// 单节点 MultiRaft 与 `RaftLogDB` 精简只读摘要.
+#[derive(Debug, Clone, Default)]
+pub struct ClusterInfoSummary {
+    pub node_id: u64,
+    pub route_version: u64,
+    pub meta_raft_role: &'static str,
+    pub groups_total: usize,
+    pub leader_groups: usize,
+    pub follower_groups: usize,
+    pub migration_active: bool,
+    pub pending_membership_changes: usize,
+    pub batcher_flushes: u64,
+    pub batcher_entries: u64,
+    pub raft_log: RaftLogMetrics,
 }
 
 /// 单节点 MultiRaft 集群核心实例 (`MetaRaft` + `N` 个 `DataGroup` + `RaftLogDB` + `RpcTransport`).
@@ -580,6 +596,45 @@ impl ClusterNode {
             RaftServerState::Candidate => GroupRole::Candidate,
             RaftServerState::Follower | RaftServerState::Learner => GroupRole::Follower,
             RaftServerState::Shutdown => GroupRole::Stopped,
+        }
+    }
+
+    pub fn info_summary(&self) -> ClusterInfoSummary {
+        let snap = self.route_snapshot();
+        let meta_raft_role = match self.group_role(crate::cluster::types::META_GROUP_ID) {
+            GroupRole::Leader => "leader",
+            GroupRole::Candidate => "candidate",
+            GroupRole::Follower | GroupRole::Snapshotting => "follower",
+            GroupRole::Initializing => "initializing",
+            GroupRole::Stopped => "stopped",
+        };
+        let mut leader_groups = 0usize;
+        let mut follower_groups = 0usize;
+        for gid in self.registry.group_ids() {
+            if gid == crate::cluster::types::META_GROUP_ID {
+                continue;
+            }
+            match self.group_role(gid) {
+                GroupRole::Leader => leader_groups += 1,
+                GroupRole::Follower | GroupRole::Candidate | GroupRole::Snapshotting => {
+                    follower_groups += 1
+                }
+                GroupRole::Initializing | GroupRole::Stopped => {}
+            }
+        }
+        let (batcher_flushes, batcher_entries) = self.batcher.stats();
+        ClusterInfoSummary {
+            node_id: self.node_id,
+            route_version: snap.version,
+            meta_raft_role,
+            groups_total: snap.groups.len(),
+            leader_groups,
+            follower_groups,
+            migration_active: self.migration.status().active,
+            pending_membership_changes: self.pending_membership_changes(),
+            batcher_flushes,
+            batcher_entries,
+            raft_log: self.log_db.metrics_snapshot(),
         }
     }
 

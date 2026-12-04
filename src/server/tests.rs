@@ -325,7 +325,7 @@ async fn object_respects_lazy_expiry_over_tcp() {
 }
 
 #[tokio::test]
-async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
+async fn srv_info_01_default_all_13_sections_and_filtering() {
     let dir = tempdir().expect("tmp");
     let srv = start_test_server(dir.path(), None).await;
     let mut cli = TestRespClient::connect(srv.local_addr()).await;
@@ -343,71 +343,95 @@ async fn srv_info_01_full_sections_latency_storage_and_section_filter() {
         RespValue::BulkString(Some(Bytes::from_static(b"info_v1")))
     );
     assert_eq!(
-        cli.send_cmd(&[b"GET", b"info_k1"]).await,
-        RespValue::BulkString(Some(Bytes::from_static(b"info_v1")))
+        cli.send_cmd(&[b"GET", b"missing_k"]).await,
+        RespValue::BulkString(None)
     );
-    assert_eq!(
-        cli.send_cmd(&[b"MGET", b"info_k1"]).await,
-        RespValue::Array(Some(vec![RespValue::BulkString(Some(Bytes::from_static(
-            b"info_v1"
-        )))]))
-    );
+    assert_eq!(cli.send_cmd(&[b"DBSIZE"]).await, RespValue::Integer(1));
+    let RespValue::Error(err_msg) = cli.send_cmd(&[b"HGET", b"info_k1", b"f"]).await else {
+        panic!("expected WRONGTYPE error");
+    };
+    assert!(err_msg.starts_with("WRONGTYPE"));
 
-    let RespValue::BulkString(Some(full_raw)) = cli.send_cmd(&[b"INFO"]).await else {
+    // 1. INFO (default): 11 段, 含 # AiDb 与空行分隔, 不含 Commandstats / Latencystats / Storage / Latency
+    let RespValue::BulkString(Some(def_raw)) = cli.send_cmd(&[b"INFO"]).await else {
         panic!("expected bulk string for INFO");
     };
-    let full = String::from_utf8_lossy(&full_raw);
+    let def_txt = String::from_utf8_lossy(&def_raw);
     for hdr in [
         "# Server",
         "# Clients",
         "# Memory",
+        "# Persistence",
         "# Stats",
-        "# Latency",
-        "# Storage",
+        "# Replication",
+        "# CPU",
+        "# Errorstats",
         "# Cluster",
         "# Keyspace",
+        "# AiDb",
     ] {
-        assert!(full.contains(hdr), "missing section {hdr}");
+        assert!(def_txt.contains(hdr), "missing default section {hdr}");
     }
-    assert!(full.contains("used_memory_rss:"));
-    assert!(full.contains("used_memory_rss_human:"));
-    #[cfg(target_os = "linux")]
-    assert!(!full.contains("used_memory_rss:0\r\n"));
-    assert!(full.contains("cmd_latency_write:count=1,"));
-    assert!(full.contains("cmd_latency_read:count=3,"));
-    assert!(!full.contains("logical_write_bytes:0\r\n"));
-    assert!(!full.contains("wal_written_bytes:0\r\n"));
-    assert!(!full.contains("db_op_snapshot:count=0,"));
-    assert!(
-        !full.contains("block_cache_data_hits:0\r\n")
-            || !full.contains("block_cache_data_misses:0\r\n")
-    );
+    for omitted in ["# Commandstats", "# Latencystats", "# Storage", "# Latency"] {
+        assert!(!def_txt.contains(omitted), "unexpected section {omitted}");
+    }
+    assert!(def_txt.contains("\r\n\r\n# Clients\r\n"));
+    assert!(def_txt.contains("redis_version:8.8.4\r\n"));
+    assert!(def_txt.contains("aikv_version:"));
+    assert!(def_txt.contains("redis_mode:standalone\r\n"));
+    assert!(def_txt.contains("role:master\r\nconnected_slaves:0\r\n"));
+    assert!(def_txt.contains("used_memory_rss:"));
+    assert!(def_txt.contains("used_memory_rss_human:"));
+    assert!(def_txt.contains("used_memory_peak:"));
+    assert!(def_txt.contains("used_memory_startup:"));
+    assert!(def_txt.contains("used_memory_lua:"));
+    assert!(def_txt.contains("number_of_cached_scripts:"));
+    assert!(def_txt.contains("total_system_memory:"));
+    assert!(def_txt.contains("mem_allocator:"));
+    assert!(def_txt.contains("last_bgsave_status:ok\r\n"));
+    assert!(def_txt.contains("total_connections_received:"));
+    assert!(def_txt.contains("keyspace_hits:2\r\n"));
+    assert!(def_txt.contains("keyspace_misses:1\r\n"));
+    assert!(def_txt.contains("errorstat_WRONGTYPE:count=1\r\n"));
+    assert!(def_txt.contains("db0:keys=1,expires=0,avg_ttl=0\r\n"));
+    assert!(def_txt.contains("num_files_at_level[default]:"));
+    assert!(def_txt.contains("estimate_keys[default]:"));
 
-    let RespValue::BulkString(Some(mem_raw)) = cli.send_cmd(&[b"INFO", b"memory"]).await else {
-        panic!("expected bulk string for INFO memory");
+    // 2. INFO all: 13 段完整输出含 Commandstats & Latencystats
+    let RespValue::BulkString(Some(all_raw)) = cli.send_cmd(&[b"INFO", b"all"]).await else {
+        panic!("expected bulk string for INFO all");
     };
-    let mem = String::from_utf8_lossy(&mem_raw);
-    assert!(mem.contains("# Memory"));
-    assert!(!mem.contains("# Server"));
+    let all_txt = String::from_utf8_lossy(&all_raw);
+    assert!(all_txt.contains("# Commandstats\r\n"));
+    assert!(all_txt.contains("cmdstat_get:calls=2,"));
+    assert!(all_txt.contains("cmdstat_hget:calls=1,"));
+    assert!(all_txt.contains("failed_calls=1\r\n"));
+    assert!(all_txt.contains("# Latencystats\r\n"));
+    assert!(all_txt.contains("latency_percentiles_usec_get:p50="));
 
-    let RespValue::BulkString(Some(st_raw)) = cli.send_cmd(&[b"INFO", b"storage"]).await else {
-        panic!("expected bulk string for INFO storage");
+    // 3. 按段过滤与旧别名清理
+    let RespValue::BulkString(Some(aidb_raw)) = cli.send_cmd(&[b"INFO", b"aidb"]).await else {
+        panic!("expected bulk string for INFO aidb");
     };
-    let st = String::from_utf8_lossy(&st_raw);
-    assert!(st.contains("# Storage"));
-    assert!(!st.contains("# Server"));
-    assert!(!st.contains("# Latency"));
+    let aidb_txt = String::from_utf8_lossy(&aidb_raw);
+    assert!(aidb_txt.contains("# AiDb"));
+    assert!(!aidb_txt.contains("# Server"));
 
-    let RespValue::BulkString(Some(multi_raw)) =
-        cli.send_cmd(&[b"INFO", b"latency", b"stats"]).await
+    let RespValue::BulkString(Some(multi_raw)) = cli
+        .send_cmd(&[b"INFO", b"COMMANDSTATS", b"errorstats"])
+        .await
     else {
-        panic!("expected bulk string for INFO latency stats");
+        panic!("expected bulk string for INFO COMMANDSTATS errorstats");
     };
-    let multi = String::from_utf8_lossy(&multi_raw);
-    assert!(multi.contains("# Stats"));
-    assert!(multi.contains("# Latency"));
-    assert!(!multi.contains("# Storage"));
+    let multi_txt = String::from_utf8_lossy(&multi_raw);
+    assert!(multi_txt.contains("# Commandstats"));
+    assert!(multi_txt.contains("# Errorstats"));
+    assert!(!multi_txt.contains("# AiDb"));
 
+    assert_eq!(
+        cli.send_cmd(&[b"INFO", b"storage"]).await,
+        RespValue::BulkString(Some(Bytes::new()))
+    );
     assert_eq!(
         cli.send_cmd(&[b"INFO", b"unknown_section"]).await,
         RespValue::BulkString(Some(Bytes::new()))

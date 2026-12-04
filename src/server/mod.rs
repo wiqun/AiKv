@@ -3,7 +3,8 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -91,6 +92,84 @@ pub fn load_config_file(path: &Path) -> Result<AiKvConfig> {
     Ok(cfg)
 }
 
+/// `SAVE` / `BGSAVE` 持久化状态跟踪.
+#[derive(Debug)]
+pub(crate) struct PersistenceState {
+    pub(crate) in_progress: AtomicBool,
+    pub(crate) last_time_sec: AtomicU64,
+    pub(crate) last_status_ok: AtomicBool,
+    pub(crate) last_duration_sec: AtomicU64,
+}
+
+impl PersistenceState {
+    fn new(now_sec: u64) -> Self {
+        Self {
+            in_progress: AtomicBool::new(false),
+            last_time_sec: AtomicU64::new(now_sec),
+            last_status_ok: AtomicBool::new(true),
+            last_duration_sec: AtomicU64::new(0),
+        }
+    }
+}
+
+/// 服务端进程运行态只读元信息 (`INFO` 消费).
+#[derive(Debug)]
+pub(crate) struct ServerRuntimeInfo {
+    pub(crate) start_instant: Instant,
+    pub(crate) run_id: String,
+    pub(crate) tcp_port: u16,
+    pub(crate) config_file: String,
+    pub(crate) startup_rss_bytes: u64,
+    pub(crate) peak_rss_bytes: AtomicU64,
+    pub(crate) persistence: PersistenceState,
+}
+
+impl ServerRuntimeInfo {
+    fn new(tcp_port: u16, config_file: Option<String>) -> Self {
+        let start_unix_sec = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let startup_rss_bytes = info::sys::read_process_rss_bytes();
+        Self {
+            start_instant: Instant::now(),
+            run_id: generate_run_id(start_unix_sec),
+            tcp_port,
+            config_file: config_file.unwrap_or_default(),
+            startup_rss_bytes,
+            peak_rss_bytes: AtomicU64::new(startup_rss_bytes),
+            persistence: PersistenceState::new(start_unix_sec),
+        }
+    }
+
+    pub(crate) fn refresh_peak_rss(&self) {
+        let rss = info::sys::read_process_rss_bytes();
+        self.peak_rss_bytes.fetch_max(rss, Ordering::Relaxed);
+    }
+}
+
+fn generate_run_id(seed_sec: u64) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let mut x = seed_sec.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ nanos.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut out = String::with_capacity(40);
+    for _ in 0..5 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        use std::fmt::Write;
+        let _ = write!(out, "{x:016x}");
+    }
+    out.truncate(40);
+    out
+}
+
 /// `AiKv` 服务端句柄.
 pub struct AiKvServer {
     local_addr: SocketAddr,
@@ -107,6 +186,14 @@ pub struct AiKvServer {
 impl AiKvServer {
     /// 按配置启动单机或集群 `AiKvServer`.
     pub async fn start(cfg: AiKvConfig) -> Result<Self> {
+        Self::start_with_config_path(cfg, None).await
+    }
+
+    /// 按配置与可选配置文件路径启动单机或集群 `AiKvServer`.
+    pub async fn start_with_config_path(
+        cfg: AiKvConfig,
+        config_file: Option<String>,
+    ) -> Result<Self> {
         cfg.validate()?;
         let state = Arc::new(AtomicU8::new(ServerState::Initializing as u8));
         state.store(ServerState::Recovering as u8, Ordering::Release);
@@ -114,10 +201,25 @@ impl AiKvServer {
         let db = Arc::new(DataDB::open(&cfg.storage.data_dir, &cfg.storage)?);
         let io_pool = Arc::new(StorageWorkerPool::start(cfg.server.storage_worker_threads)?);
         let pubsub = Arc::new(PubSubHub::new());
-        let engine = Arc::new(CommandEngine::new(cfg.cluster.node_id)?);
+        let metrics = Arc::new(ServerMetrics::new());
+        let engine = Arc::new(CommandEngine::with_metrics(
+            cfg.cluster.node_id,
+            Arc::clone(&metrics),
+        )?);
         let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
         if cfg.cluster.enabled {
-            return start_cluster_server(cfg, state, db, io_pool, pubsub, engine, locks).await;
+            return start_cluster_server(
+                cfg,
+                config_file,
+                state,
+                db,
+                io_pool,
+                pubsub,
+                engine,
+                metrics,
+                locks,
+            )
+            .await;
         }
         let backend = ExecutionBackend::Standalone(Arc::new(StandaloneBackend::new(
             Arc::clone(&db),
@@ -129,25 +231,39 @@ impl AiKvServer {
         )));
         let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
         Self::start_with_listeners(
-            cfg, state, db, io_pool, pubsub, engine, backend, local_addr, listeners, None, None,
+            cfg,
+            config_file,
+            state,
+            db,
+            io_pool,
+            pubsub,
+            engine,
+            metrics,
+            backend,
+            local_addr,
+            listeners,
+            None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn start_with_listeners(
         cfg: AiKvConfig,
+        config_file: Option<String>,
         state: Arc<AtomicU8>,
         db: Arc<DataDB>,
         io_pool: Arc<StorageWorkerPool>,
         pubsub: Arc<PubSubHub>,
         engine: Arc<CommandEngine>,
+        metrics: Arc<ServerMetrics>,
         backend: ExecutionBackend,
         local_addr: SocketAddr,
         listeners: Vec<std::net::TcpListener>,
         cluster: Option<Arc<ClusterNode>>,
         consensus_rt: Option<tokio::runtime::Runtime>,
     ) -> Result<Self> {
-        let metrics = Arc::new(ServerMetrics::new());
+        let runtime = Arc::new(ServerRuntimeInfo::new(local_addr.port(), config_file));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let dispatcher = build_dispatcher(
             &cfg,
@@ -156,6 +272,7 @@ impl AiKvServer {
             &io_pool,
             pubsub,
             &metrics,
+            &runtime,
             shutdown_tx.clone(),
         )?;
         state.store(ServerState::Running as u8, Ordering::Release);
@@ -228,6 +345,7 @@ impl AiKvServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_dispatcher(
     cfg: &AiKvConfig,
     engine: Arc<CommandEngine>,
@@ -235,6 +353,7 @@ fn build_dispatcher(
     io_pool: &Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
     metrics: &Arc<ServerMetrics>,
+    runtime: &Arc<ServerRuntimeInfo>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<Arc<Dispatcher>> {
     let scripts = Arc::new(ScriptRuntime::with_metrics(
@@ -251,6 +370,7 @@ fn build_dispatcher(
         io_pool: Arc::clone(io_pool),
         pubsub,
         metrics: Arc::clone(metrics),
+        runtime: Arc::clone(runtime),
         slowlog: Arc::new(SlowLog::new(
             cfg.server.slowlog_log_slower_than,
             cfg.server.slowlog_max_len,
@@ -316,13 +436,16 @@ async fn init_cluster_node(
     Ok(cluster)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_cluster_server(
     cfg: AiKvConfig,
+    config_file: Option<String>,
     state: Arc<AtomicU8>,
     db: Arc<DataDB>,
     io_pool: Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
     engine: Arc<CommandEngine>,
+    metrics: Arc<ServerMetrics>,
     locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
     let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
@@ -346,11 +469,13 @@ async fn start_cluster_server(
     )));
     AiKvServer::start_with_listeners(
         cfg,
+        config_file,
         state,
         db,
         io_pool,
         pubsub,
         engine,
+        metrics,
         backend,
         local_addr,
         listeners,
@@ -429,11 +554,31 @@ fn spawn_worker_runtimes(
                     return;
                 };
                 rt.block_on(async move {
+                    let sampler = (idx == 0).then(|| {
+                        let d = Arc::clone(&d);
+                        let mut srx = rx.clone();
+                        tokio::spawn(async move {
+                            d.metrics.sample_tick();
+                            let mut ticker = tokio::time::interval(Duration::from_millis(200));
+                            loop {
+                                tokio::select! {
+                                    _ = srx.changed() => break,
+                                    _ = ticker.tick() => {
+                                        d.metrics.sample_tick();
+                                        d.runtime.refresh_peak_rss();
+                                    }
+                                }
+                            }
+                        })
+                    });
                     match TcpListener::from_std(std_listener) {
                         Ok(listener) => accept_loop(listener, d, rx, per_worker_clients).await,
                         Err(err) => {
                             error!(worker = idx, error = %err, "failed to wrap TcpListener")
                         }
+                    }
+                    if let Some(h) = sampler {
+                        let _ = h.await;
                     }
                 });
             })
@@ -462,6 +607,7 @@ async fn accept_loop(
                     continue;
                 };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    dispatcher.metrics.record_rejected_connection();
                     drop(stream);
                     continue;
                 };

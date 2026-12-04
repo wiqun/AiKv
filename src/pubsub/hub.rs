@@ -291,6 +291,19 @@ impl PubSubHub {
             .map(FxHashSet::len)
             .sum()
     }
+
+    /// 返回 `(channels, patterns, pubsub_clients)` 只读统计.
+    pub fn info_stats(&self) -> (usize, usize, usize) {
+        let guard = self.inner.read();
+        let channels = guard.channels.len();
+        let patterns = guard.patterns.len();
+        let clients = guard
+            .subscribers
+            .values()
+            .filter(|sub| !sub.channels.is_empty() || !sub.patterns.is_empty())
+            .count();
+        (channels, patterns, clients)
+    }
 }
 
 #[cfg(test)]

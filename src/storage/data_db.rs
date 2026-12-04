@@ -239,6 +239,10 @@ impl DataDB {
     pub fn table_cache_entries(&self) -> usize {
         self.table_cache.len()
     }
+
+    pub fn storage_metrics(&self) -> aidb::StorageMetrics {
+        self.db.storage_metrics()
+    }
 }
 
 fn require_cf(db: &DB, name: &str) -> Result<ColumnFamilyHandle> {

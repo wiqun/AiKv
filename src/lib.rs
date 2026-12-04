@@ -16,7 +16,7 @@ pub(crate) mod server;
 pub(crate) mod storage;
 
 pub use common::{
-    AiKvConfig, ClusterConfig, ClusterPeerConfig, Error, MetricOp, MetricsSnapshot, Result,
-    ScriptConfig, ServerConfig, ServerMetrics, StorageConfig,
+    AiKvConfig, ClusterConfig, ClusterPeerConfig, CommandStatSnapshot, Error, ErrorStatKind,
+    MetricsSnapshot, Result, ScriptConfig, ServerConfig, ServerMetrics, StorageConfig,
 };
 pub use server::{AiKvServer, ServerState, init_tracing, load_config_file};

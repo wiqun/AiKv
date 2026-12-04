@@ -77,6 +77,7 @@ pub enum DirectWritePolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandMeta {
+    pub id: u16,
     pub name: &'static str,
     pub category: CommandCategory,
     pub arity: isize,
@@ -264,8 +265,10 @@ mod tests {
         let cmds = all_commands();
         assert!(!cmds.is_empty());
         assert_eq!(command_count(), cmds.len());
+        assert_eq!(cmds.len(), crate::common::command_table::COMMAND_COUNT);
         let mut seen = FxHashSet::default();
-        for meta in cmds {
+        for (idx, meta) in cmds.iter().enumerate() {
+            assert_eq!(meta.id as usize, idx, "id mismatch for {}", meta.name);
             assert_eq!(meta.name, meta.name.to_ascii_uppercase());
             assert!(seen.insert(meta.name), "duplicate command {}", meta.name);
         }

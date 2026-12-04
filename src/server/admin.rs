@@ -1,6 +1,8 @@
 //! 连接态管理, `RESP2`/`RESP3` 握手 (`HELLO`), `AUTH`, `INFO`, `CONFIG` 与运维命令.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use rustc_hash::FxHashSet;
@@ -10,10 +12,14 @@ use crate::common::{
     AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, Result, ServerMetrics,
     all_commands, command_count, lookup_bytes,
 };
-use crate::protocol::{ProtocolVersion, RespValue};
-use crate::pubsub::{SubscriberId, glob_match};
+use crate::engine::CommandEngine;
+use crate::protocol::ProtocolVersion;
+use crate::protocol::RespValue;
+use crate::pubsub::{PubSubHub, SubscriberId, glob_match};
+use crate::script::ScriptRuntime;
+use crate::server::ServerRuntimeInfo;
 use crate::server::backend::ExecutionBackend;
-use crate::server::info;
+use crate::server::info::{self, InfoCtx};
 use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
 
@@ -51,6 +57,10 @@ pub(crate) struct AdminCtx<'a> {
     pub(crate) backend: &'a ExecutionBackend,
     pub(crate) io_pool: &'a Arc<StorageWorkerPool>,
     pub(crate) metrics: &'a Arc<ServerMetrics>,
+    pub(crate) runtime: &'a Arc<ServerRuntimeInfo>,
+    pub(crate) scripts: &'a Arc<ScriptRuntime>,
+    pub(crate) pubsub: &'a Arc<PubSubHub>,
+    pub(crate) engine: &'a Arc<CommandEngine>,
     pub(crate) slowlog: &'a Arc<SlowLog>,
     pub(crate) shutdown_tx: &'a watch::Sender<bool>,
     pub(crate) now_ms: u64,
@@ -69,10 +79,21 @@ pub(crate) async fn dispatch_admin(
         "SELECT" => handle_select(args)?,
         "CLIENT" => handle_client(conn, args)?,
         "SLOWLOG" => handle_slowlog(ctx.slowlog, args)?,
-        "INFO" => info::handle_info(ctx.config, ctx.backend, ctx.metrics, args),
+        "INFO" => {
+            let info_ctx = InfoCtx {
+                cfg: ctx.config,
+                backend: ctx.backend,
+                metrics: ctx.metrics,
+                runtime: ctx.runtime,
+                scripts: ctx.scripts,
+                pubsub: ctx.pubsub,
+                engine: ctx.engine,
+            };
+            info::handle_info(&info_ctx, args)
+        }
         "CONFIG" => handle_config(ctx.config, ctx.slowlog, args)?,
         "COMMAND" => handle_command(args)?,
-        "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool).await?,
+        "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool, ctx.runtime).await?,
         "SHUTDOWN" => return handle_shutdown(ctx, args).await,
         "CLUSTER" => ctx.backend.handle_cluster_command(args, ctx.now_ms).await?,
         "READONLY" => {
@@ -400,9 +421,36 @@ fn command_entry_resp(m: &CommandMeta) -> RespValue {
 async fn handle_save(
     backend: &ExecutionBackend,
     io_pool: &Arc<StorageWorkerPool>,
+    runtime: &Arc<ServerRuntimeInfo>,
 ) -> Result<RespValue> {
+    let started = Instant::now();
+    runtime
+        .persistence
+        .in_progress
+        .store(true, Ordering::Release);
     let db = Arc::clone(backend.data_db());
-    io_pool.run(move || db.flush_all()).await??;
+    let res = io_pool.run(move || db.flush_all()).await?;
+    let elapsed_sec = started.elapsed().as_secs();
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    runtime
+        .persistence
+        .in_progress
+        .store(false, Ordering::Release);
+    runtime
+        .persistence
+        .last_time_sec
+        .store(now_sec, Ordering::Relaxed);
+    runtime
+        .persistence
+        .last_duration_sec
+        .store(elapsed_sec, Ordering::Relaxed);
+    runtime
+        .persistence
+        .last_status_ok
+        .store(res.is_ok(), Ordering::Relaxed);
+    res?;
     Ok(RespValue::SimpleString("OK".into()))
 }
 

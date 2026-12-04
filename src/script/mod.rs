@@ -151,6 +151,14 @@ impl ScriptRuntime {
         self.active.kill_oldest_killable()
     }
 
+    pub fn cached_script_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn used_memory_bytes(&self) -> usize {
+        self.pool.used_memory_bytes()
+    }
+
     #[cfg(test)]
     pub fn kill_request(&self, request_id: u64) -> Result<()> {
         self.active.kill_by_id(request_id)
