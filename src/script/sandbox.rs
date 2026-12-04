@@ -162,6 +162,10 @@ impl LuaSandbox {
         })
     }
 
+    pub(crate) fn used_memory(&self) -> usize {
+        self.lua.used_memory()
+    }
+
     pub(crate) fn validate_syntax(&mut self, source: &[u8]) -> Result<()> {
         self.lua
             .load(source)

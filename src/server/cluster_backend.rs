@@ -44,6 +44,10 @@ impl ClusterBackend {
         self.cluster.data_db()
     }
 
+    pub(crate) fn cluster_info_summary(&self) -> crate::cluster::ClusterInfoSummary {
+        self.cluster.info_summary()
+    }
+
     pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
         self.cluster.publish_cluster_pubsub(channel, payload)
     }

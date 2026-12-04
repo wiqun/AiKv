@@ -39,6 +39,7 @@ const fn cmd_dw(
     direct_write: DirectWritePolicy,
 ) -> CommandMeta {
     CommandMeta {
+        id: 0,
         name,
         category,
         arity,
@@ -46,6 +47,17 @@ const fn cmd_dw(
         key_spec,
         direct_write,
     }
+}
+
+pub const COMMAND_COUNT: usize = 146;
+
+const fn assign_command_ids<const N: usize>(mut table: [CommandMeta; N]) -> [CommandMeta; N] {
+    let mut i = 0;
+    while i < N {
+        table[i].id = i as u16;
+        i += 1;
+    }
+    table
 }
 
 const DW_ALL: DirectWritePolicy = DirectWritePolicy::Always;
@@ -70,7 +82,7 @@ const K_STEP2: KeySpec = KeySpec::Range {
     step: 2,
 };
 
-pub(super) static COMMAND_TABLE: &[CommandMeta] = &[
+const COMMAND_TABLE_ARRAY: [CommandMeta; COMMAND_COUNT] = assign_command_ids([
     // String
     cmd("GET", CommandCategory::String, 2, RO_FAST_NOSNAP, K1),
     cmd_dw("SET", CommandCategory::String, -3, WR_OOM, K1, DW_ALL),
@@ -490,4 +502,6 @@ pub(super) static COMMAND_TABLE: &[CommandMeta] = &[
         RO_FAST,
         KeySpec::None,
     ),
-];
+]);
+
+pub(super) static COMMAND_TABLE: &[CommandMeta] = &COMMAND_TABLE_ARRAY;

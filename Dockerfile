@@ -14,12 +14,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release
 
 FROM deps AS build
+COPY build.rs ./
 COPY src ./src
 # 依赖层产物比源码新时, cargo 会把占位 crate 当成已完成. 先刷新 mtime 再编真实源码.
 # registry 缓存在构建器本地, 不进入最终镜像, 也不改变 release 产物.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    find src -type f -exec touch {} + \
+    touch build.rs && find src -type f -exec touch {} + \
     && cargo build --release
 
 FROM debian:bookworm-slim AS runtime

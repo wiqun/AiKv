@@ -203,3 +203,14 @@ fn clu_log_04_bounded_async_backpressure_does_not_deadlock_two_thread_runtime() 
         );
     });
 }
+
+#[test]
+fn raft_log_db_metrics_snapshot_reflects_writes() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let cfg = crate::common::AiKvConfig::for_testing().cluster;
+    let log_db =
+        crate::cluster::raft_log_db::RaftLogDB::open(dir.path(), &cfg, None).expect("open");
+    let m = log_db.metrics_snapshot();
+    assert!(!m.storage.column_families.is_empty());
+    assert!(m.block_cache_usage_bytes <= cfg.raft_block_cache_bytes);
+}

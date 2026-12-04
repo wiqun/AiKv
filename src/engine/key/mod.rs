@@ -244,4 +244,50 @@ mod tests {
             RespValue::Integer(0)
         );
     }
+
+    #[test]
+    fn eng_key_03_dbsize_refreshes_keyspace_cache_and_get_tracks_hits() {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let metrics = Arc::new(crate::common::ServerMetrics::new());
+        let engine = CommandEngine::with_clock_and_metrics(1, clock.clone(), Some(metrics.clone()))
+            .expect("engine");
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SET", &[b"k_perm", b"v1"]).expect("set perm");
+        exec(&engine, &base, "SET", &[b"k_ttl", b"v2", b"EX", b"10"]).expect("set ttl");
+        assert_eq!(
+            exec(&engine, &base, "DBSIZE", &[]).expect("dbsize"),
+            RespValue::Integer(2)
+        );
+        let ks = engine.keyspace_scan_snapshot();
+        assert_eq!(ks.keys, 2);
+        assert_eq!(ks.expires, 1);
+        assert_eq!(ks.avg_ttl_ms, 10_000);
+        assert_eq!(ks.scanned_at_sec, 100);
+
+        assert_eq!(
+            exec(&engine, &base, "GET", &[b"k_perm"]).expect("get hit"),
+            RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+        );
+        assert_eq!(
+            exec(&engine, &base, "GET", &[b"missing"]).expect("get miss"),
+            RespValue::BulkString(None)
+        );
+        let snap = metrics.snapshot();
+        assert_eq!(snap.keyspace_hits, 1);
+        assert_eq!(snap.keyspace_misses, 1);
+
+        exec(&engine, &base, "HSET", &[b"h1", b"f1", b"v1"]).expect("hset");
+        assert_eq!(
+            exec(&engine, &base, "HGET", &[b"h1", b"f1"]).expect("hget hit"),
+            RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+        );
+        assert_eq!(
+            exec(&engine, &base, "HGET", &[b"h_missing", b"f1"]).expect("hget miss"),
+            RespValue::BulkString(None)
+        );
+        let snap2 = metrics.snapshot();
+        assert_eq!(snap2.keyspace_hits, 2);
+        assert_eq!(snap2.keyspace_misses, 2);
+    }
 }

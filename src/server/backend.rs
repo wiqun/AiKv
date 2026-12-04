@@ -48,6 +48,13 @@ impl ExecutionBackend {
         }
     }
 
+    pub(crate) fn cluster_info_summary(&self) -> Option<crate::cluster::ClusterInfoSummary> {
+        match self {
+            Self::Standalone(_) => None,
+            Self::Cluster(c) => Some(c.cluster_info_summary()),
+        }
+    }
+
     pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
         match self {
             Self::Standalone(s) => s.pubsub.publish(channel, payload),
