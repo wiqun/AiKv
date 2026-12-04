@@ -281,19 +281,11 @@ impl StandaloneBackend {
         meta: &'static CommandMeta,
         args: &[Bytes],
     ) -> Result<RespValue> {
-        if let Some(_guard) = self.locks.try_lock_keys_write_sync(keys) {
-            return exec_standalone_single(
-                &self.db,
-                &self.engine,
-                route,
-                meta,
-                args,
-                self.sync_wal,
-            );
-        }
-        let _slot_guards = self.locks.lock_slot_reads_async(keys).await;
-        let _key_guards = self.locks.lock_sync_keys_only(keys);
-        exec_standalone_single(&self.db, &self.engine, route, meta, args, self.sync_wal)
+        self.locks
+            .with_keys_write_sync(keys, || {
+                exec_standalone_single(&self.db, &self.engine, route, meta, args, self.sync_wal)
+            })
+            .await
     }
 
     async fn execute_script_eval(
@@ -358,22 +350,12 @@ impl StandaloneBackend {
             }
         }
         let key_refs: Vec<&[u8]> = write_keys.iter().map(Vec::as_slice).collect();
-        if let Some(_guard) = self.locks.try_lock_keys_write_sync(&key_refs) {
-            return Ok(run_write_batch(
-                &self.db,
-                &self.engine,
-                &items,
-                self.sync_wal,
-            ));
-        }
-        let _slot_guards = self.locks.lock_slot_reads_async(&key_refs).await;
-        let _key_guards = self.locks.lock_sync_keys_only(&key_refs);
-        Ok(run_write_batch(
-            &self.db,
-            &self.engine,
-            &items,
-            self.sync_wal,
-        ))
+        Ok(self
+            .locks
+            .with_keys_write_sync(&key_refs, || {
+                run_write_batch(&self.db, &self.engine, &items, self.sync_wal)
+            })
+            .await)
     }
 }
 

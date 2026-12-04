@@ -11,14 +11,24 @@ use crate::storage::batch::{CfKind, StorageBatch, StorageOp};
 use crate::storage::data_db::DataDB;
 use crate::storage::view::StoreView;
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotExportResult {
     pub meta_sst: Option<PathBuf>,
     pub subkey_sst: Option<PathBuf>,
-    pub raft_meta_entry: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// 单个 `Slot` 区间的暂存 SST 文件元数据 (`(文件名, CRC32C)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedSlotRangeFiles {
+    pub slot_start: u16,
+    pub slot_end: u16,
+    pub meta_file: Option<(String, u32)>,
+    pub subkey_file: Option<(String, u32)>,
 }
 
 /// 基于 `DataDB::snapshot()` 按 `[slot_start, slot_end_exclusive)` 导出业务数据至外部 SST.
+#[cfg(test)]
 pub fn export_slot_range_to_ssts(
     db: &DataDB,
     slot_start: u16,
@@ -30,6 +40,7 @@ pub fn export_slot_range_to_ssts(
 }
 
 /// 基于既有只读 `StoreView` (如提前捕获的 `OwnedDataSnapshot`) 按 `[slot_start, slot_end_exclusive)` 导出外部 SST.
+#[cfg(test)]
 pub fn export_slot_range_from_view(
     view: &dyn StoreView,
     slot_start: u16,
@@ -55,8 +66,126 @@ pub fn export_slot_range_from_view(
     Ok(SlotExportResult {
         meta_sst,
         subkey_sst,
-        raft_meta_entry: None,
     })
+}
+
+/// 基于 `StoreView` 按多个 `[slot_start, slot_end)` 区间直出暂存目录 `r_{s}_{e}_{meta|subkey}.sst` 并返回文件列表与总字节数.
+pub fn export_slot_ranges_staged(
+    view: &dyn StoreView,
+    ranges: &[(u16, u16)],
+    out_dir: &Path,
+) -> Result<(Vec<StagedSlotRangeFiles>, usize)> {
+    let _ = std::fs::remove_dir_all(out_dir);
+    std::fs::create_dir_all(out_dir)?;
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut total_bytes = 0usize;
+    for &(slot_start, slot_end) in ranges {
+        if slot_end <= slot_start {
+            continue;
+        }
+        let (start_key, end_key) = slot_span_bounds(slot_start, slot_end);
+        let meta_name = format!("r_{slot_start}_{slot_end}_meta.sst");
+        let meta_file = export_staged_cf_sst(
+            view,
+            CfKind::Meta,
+            &start_key,
+            &end_key,
+            out_dir,
+            &meta_name,
+            &mut total_bytes,
+        )?;
+        let subkey_name = format!("r_{slot_start}_{slot_end}_subkey.sst");
+        let subkey_file = export_staged_cf_sst(
+            view,
+            CfKind::Subkey,
+            &start_key,
+            &end_key,
+            out_dir,
+            &subkey_name,
+            &mut total_bytes,
+        )?;
+        out.push(StagedSlotRangeFiles {
+            slot_start,
+            slot_end,
+            meta_file,
+            subkey_file,
+        });
+    }
+    Ok((out, total_bytes))
+}
+
+fn export_staged_cf_sst(
+    view: &dyn StoreView,
+    cf: CfKind,
+    start: &[u8],
+    end: &[u8],
+    out_dir: &Path,
+    name: &str,
+    total_bytes: &mut usize,
+) -> Result<Option<(String, u32)>> {
+    let path = out_dir.join(name);
+    let Some(exported_path) = export_cf_sst(view, cf, start, end, &path)? else {
+        return Ok(None);
+    };
+    let (len, crc) = compute_file_len_and_crc32c(&exported_path)?;
+    *total_bytes = total_bytes.saturating_add(len as usize);
+    Ok(Some((name.to_string(), crc)))
+}
+
+fn compute_file_len_and_crc32c(path: &Path) -> Result<(u64, u32)> {
+    use std::io::Read;
+
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut len = 0u64;
+    let mut crc = 0u32;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        len = len.saturating_add(n as u64);
+        crc = crc32c::crc32c_append(crc, &buf[..n]);
+    }
+    Ok((len, crc))
+}
+
+/// 向 `StorageBatch` 追加一组 `[slot_start, slot_end)` 逻辑范围删除 (`MetaCF` 必删, 可选包含 `SubkeyCF`).
+pub fn append_slot_range_deletes(
+    batch: &mut StorageBatch,
+    ranges: &[(u16, u16)],
+    include_subkey: bool,
+) {
+    for &(slot_start, slot_end) in ranges {
+        if slot_end <= slot_start {
+            continue;
+        }
+        let (begin_k, end_k) = slot_span_bounds(slot_start, slot_end);
+        batch.push(StorageOp::DeleteRange {
+            cf: CfKind::Meta,
+            start: begin_k.to_vec(),
+            end: end_k.to_vec(),
+        });
+        if include_subkey {
+            batch.push(StorageOp::DeleteRange {
+                cf: CfKind::Subkey,
+                start: begin_k.to_vec(),
+                end: end_k.to_vec(),
+            });
+        }
+    }
+}
+
+/// 物理卸载已删除 `Slot` 区间对应的 `MetaCF` 与 `SubkeyCF` `L1+` `SSTable` 文件.
+pub fn unload_slot_ranges_ssts(db: &DataDB, ranges: &[(u16, u16)]) {
+    for &(slot_start, slot_end) in ranges {
+        if slot_end <= slot_start {
+            continue;
+        }
+        let (begin_k, end_k) = slot_span_bounds(slot_start, slot_end);
+        let _ = db.delete_files_in_range(CfKind::Meta, &begin_k, &end_k);
+        let _ = db.delete_files_in_range(CfKind::Subkey, &begin_k, &end_k);
+    }
 }
 
 fn export_cf_sst(
@@ -340,6 +469,46 @@ mod tests {
         assert_eq!(
             scan_live_slot_keys(&snap2, 16_383, 2_000, 10).expect("16383"),
             vec![Bytes::copy_from_slice(&k_max)]
+        );
+    }
+
+    #[test]
+    fn staged_export_and_range_purge_roundtrip() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = DataDB::open(dir.path(), &crate::common::StorageConfig::default()).expect("open");
+        let k = b"{staged_slot}:k1";
+        let slot = key_slot(k);
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(k),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"val".to_vec(),
+            }
+            .encode(),
+        });
+        db.apply_batch(&batch, true).expect("apply");
+
+        let staged_dir = dir.path().join("staged");
+        let snap = db.snapshot();
+        let (files, bytes) =
+            export_slot_ranges_staged(&snap, &[(slot, slot + 1)], &staged_dir).expect("export");
+        assert!(bytes > 0);
+        assert_eq!(files.len(), 1);
+        let (name, crc) = files[0].meta_file.as_ref().expect("meta file");
+        assert_eq!(name, &format!("r_{slot}_{}_meta.sst", slot + 1));
+        let raw = std::fs::read(staged_dir.join(name)).expect("read sst");
+        assert_eq!(crc32c::crc32c(&raw), *crc);
+
+        let mut del_batch = StorageBatch::new();
+        append_slot_range_deletes(&mut del_batch, &[(slot, slot + 1)], true);
+        db.apply_batch(&del_batch, true).expect("delete");
+        unload_slot_ranges_ssts(&db, &[(slot, slot + 1)]);
+        assert!(
+            scan_live_slot_keys(&db.snapshot(), slot, 0, 10)
+                .expect("scan")
+                .is_empty()
         );
     }
 }

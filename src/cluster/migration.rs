@@ -1,27 +1,25 @@
 //! 在线 `SlotMigration` 编排器 (`MigrationManager`), 写门控排空 (`SlotWriteGate`) 与归属版本围栏 (`SlotOwnerFence`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::async_runtime::watch::WatchReceiver;
 use openraft::error::{LinearizableReadError, RaftError};
 use parking_lot::RwLock as SyncRwLock;
 use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
 
-use crate::cluster::group_registry::GroupRegistry;
+use crate::cluster::control::ClusterControl;
 use crate::cluster::node::{ClusterRaft, lease_or_read_index_option};
-use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
-use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
+use crate::cluster::route::{MetaCommand, RouteSnapshot, SlotState};
+use crate::cluster::rpc::{ChannelKind, RpcRequest, RpcResponse};
 pub(crate) use crate::cluster::slot_fence::SlotOwnerFence;
 use crate::cluster::slot_fence::SlotWriteGate;
 use crate::cluster::snapshot_transfer::{
-    MigrationPushReq, SnapshotReceiver, StagedRangeFiles, file_len_and_crc32c, push_migration_files,
+    MigrationPushReq, SnapshotReceiver, StagedRangeFiles, push_migration_files,
 };
-use crate::cluster::sync::propose_meta_via_leader;
 use crate::cluster::types::{GroupId, NodeId, RaftPayload, StagedMigrationManifest};
 use crate::common::{Error, Result, SLOT_COUNT};
-use crate::storage::{DataDB, export_slot_range_to_ssts};
+use crate::storage::{DataDB, export_slot_ranges_staged};
 
 const MIGRATION_CHUNK_SLOTS: u16 = 64;
 
@@ -65,13 +63,10 @@ impl Default for MigrationStatus {
 
 /// 在线 `SlotMigration` 编排器.
 pub(crate) struct MigrationManager {
-    node_id: NodeId,
+    control: ClusterControl,
     data_db: Arc<DataDB>,
     snap_dir: PathBuf,
     snap_receiver: Arc<SnapshotReceiver>,
-    route_store: RouteStore,
-    registry: Arc<GroupRegistry>,
-    rpc_pool: Arc<RpcClientPool>,
     write_gate: SlotWriteGate,
     op_lock: AsyncMutex<()>,
     status: SyncRwLock<MigrationStatus>,
@@ -79,22 +74,16 @@ pub(crate) struct MigrationManager {
 
 impl MigrationManager {
     pub(crate) fn new(
-        node_id: NodeId,
+        control: ClusterControl,
         data_db: Arc<DataDB>,
         snap_dir: PathBuf,
         snap_receiver: Arc<SnapshotReceiver>,
-        route_store: RouteStore,
-        registry: Arc<GroupRegistry>,
-        rpc_pool: Arc<RpcClientPool>,
     ) -> Self {
         Self {
-            node_id,
+            control,
             data_db,
             snap_dir,
             snap_receiver,
-            route_store,
-            registry,
-            rpc_pool,
             write_gate: SlotWriteGate::new(),
             op_lock: AsyncMutex::new(()),
             status: SyncRwLock::new(MigrationStatus::default()),
@@ -139,7 +128,7 @@ impl MigrationManager {
         if slot_start >= slot_end || slot_end > SLOT_COUNT {
             return Err(Error::Command("Invalid slot range for migration".into()));
         }
-        let route = self.route_store.load();
+        let route = self.control.route_store().load();
         if route.version == 0 {
             return Err(Error::ClusterDown("cluster is initializing".into()));
         }
@@ -183,7 +172,7 @@ impl MigrationManager {
         target_group: GroupId,
     ) -> Result<MigrationSummary> {
         let mut cursor = slot_start;
-        let mut last_ver = self.route_store.load().version;
+        let mut last_ver = self.control.route_store().load().version;
         while cursor < slot_end {
             let chunk_end = cursor.saturating_add(MIGRATION_CHUNK_SLOTS).min(slot_end);
             last_ver = self
@@ -254,7 +243,8 @@ impl MigrationManager {
         cutover_ver: u64,
     ) -> Result<()> {
         let target_members: Vec<NodeId> = self
-            .route_store
+            .control
+            .route_store()
             .load()
             .groups
             .get(&target_group)
@@ -300,38 +290,13 @@ impl MigrationManager {
     }
 
     async fn propose_meta_retry(&self, cmd: MetaCommand) -> Result<u64> {
-        let mut last_err = Error::Cluster("propose_meta retry exhausted".into());
-        for _ in 0..10 {
-            match propose_meta_via_leader(
-                self.node_id,
-                &self.registry,
-                &self.route_store,
-                &self.rpc_pool,
-                cmd.clone(),
-            )
-            .await
-            {
-                Ok(v) => return Ok(v),
-                Err(Error::TryAgain(msg)) => last_err = Error::TryAgain(msg),
-                Err(Error::Cluster(msg)) if msg.contains("forward") || msg.contains("leader") => {
-                    last_err = Error::Cluster(msg);
-                }
-                Err(err) => return Err(err),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Err(last_err)
+        self.control.propose_meta_retry(cmd).await
     }
 
     async fn wait_route_version(&self, target_ver: u64) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.route_store.load().version < target_ver {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::TryAgain("route version sync timeout".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok(())
+        self.control
+            .wait_route_version(target_ver, Duration::from_secs(5))
+            .await
     }
 
     async fn export_from_source(
@@ -343,8 +308,8 @@ impl MigrationManager {
         slot_end: u16,
         min_route_version: u64,
     ) -> Result<StagedMigrationManifest> {
-        let leader = self.group_leader(source_group)?;
-        if leader == self.node_id {
+        let leader = self.control.require_group_leader(source_group)?;
+        if leader == self.control.node_id() {
             return self
                 .handle_export_slot_range(
                     source_group,
@@ -357,7 +322,8 @@ impl MigrationManager {
                 .await;
         }
         match self
-            .rpc_pool
+            .control
+            .rpc_pool()
             .call(
                 leader,
                 ChannelKind::Snapshot,
@@ -386,14 +352,15 @@ impl MigrationManager {
         migration_version: u64,
         manifest: StagedMigrationManifest,
     ) -> Result<()> {
-        let leader = self.group_leader(target_group)?;
-        if leader == self.node_id {
+        let leader = self.control.require_group_leader(target_group)?;
+        if leader == self.control.node_id() {
             return self
                 .handle_install_migrated_slot(target_group, migration_version, manifest)
                 .await;
         }
         match self
-            .rpc_pool
+            .control
+            .rpc_pool()
             .call(
                 leader,
                 ChannelKind::Snapshot,
@@ -423,10 +390,10 @@ impl MigrationManager {
         target_group: GroupId,
         migration_version: u64,
     ) {
-        let Ok(leader) = self.group_leader(source_group) else {
+        let Ok(leader) = self.control.require_group_leader(source_group) else {
             return;
         };
-        if leader == self.node_id {
+        if leader == self.control.node_id() {
             let _ = self
                 .handle_cleanup_migrated_slot(
                     source_group,
@@ -439,7 +406,8 @@ impl MigrationManager {
             return;
         }
         let _ = self
-            .rpc_pool
+            .control
+            .rpc_pool()
             .call(
                 leader,
                 ChannelKind::Snapshot,
@@ -454,20 +422,6 @@ impl MigrationManager {
             .await;
     }
 
-    fn group_leader(&self, group_id: GroupId) -> Result<NodeId> {
-        let route = self.route_store.load();
-        if let Some(raft) = self.registry.get(group_id)
-            && let Some(lid) = raft.metrics().borrow_watched().current_leader
-        {
-            return Ok(lid);
-        }
-        route
-            .groups
-            .get(&group_id)
-            .and_then(|g| g.leader)
-            .ok_or_else(|| Error::TryAgain(format!("group {group_id} has no leader")))
-    }
-
     pub(crate) async fn handle_export_slot_range(
         &self,
         group_id: GroupId,
@@ -479,27 +433,41 @@ impl MigrationManager {
     ) -> Result<StagedMigrationManifest> {
         self.wait_route_version(min_route_version).await?;
         let raft = self
-            .registry
+            .control
+            .registry()
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         ensure_linearizable_read_raft(&raft).await?;
         self.write_gate.drain_range(slot_start, slot_end).await;
         ensure_linearizable_read_raft(&raft).await?;
 
-        let transfer_id = self.snap_receiver.alloc_transfer_id(self.node_id);
+        let local_id = self.control.node_id();
+        let transfer_id = self.snap_receiver.alloc_transfer_id(local_id);
         let dir = self.snap_dir.join(format!("mig-export-{transfer_id}"));
         let db = Arc::clone(&self.data_db);
         let dir_c = dir.clone();
         let (ranges, total_bytes) = tokio::task::spawn_blocking(move || {
-            export_flat_migration_dir(&db, slot_start, slot_end, &dir_c)
+            let snap = db.snapshot();
+            let (files, total_bytes) =
+                export_slot_ranges_staged(&snap, &[(slot_start, slot_end)], &dir_c)?;
+            let mapped: Vec<StagedRangeFiles> = files
+                .into_iter()
+                .map(|r| StagedRangeFiles {
+                    slot_start: r.slot_start,
+                    slot_end: r.slot_end,
+                    meta_file: r.meta_file,
+                    subkey_file: r.subkey_file,
+                })
+                .collect();
+            Ok::<_, Error>((mapped, total_bytes))
         })
         .await
         .map_err(|e| Error::Cluster(e.to_string()))??;
 
         for &member in &target_members {
-            if member != self.node_id {
+            if member != local_id {
                 let _ = push_migration_files(
-                    &self.rpc_pool,
+                    self.control.rpc_pool(),
                     MigrationPushReq {
                         target: member,
                         group_id: target_group,
@@ -515,7 +483,10 @@ impl MigrationManager {
             }
         }
 
-        let target_leader = self.group_leader(target_group).unwrap_or(self.node_id);
+        let target_leader = self
+            .control
+            .require_group_leader(target_group)
+            .unwrap_or(local_id);
         let r0 = ranges.first();
         let manifest = StagedMigrationManifest {
             slot_start,
@@ -525,7 +496,7 @@ impl MigrationManager {
             meta_file: r0.and_then(|r| r.meta_file.clone()),
             subkey_file: r0.and_then(|r| r.subkey_file.clone()),
         };
-        if target_members.contains(&self.node_id) {
+        if target_members.contains(&local_id) {
             self.snap_receiver.stage_local_migration(
                 transfer_id,
                 target_group,
@@ -547,7 +518,8 @@ impl MigrationManager {
         manifest: StagedMigrationManifest,
     ) -> Result<()> {
         let raft = self
-            .registry
+            .control
+            .registry()
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.client_write(RaftPayload::InstallSlotRange {
@@ -572,7 +544,7 @@ impl MigrationManager {
     ) -> Result<()> {
         if let Some(retained) = self.snap_receiver.get_migration(transfer_id) {
             return push_migration_files(
-                &self.rpc_pool,
+                self.control.rpc_pool(),
                 MigrationPushReq {
                     target: target_node,
                     group_id,
@@ -592,12 +564,24 @@ impl MigrationManager {
         let db = Arc::clone(&self.data_db);
         let dir_c = dir.clone();
         let (ranges, _) = tokio::task::spawn_blocking(move || {
-            export_flat_migration_dir(&db, slot_start, slot_end, &dir_c)
+            let snap = db.snapshot();
+            let (files, total_bytes) =
+                export_slot_ranges_staged(&snap, &[(slot_start, slot_end)], &dir_c)?;
+            let mapped: Vec<StagedRangeFiles> = files
+                .into_iter()
+                .map(|r| StagedRangeFiles {
+                    slot_start: r.slot_start,
+                    slot_end: r.slot_end,
+                    meta_file: r.meta_file,
+                    subkey_file: r.subkey_file,
+                })
+                .collect();
+            Ok::<_, Error>((mapped, total_bytes))
         })
         .await
         .map_err(|e| Error::Cluster(e.to_string()))??;
         let res = push_migration_files(
-            &self.rpc_pool,
+            self.control.rpc_pool(),
             MigrationPushReq {
                 target: target_node,
                 group_id,
@@ -611,7 +595,7 @@ impl MigrationManager {
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
-        if let Some(raft) = self.registry.get(group_id) {
+        if let Some(raft) = self.control.registry().get(group_id) {
             let _ = raft.trigger().snapshot().await;
         }
         res
@@ -626,7 +610,8 @@ impl MigrationManager {
         migration_version: u64,
     ) -> Result<()> {
         let raft = self
-            .registry
+            .control
+            .registry()
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
         raft.client_write(RaftPayload::PurgeMigratedSlot {
@@ -717,57 +702,6 @@ async fn ensure_linearizable_read_raft(raft: &ClusterRaft) -> Result<()> {
         .map_err(|e| Error::Cluster(e.to_string()))?
         .map(|_| ())
         .map_err(|_| Error::TryAgain("linearizable read timeout".into()))
-}
-
-fn export_flat_migration_dir(
-    db: &DataDB,
-    slot_start: u16,
-    slot_end: u16,
-    dir: &Path,
-) -> Result<(Vec<StagedRangeFiles>, usize)> {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join("raw");
-    let exported = export_slot_range_to_ssts(db, slot_start, slot_end, &tmp)?;
-    let mut total_bytes = 0usize;
-    let meta_file = move_flat_sst(
-        &exported.meta_sst,
-        dir,
-        &format!("r_{slot_start}_{slot_end}_meta.sst"),
-        &mut total_bytes,
-    )?;
-    let subkey_file = move_flat_sst(
-        &exported.subkey_sst,
-        dir,
-        &format!("r_{slot_start}_{slot_end}_subkey.sst"),
-        &mut total_bytes,
-    )?;
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok((
-        vec![StagedRangeFiles {
-            slot_start,
-            slot_end,
-            meta_file,
-            subkey_file,
-        }],
-        total_bytes,
-    ))
-}
-
-fn move_flat_sst(
-    src: &Option<PathBuf>,
-    dst_dir: &Path,
-    name: &str,
-    total_bytes: &mut usize,
-) -> Result<Option<(String, u32)>> {
-    let Some(p) = src else {
-        return Ok(None);
-    };
-    let dst = dst_dir.join(name);
-    std::fs::rename(p, &dst)?;
-    let (len, crc) = file_len_and_crc32c(&dst)?;
-    *total_bytes = total_bytes.saturating_add(len as usize);
-    Ok(Some((name.to_string(), crc)))
 }
 
 #[cfg(test)]

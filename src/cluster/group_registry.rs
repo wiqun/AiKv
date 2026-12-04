@@ -20,9 +20,10 @@ use crate::cluster::route::{RouteSnapshot, RouteStore};
 use crate::cluster::rpc::RpcClientPool;
 use crate::cluster::snapshot_transfer::SnapshotReceiver;
 use crate::cluster::types::{GroupId, META_GROUP_ID, NodeId, data_group_id};
-use crate::codec::slot_span_bounds;
 use crate::common::{ClusterConfig, Error, Result};
-use crate::storage::{CfKind, DataDB, StorageBatch, StorageOp};
+use crate::storage::{
+    CfKind, DataDB, StorageBatch, StorageOp, append_slot_range_deletes, unload_slot_ranges_ssts,
+};
 
 pub(crate) fn build_raft_config(
     cfg: &ClusterConfig,
@@ -208,30 +209,9 @@ async fn cleanup_group_data(
             cf: CfKind::RaftMeta,
             key: data_meta_key(gid),
         });
-        for &(s, e) in &ranges {
-            if e <= s {
-                continue;
-            }
-            let (begin_k, end_k) = slot_span_bounds(s, e);
-            batch.push(StorageOp::DeleteRange {
-                cf: CfKind::Meta,
-                start: begin_k.to_vec(),
-                end: end_k.to_vec(),
-            });
-            batch.push(StorageOp::DeleteRange {
-                cf: CfKind::Subkey,
-                start: begin_k.to_vec(),
-                end: end_k.to_vec(),
-            });
-        }
+        append_slot_range_deletes(&mut batch, &ranges, true);
         db_c.apply_batch(&batch, true)?;
-        for &(s, e) in &ranges {
-            if e > s {
-                let (begin_k, end_k) = slot_span_bounds(s, e);
-                let _ = db_c.delete_files_in_range(CfKind::Meta, &begin_k, &end_k);
-                let _ = db_c.delete_files_in_range(CfKind::Subkey, &begin_k, &end_k);
-            }
-        }
+        unload_slot_ranges_ssts(&db_c, &ranges);
         Ok(())
     })
     .await

@@ -4,26 +4,22 @@ use std::sync::Arc;
 
 use openraft::Snapshot;
 
-use crate::cluster::append_worker::AppendWorkerPool;
+use crate::cluster::control::ClusterControl;
 use crate::cluster::group_registry::GroupRegistry;
-use crate::cluster::membership::{MetaMembershipCtx, add_cluster_node, remove_cluster_node};
+use crate::cluster::membership::{add_cluster_node, remove_cluster_node};
 use crate::cluster::migration::MigrationManager;
 use crate::cluster::route::{MetaCommand, RouteStore};
-use crate::cluster::rpc::{RpcClientPool, RpcDispatchFn, RpcRequest, RpcResponse};
+use crate::cluster::rpc::{RpcDispatchFn, RpcRequest, RpcResponse};
 use crate::cluster::snapshot_transfer::{CommittedTransfer, SnapshotReceiver, StagedSnapshot};
 use crate::cluster::types::{
-    AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, NodeId, RaftPayload, RaftResponse,
+    AppendReply, ClusterTypeConfig, GroupId, META_GROUP_ID, RaftPayload, RaftResponse,
 };
 use crate::pubsub::PubSubHub;
 
 pub(crate) struct RpcRouterCtx {
-    pub(crate) node_id: NodeId,
+    pub(crate) control: ClusterControl,
     pub(crate) meta_voter_cap: u16,
-    pub(crate) registry: Arc<GroupRegistry>,
-    pub(crate) append_workers: Arc<AppendWorkerPool>,
     pub(crate) pubsub: Arc<PubSubHub>,
-    pub(crate) route_store: RouteStore,
-    pub(crate) rpc_pool: Arc<RpcClientPool>,
     pub(crate) migration: Arc<MigrationManager>,
     pub(crate) snap_receiver: Arc<SnapshotReceiver>,
 }
@@ -32,7 +28,11 @@ pub(crate) fn build_rpc_router(ctx: RpcRouterCtx) -> RpcDispatchFn {
     let ctx = Arc::new(ctx);
     Arc::new(move |req| {
         if let RpcRequest::AppendEntries { group_id, rpc } = req {
-            return ctx.append_workers.enqueue(group_id, rpc);
+            return ctx
+                .control
+                .registry()
+                .append_workers()
+                .enqueue(group_id, rpc);
         }
         let c = Arc::clone(&ctx);
         Box::pin(async move { dispatch_rpc(&c, req).await })
@@ -40,9 +40,9 @@ pub(crate) fn build_rpc_router(ctx: RpcRouterCtx) -> RpcDispatchFn {
 }
 
 async fn dispatch_rpc(ctx: &RpcRouterCtx, req: RpcRequest) -> RpcResponse {
-    let registry = ctx.registry.as_ref();
+    let registry = ctx.control.registry().as_ref();
     let pubsub = ctx.pubsub.as_ref();
-    let route_store = &ctx.route_store;
+    let route_store = ctx.control.route_store();
     let migration = ctx.migration.as_ref();
     let snap_receiver = ctx.snap_receiver.as_ref();
     match req {
@@ -94,30 +94,16 @@ async fn dispatch_rpc(ctx: &RpcRouterCtx, req: RpcRequest) -> RpcResponse {
             RpcResponse::PubSubAck(pubsub.publish(&channel, &payload))
         }
         RpcRequest::ProposeMeta(cmd) => dispatch_propose_meta(registry, route_store, cmd).await,
-        RpcRequest::AddNode(ep) => {
-            let mctx = MetaMembershipCtx {
-                node_id: ctx.node_id,
-                meta_voter_cap: ctx.meta_voter_cap,
-                registry,
-                route_store,
-                rpc_pool: ctx.rpc_pool.as_ref(),
-            };
-            RpcResponse::AddNode(add_cluster_node(&mctx, ep).await.map_err(|e| e.to_string()))
-        }
-        RpcRequest::RemoveNode(nid) => {
-            let mctx = MetaMembershipCtx {
-                node_id: ctx.node_id,
-                meta_voter_cap: ctx.meta_voter_cap,
-                registry,
-                route_store,
-                rpc_pool: ctx.rpc_pool.as_ref(),
-            };
-            RpcResponse::RemoveNode(
-                remove_cluster_node(&mctx, nid)
-                    .await
-                    .map_err(|e| e.to_string()),
-            )
-        }
+        RpcRequest::AddNode(ep) => RpcResponse::AddNode(
+            add_cluster_node(&ctx.control, ctx.meta_voter_cap, ep)
+                .await
+                .map_err(|e| e.to_string()),
+        ),
+        RpcRequest::RemoveNode(nid) => RpcResponse::RemoveNode(
+            remove_cluster_node(&ctx.control, nid)
+                .await
+                .map_err(|e| e.to_string()),
+        ),
         other => dispatch_migration_rpc(migration, other).await,
     }
 }

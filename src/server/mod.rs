@@ -18,7 +18,7 @@ use crate::engine::CommandEngine;
 use crate::pubsub::PubSubHub;
 use crate::script::ScriptRuntime;
 use crate::server::connection::serve_connection;
-use crate::server::dispatcher::Dispatcher;
+use crate::server::dispatcher::{Dispatcher, ServerContext};
 use crate::storage::DataDB;
 
 mod admin;
@@ -206,7 +206,11 @@ impl AiKvServer {
             cfg.cluster.node_id,
             Arc::clone(&metrics),
         )?);
-        let locks = Arc::new(LockManager::new(cfg.server.key_lock_buckets));
+        let locks = Arc::new(if cfg.cluster.enabled {
+            LockManager::new_cluster(cfg.server.key_lock_buckets)
+        } else {
+            LockManager::new_standalone(cfg.server.key_lock_buckets)
+        });
         if cfg.cluster.enabled {
             return start_cluster_server(
                 cfg,
@@ -230,7 +234,7 @@ impl AiKvServer {
             cfg.storage.sync_wal,
         )));
         let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
-        Self::start_with_listeners(
+        Self::start_with_listeners(ServerStartup {
             cfg,
             config_file,
             state,
@@ -242,51 +246,45 @@ impl AiKvServer {
             backend,
             local_addr,
             listeners,
-            None,
-            None,
-        )
+            cluster: None,
+            consensus_rt: None,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_listeners(
-        cfg: AiKvConfig,
-        config_file: Option<String>,
-        state: Arc<AtomicU8>,
-        db: Arc<DataDB>,
-        io_pool: Arc<StorageWorkerPool>,
-        pubsub: Arc<PubSubHub>,
-        engine: Arc<CommandEngine>,
-        metrics: Arc<ServerMetrics>,
-        backend: ExecutionBackend,
-        local_addr: SocketAddr,
-        listeners: Vec<std::net::TcpListener>,
-        cluster: Option<Arc<ClusterNode>>,
-        consensus_rt: Option<tokio::runtime::Runtime>,
-    ) -> Result<Self> {
-        let runtime = Arc::new(ServerRuntimeInfo::new(local_addr.port(), config_file));
+    fn start_with_listeners(startup: ServerStartup) -> Result<Self> {
+        let runtime = Arc::new(ServerRuntimeInfo::new(
+            startup.local_addr.port(),
+            startup.config_file,
+        ));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let dispatcher = build_dispatcher(
-            &cfg,
-            engine,
-            backend,
-            &io_pool,
-            pubsub,
-            &metrics,
+            &startup.cfg,
+            startup.engine,
+            startup.backend,
+            &startup.io_pool,
+            startup.pubsub,
+            &startup.metrics,
             &runtime,
             shutdown_tx.clone(),
         )?;
-        state.store(ServerState::Running as u8, Ordering::Release);
-        info!(addr = %local_addr, workers = listeners.len(), "AiKv server listening");
-        let worker_handles =
-            spawn_worker_runtimes(listeners, dispatcher, shutdown_rx, cfg.server.max_clients)?;
+        startup
+            .state
+            .store(ServerState::Running as u8, Ordering::Release);
+        info!(addr = %startup.local_addr, workers = startup.listeners.len(), "AiKv server listening");
+        let worker_handles = spawn_worker_runtimes(
+            startup.listeners,
+            dispatcher,
+            shutdown_rx,
+            startup.cfg.server.max_clients,
+        )?;
         Ok(Self {
-            local_addr,
-            state,
-            metrics,
-            db,
-            io_pool,
-            cluster,
-            consensus_rt,
+            local_addr: startup.local_addr,
+            state: startup.state,
+            metrics: startup.metrics,
+            db: startup.db,
+            io_pool: startup.io_pool,
+            cluster: startup.cluster,
+            consensus_rt: startup.consensus_rt,
             shutdown_tx,
             worker_handles,
         })
@@ -362,7 +360,7 @@ fn build_dispatcher(
         cfg.server.script_worker_threads,
         Some(Arc::clone(metrics)),
     )?);
-    Ok(Arc::new(Dispatcher {
+    Ok(Dispatcher::new(ServerContext {
         config: Arc::new(cfg.clone()),
         engine,
         scripts,
@@ -377,6 +375,22 @@ fn build_dispatcher(
         )),
         shutdown_tx,
     }))
+}
+
+struct ServerStartup {
+    cfg: AiKvConfig,
+    config_file: Option<String>,
+    state: Arc<AtomicU8>,
+    db: Arc<DataDB>,
+    io_pool: Arc<StorageWorkerPool>,
+    pubsub: Arc<PubSubHub>,
+    engine: Arc<CommandEngine>,
+    metrics: Arc<ServerMetrics>,
+    backend: ExecutionBackend,
+    local_addr: SocketAddr,
+    listeners: Vec<std::net::TcpListener>,
+    cluster: Option<Arc<ClusterNode>>,
+    consensus_rt: Option<tokio::runtime::Runtime>,
 }
 
 fn build_cluster_peers(
@@ -467,7 +481,7 @@ async fn start_cluster_server(
         Arc::clone(&engine),
         locks,
     )));
-    AiKvServer::start_with_listeners(
+    AiKvServer::start_with_listeners(ServerStartup {
         cfg,
         config_file,
         state,
@@ -479,9 +493,9 @@ async fn start_cluster_server(
         backend,
         local_addr,
         listeners,
-        Some(cluster),
-        Some(consensus_rt),
-    )
+        cluster: Some(cluster),
+        consensus_rt: Some(consensus_rt),
+    })
 }
 
 fn resolve_worker_threads(configured: usize) -> usize {
@@ -558,14 +572,14 @@ fn spawn_worker_runtimes(
                         let d = Arc::clone(&d);
                         let mut srx = rx.clone();
                         tokio::spawn(async move {
-                            d.metrics.sample_tick();
+                            d.ctx().metrics.sample_tick();
                             let mut ticker = tokio::time::interval(Duration::from_millis(200));
                             loop {
                                 tokio::select! {
                                     _ = srx.changed() => break,
                                     _ = ticker.tick() => {
-                                        d.metrics.sample_tick();
-                                        d.runtime.refresh_peak_rss();
+                                        d.ctx().metrics.sample_tick();
+                                        d.ctx().runtime.refresh_peak_rss();
                                     }
                                 }
                             }
@@ -607,12 +621,12 @@ async fn accept_loop(
                     continue;
                 };
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    dispatcher.metrics.record_rejected_connection();
+                    dispatcher.ctx().metrics.record_rejected_connection();
                     drop(stream);
                     continue;
                 };
                 let id = conn_seq.fetch_add(1, Ordering::Relaxed);
-                dispatcher.metrics.connection_opened();
+                dispatcher.ctx().metrics.connection_opened();
                 let d = Arc::clone(&dispatcher);
                 let rx = shutdown_rx.clone();
                 conns.retain(|h| !h.is_finished());

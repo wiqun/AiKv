@@ -1,7 +1,7 @@
 //! `DataGroup` 状态机 (`group_id = 1..=N`): 跨列族原子 `apply()` 与安全在线流式 SST `Snapshot`.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,17 +16,17 @@ use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::route::RouteStore;
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::snapshot_transfer::{
-    SnapshotReceiver, StagedRangeFiles, StagedSnapshot, StagedSnapshotDir, file_len_and_crc32c,
+    SnapshotReceiver, StagedRangeFiles, StagedSnapshot, StagedSnapshotDir,
 };
 use crate::cluster::types::{
     ClusterLogId, ClusterMembership, ClusterSnapshot, ClusterSnapshotMeta, ClusterTypeConfig,
     GroupId, NodeId, RaftPayload, RaftResponse, StagedMigrationManifest, decode_bin, encode_bin,
 };
-use crate::codec::{slot_range_bounds, slot_span_bounds};
 use crate::common::{Result, SLOT_COUNT};
 use crate::storage::{
     CfKind, DataDB, OwnedDataSnapshot, StorageBatch, StorageOp, StoreView,
-    export_slot_range_from_view, install_slot_range_from_ssts,
+    append_slot_range_deletes, export_slot_ranges_staged, install_slot_range_from_ssts,
+    unload_slot_ranges_ssts,
 };
 
 static SNAP_BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -63,10 +63,21 @@ impl RaftSnapshotBuilder<ClusterTypeConfig> for DataSnapshotBuilder {
         ));
         let db_snap = self.db_snap.clone();
         let ranges = self.ranges.clone();
-        let staged_ranges =
-            tokio::task::spawn_blocking(move || build_staged_sst_dir(&db_snap, &ranges, &dir))
-                .await
-                .map_err(io_err)??;
+        let staged_ranges = tokio::task::spawn_blocking(move || {
+            let (files, _) = export_slot_ranges_staged(&db_snap, &ranges, &dir).map_err(io_err)?;
+            let mapped = files
+                .into_iter()
+                .map(|r| StagedRangeFiles {
+                    slot_start: r.slot_start,
+                    slot_end: r.slot_end,
+                    meta_file: r.meta_file,
+                    subkey_file: r.subkey_file,
+                })
+                .collect();
+            Ok::<_, io::Error>(StagedSnapshotDir::new(dir, mapped))
+        })
+        .await
+        .map_err(io_err)??;
         let meta = SnapshotMeta {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
@@ -309,6 +320,7 @@ impl DataStateMachine {
         }
         let end = slot_end.min(SLOT_COUNT);
         let mut cur_start: Option<u16> = None;
+        let mut new_ranges = Vec::new();
         for slot in slot_start..end {
             let still_mine = route
                 .slot_entry(slot)
@@ -318,21 +330,15 @@ impl DataStateMachine {
                 if cur_start.is_none() {
                     cur_start = Some(slot);
                 }
-                let (start, Some(end_b)) = slot_range_bounds(slot) else {
-                    continue;
-                };
-                combined.push(StorageOp::DeleteRange {
-                    cf: CfKind::Meta,
-                    start: start.to_vec(),
-                    end: end_b.to_vec(),
-                });
             } else if let Some(s) = cur_start.take() {
-                purge_unload_ranges.push((s, slot));
+                new_ranges.push((s, slot));
             }
         }
         if let Some(s) = cur_start {
-            purge_unload_ranges.push((s, end));
+            new_ranges.push((s, end));
         }
+        append_slot_range_deletes(combined, &new_ranges, false);
+        purge_unload_ranges.extend(new_ranges);
     }
 }
 
@@ -386,11 +392,7 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
             db.apply_batch(&combined, need_sync)?;
-            for (s, e) in purge_unload_ranges {
-                let (begin_k, end_k) = slot_span_bounds(s, e);
-                let _ = db.delete_files_in_range(CfKind::Meta, &begin_k, &end_k);
-                let _ = db.delete_files_in_range(CfKind::Subkey, &begin_k, &end_k);
-            }
+            unload_slot_ranges_ssts(&db, &purge_unload_ranges);
             crate::common::Result::Ok(())
         })
         .await
@@ -463,53 +465,6 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
         }
         Ok(None)
     }
-}
-
-fn build_staged_sst_dir(
-    view: &dyn StoreView,
-    ranges: &[(u16, u16)],
-    dir: &Path,
-) -> io::Result<StagedSnapshotDir> {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir)?;
-    let mut out = Vec::with_capacity(ranges.len());
-    for &(slot_start, slot_end) in ranges {
-        let sub_dir = dir.join(format!("tmp_{slot_start}_{slot_end}"));
-        let exported =
-            export_slot_range_from_view(view, slot_start, slot_end, &sub_dir).map_err(io_err)?;
-        let meta_file = move_and_crc(
-            &exported.meta_sst,
-            dir,
-            &format!("r_{slot_start}_{slot_end}_meta.sst"),
-        )?;
-        let subkey_file = move_and_crc(
-            &exported.subkey_sst,
-            dir,
-            &format!("r_{slot_start}_{slot_end}_subkey.sst"),
-        )?;
-        let _ = std::fs::remove_dir_all(&sub_dir);
-        out.push(StagedRangeFiles {
-            slot_start,
-            slot_end,
-            meta_file,
-            subkey_file,
-        });
-    }
-    Ok(StagedSnapshotDir::new(dir.to_path_buf(), out))
-}
-
-fn move_and_crc(
-    src: &Option<PathBuf>,
-    dst_dir: &Path,
-    name: &str,
-) -> io::Result<Option<(String, u32)>> {
-    let Some(p) = src else {
-        return Ok(None);
-    };
-    let dst = dst_dir.join(name);
-    std::fs::rename(p, &dst)?;
-    let (_, crc) = file_len_and_crc32c(&dst).map_err(io_err)?;
-    Ok(Some((name.to_string(), crc)))
 }
 
 fn install_staged_dir(

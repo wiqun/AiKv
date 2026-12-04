@@ -6,20 +6,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use rustc_hash::FxHashSet;
-use tokio::sync::watch;
 
 use crate::common::{
-    AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, Result, ServerMetrics,
-    all_commands, command_count, lookup_bytes,
+    AiKvConfig, CommandFlags, CommandMeta, DEFAULT_DB_INDEX, Error, KeySpec, Result, all_commands,
+    command_count, lookup_bytes,
 };
-use crate::engine::CommandEngine;
 use crate::protocol::ProtocolVersion;
 use crate::protocol::RespValue;
-use crate::pubsub::{PubSubHub, SubscriberId, glob_match};
-use crate::script::ScriptRuntime;
+use crate::pubsub::{SubscriberId, glob_match};
 use crate::server::ServerRuntimeInfo;
 use crate::server::backend::ExecutionBackend;
-use crate::server::info::{self, InfoCtx};
+use crate::server::dispatcher::ServerContext;
+use crate::server::info;
 use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
 
@@ -52,50 +50,29 @@ impl ConnMeta {
     }
 }
 
-pub(crate) struct AdminCtx<'a> {
-    pub(crate) config: &'a AiKvConfig,
-    pub(crate) backend: &'a ExecutionBackend,
-    pub(crate) io_pool: &'a Arc<StorageWorkerPool>,
-    pub(crate) metrics: &'a Arc<ServerMetrics>,
-    pub(crate) runtime: &'a Arc<ServerRuntimeInfo>,
-    pub(crate) scripts: &'a Arc<ScriptRuntime>,
-    pub(crate) pubsub: &'a Arc<PubSubHub>,
-    pub(crate) engine: &'a Arc<CommandEngine>,
-    pub(crate) slowlog: &'a Arc<SlowLog>,
-    pub(crate) shutdown_tx: &'a watch::Sender<bool>,
-    pub(crate) now_ms: u64,
-}
-
 pub(crate) async fn dispatch_admin(
-    ctx: &AdminCtx<'_>,
+    ctx: &ServerContext,
     conn: &mut ConnMeta,
     cmd: &str,
     args: &[Bytes],
 ) -> Result<(RespValue, bool)> {
     let resp = match cmd {
-        "HELLO" => handle_hello(ctx.config, ctx.backend, conn, args)?,
-        "AUTH" => handle_auth(ctx.config, conn, args)?,
+        "HELLO" => handle_hello(&ctx.config, &ctx.backend, conn, args)?,
+        "AUTH" => handle_auth(&ctx.config, conn, args)?,
         "QUIT" => return Ok((RespValue::SimpleString("OK".into()), true)),
         "SELECT" => handle_select(args)?,
         "CLIENT" => handle_client(conn, args)?,
-        "SLOWLOG" => handle_slowlog(ctx.slowlog, args)?,
-        "INFO" => {
-            let info_ctx = InfoCtx {
-                cfg: ctx.config,
-                backend: ctx.backend,
-                metrics: ctx.metrics,
-                runtime: ctx.runtime,
-                scripts: ctx.scripts,
-                pubsub: ctx.pubsub,
-                engine: ctx.engine,
-            };
-            info::handle_info(&info_ctx, args)
-        }
-        "CONFIG" => handle_config(ctx.config, ctx.slowlog, args)?,
+        "SLOWLOG" => handle_slowlog(&ctx.slowlog, args)?,
+        "INFO" => info::handle_info(ctx, args),
+        "CONFIG" => handle_config(&ctx.config, &ctx.slowlog, args)?,
         "COMMAND" => handle_command(args)?,
-        "SAVE" | "BGSAVE" => handle_save(ctx.backend, ctx.io_pool, ctx.runtime).await?,
+        "SAVE" | "BGSAVE" => handle_save(&ctx.backend, &ctx.io_pool, &ctx.runtime).await?,
         "SHUTDOWN" => return handle_shutdown(ctx, args).await,
-        "CLUSTER" => ctx.backend.handle_cluster_command(args, ctx.now_ms).await?,
+        "CLUSTER" => {
+            ctx.backend
+                .handle_cluster_command(args, ctx.engine.now_ms())
+                .await?
+        }
         "READONLY" => {
             conn.readonly = true;
             RespValue::SimpleString("OK".into())
@@ -454,7 +431,7 @@ async fn handle_save(
     Ok(RespValue::SimpleString("OK".into()))
 }
 
-async fn handle_shutdown(ctx: &AdminCtx<'_>, args: &[Bytes]) -> Result<(RespValue, bool)> {
+async fn handle_shutdown(ctx: &ServerContext, args: &[Bytes]) -> Result<(RespValue, bool)> {
     let nosave = args.iter().any(|a| a.eq_ignore_ascii_case(b"NOSAVE"));
     if !nosave {
         let db = Arc::clone(ctx.backend.data_db());

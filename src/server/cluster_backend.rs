@@ -1,12 +1,11 @@
 //! 集群模式执行后端 (`ClusterBackend`): `RouteSnapshot` 路由校验, `LeaseRead` 线性读与 `DataGroup` 共识写入.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
-use crate::cluster::{ClusterNode, GroupId, data_group_id};
+use crate::cluster::{ClusterNode, PreparedSlot};
 use crate::common::{CommandFlags, CommandMeta, Error, Result, extract_keys, single_slot};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
@@ -15,7 +14,7 @@ use crate::server::backend::{has_single_first_key, submit_script_eval};
 use crate::server::cluster_cmd::dispatch_cluster_cmd;
 use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
-use crate::storage::{DataDB, StorageBatch, StoreView};
+use crate::storage::{DataDB, StoreView};
 
 /// 集群模式执行后端: 对接 `ClusterNode` (`MetaRaft` + `DataGroup`), `LockManager` 与 `StorageWorkerPool`.
 pub(crate) struct ClusterBackend {
@@ -80,9 +79,9 @@ impl ClusterBackend {
             &multi_keys
         };
         let slot = single_slot(keys.iter().copied())?;
-        if let Some(s) = slot {
+        if !is_ro && let Some(s) = slot {
             self.cluster
-                .authorize_slot(s, !is_ro, asking, readonly_conn)?;
+                .authorize_slot(s, true, asking, readonly_conn)?;
         }
         let _guard = if is_ro {
             None
@@ -126,9 +125,9 @@ impl ClusterBackend {
     ) -> Result<RespValue> {
         let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
         let slot = single_slot(key_refs.iter().copied())?;
-        if let Some(s) = slot {
+        if !read_only && let Some(s) = slot {
             self.cluster
-                .authorize_slot(s, !read_only, asking, readonly_conn)?;
+                .authorize_slot(s, true, asking, readonly_conn)?;
         }
         // 集群脚本按 Redis Cluster 规范仅访问 KEYS 声明的键, 用 Key 级写锁代替整 Slot 排他锁以释放并发度
         let _guard = if read_only {
@@ -136,14 +135,10 @@ impl ClusterBackend {
         } else {
             Some(self.locks.lock_keys_write(&key_refs).await)
         };
-        if let Some(s) = slot
-            && !(read_only && readonly_conn)
-        {
-            let gid = self.cluster.authorize_slot(s, false, asking, false)?;
-            self.cluster
-                .ensure_linearizable_read_for_slot(s, gid)
-                .await?;
-        }
+        let prepared = self
+            .cluster
+            .prepare_slot_access(slot, !read_only, asking, readonly_conn)
+            .await?;
         let view: Arc<dyn StoreView> = Arc::new(self.cluster.data_db().owned_snapshot());
         let (tx, rx) = oneshot::channel();
         let req = EvalRequest {
@@ -159,7 +154,9 @@ impl ClusterBackend {
             .await
             .map_err(|_| Error::Script("script worker dropped before completion".into()))??;
         if !read_only && !out.batch.is_empty() {
-            self.commit_batch(slot, asking, out.batch).await?;
+            self.cluster
+                .commit_slot_batch(prepared, asking, out.batch)
+                .await?;
         }
         Ok(out.value)
     }
@@ -173,21 +170,10 @@ impl ClusterBackend {
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> Result<RespValue> {
-        let gid = if let Some(s) = slot {
-            let g = self
-                .cluster
-                .authorize_slot(s, is_write, asking, readonly_conn)?;
-            if is_write {
-                if !self.cluster.ensure_write_leader_ready(s, g)? {
-                    self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
-                }
-            } else if !readonly_conn {
-                self.cluster.ensure_linearizable_read_for_slot(s, g).await?;
-            }
-            Some((s, g))
-        } else {
-            None
-        };
+        let prepared: Option<PreparedSlot> = self
+            .cluster
+            .prepare_slot_access(slot, is_write, asking, readonly_conn)
+            .await?;
         let (resp, batch) = if meta.is_blocking_offload() {
             let db = Arc::clone(self.cluster.data_db());
             let engine = Arc::clone(&self.engine);
@@ -202,57 +188,10 @@ impl ClusterBackend {
             self.engine.execute_meta(&snap, meta, &args)?
         };
         if !batch.is_empty() {
-            match gid {
-                Some((s, g)) => {
-                    self.cluster
-                        .propose_data_batch_for_slot(s, g, batch)
-                        .await?
-                }
-                None => self.commit_unslotted_batch(batch).await?,
-            }
+            self.cluster
+                .commit_slot_batch(prepared, asking, batch)
+                .await?;
         }
         Ok(resp)
-    }
-
-    async fn commit_batch(
-        &self,
-        slot: Option<u16>,
-        asking: bool,
-        batch: StorageBatch,
-    ) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let Some(s) = slot.or_else(|| batch.ops().iter().find_map(|op| op.single_slot())) else {
-            return self.commit_unslotted_batch(batch).await;
-        };
-        let gid = self.cluster.authorize_slot(s, true, asking, false)?;
-        self.cluster
-            .propose_data_batch_for_slot(s, gid, batch)
-            .await
-    }
-
-    async fn commit_unslotted_batch(&self, batch: StorageBatch) -> Result<()> {
-        let snap = self.cluster.route_snapshot();
-        let mut per_group: BTreeMap<GroupId, StorageBatch> = BTreeMap::new();
-        for op in batch.ops().iter().cloned() {
-            if let Some(slot) = op.single_slot() {
-                let gid = snap
-                    .slot_entry(slot)
-                    .map(|e| e.group_id)
-                    .filter(|&g| g > 0)
-                    .unwrap_or_else(|| data_group_id(0));
-                per_group.entry(gid).or_default().push(op);
-            } else {
-                for idx in 0..self.cluster.data_group_count() {
-                    let gid = data_group_id(idx);
-                    per_group.entry(gid).or_default().push(op.clone());
-                }
-            }
-        }
-        for (gid, sub) in per_group {
-            self.cluster.propose_data_batch(gid, sub).await?;
-        }
-        Ok(())
     }
 }

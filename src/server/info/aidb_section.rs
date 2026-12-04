@@ -5,9 +5,9 @@ use std::fmt::Write;
 use aidb::StorageMetrics;
 use aidb::common::{DbOp, HistogramSnapshot, WriteStallKind};
 
-use crate::server::info::InfoCtx;
+use crate::server::dispatcher::ServerContext;
 
-pub(super) fn write_aidb_section(out: &mut String, ctx: &InfoCtx<'_>) {
+pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
     let db = ctx.backend.data_db();
     let st = db.statistics_snapshot();
     let sm = db.storage_metrics();

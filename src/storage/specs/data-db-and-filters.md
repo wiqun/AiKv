@@ -9,7 +9,7 @@ flowchart LR
     Open["DataDB::open 显式注入 BlockCache/TableCache/WriteBufferManager"] --> CFs["MetaCF=default(0), SubkeyCF=subkey, RaftMetaCF=raft_meta"]
     CFs --> MetaF["MetaFilter: 过期即删, 损坏保守保留"]
     CFs --> SubF["SubkeyFilter: 跨CF查 MetaCF + 5分钟宽限期"]
-    CFs --> Snap["DataSnapshot / export_slot_range_to_ssts"]
+    CFs --> Snap["DataSnapshot / export_slot_ranges_staged"]
     Snap -->|"MetaCF 范围删 -> SubkeyCF 导入 -> MetaCF 导入"| Install["install_slot_range_from_ssts"]
 ```
 
@@ -24,10 +24,11 @@ pub struct MetaFilter { /* 可注入时钟 */ }
 pub struct SubkeyFilter { /* meta_cf_id = 0 + 可注入时钟 + 宽限期 */ }
 pub struct DataDB { /* 封装 aidb::DB, 三 CF 句柄, BlockCache 与 TableCache */ }
 pub struct DataSnapshot<'a> { /* 封装 aidb::Snapshot 与 CF 句柄, 实现 StoreView */ }
-pub struct SlotExportResult {
-    pub meta_sst: Option<PathBuf>,
-    pub subkey_sst: Option<PathBuf>,
-    pub raft_meta_entry: Option<(Vec<u8>, Vec<u8>)>,
+pub struct StagedSlotRangeFiles {
+    pub slot_start: u16,
+    pub slot_end: u16,
+    pub meta_file: Option<(String, u32)>,
+    pub subkey_file: Option<(String, u32)>,
 }
 ```
 
@@ -36,4 +37,4 @@ pub struct SlotExportResult {
   - 跨 CF 查询失败或父键字节损坏 -> 保守 `Keep`;
   - 父键缺失, 非集合/分块类型或 `version` 不匹配 -> 立即 `Remove`;
   - 父键 `expire_ms > 0 && now_ms >= expire_ms + grace_ms` (`grace_ms = 300_000`) -> `Remove`, 宽限期内 `Keep` 以防并发 `EXPIRE` 续期竞态.
-- **`DataDB` 核心方法**: `open`, `apply_batch(&self, batch: &StorageBatch, sync: bool)`, `snapshot(&self) -> DataSnapshot<'_>`, `flush_all(&self)`, `compact_all(&self)`, `export_slot_range_to_ssts(...)`, `install_slot_range_from_ssts(...)`, `scan_live_slot_keys(...)`, `block_cache_stats()`, `statistics_snapshot()`, `table_cache_stats()`.
+- **`DataDB` 核心方法**: `open`, `apply_batch(&self, batch: &StorageBatch, sync: bool)`, `snapshot(&self) -> DataSnapshot<'_>`, `flush_all(&self)`, `compact_all(&self)`, `export_slot_ranges_staged(...)`, `install_slot_range_from_ssts(...)`, `append_slot_range_deletes(...)`, `unload_slot_ranges_ssts(...)`, `scan_live_slot_keys(...)`, `block_cache_stats()`, `statistics_snapshot()`, `table_cache_stats()`.

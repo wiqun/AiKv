@@ -55,7 +55,7 @@ enum SyncSlotReadGuards<'a> {
     Many(Vec<RwLockReadGuard<'a, ()>>),
 }
 
-/// 两级固定全序写锁管理器 (`SlotLock` -> 去重升序 `KeyLock`).
+/// 两级固定全序写锁管理器 (`SlotLock` -> 去重升序 `KeyLock`), 按单机/集群模式隔离锁表分配.
 pub struct LockManager {
     slot_locks: Vec<Arc<RwLock<()>>>,
     key_locks: Vec<Arc<Mutex<()>>>,
@@ -64,17 +64,29 @@ pub struct LockManager {
 }
 
 impl LockManager {
-    pub fn new(key_lock_buckets: usize) -> Self {
+    /// 单机模式锁表: 分配 `16,384` 个 `SlotLock` 与 `SyncKeyLock` (供同步直通与写型 Lua 互斥).
+    pub fn new_standalone(key_lock_buckets: usize) -> Self {
         let stripes = key_lock_buckets.max(64).next_power_of_two();
         let slot_locks = (0..SLOT_COUNT as usize)
             .map(|_| Arc::new(RwLock::new(())))
             .collect();
-        let key_locks = (0..stripes).map(|_| Arc::new(Mutex::new(()))).collect();
         let sync_key_locks = (0..stripes).map(|_| SyncMutex::new(())).collect();
         Self {
             slot_locks,
-            key_locks,
+            key_locks: Vec::new(),
             sync_key_locks,
+            stripe_mask: stripes - 1,
+        }
+    }
+
+    /// 集群模式锁表: 仅分配异步 `KeyLock`, 零 `SlotLock` 内存分配与零热路径开销.
+    pub fn new_cluster(key_lock_buckets: usize) -> Self {
+        let stripes = key_lock_buckets.max(64).next_power_of_two();
+        let key_locks = (0..stripes).map(|_| Arc::new(Mutex::new(()))).collect();
+        Self {
+            slot_locks: Vec::new(),
+            key_locks,
+            sync_key_locks: Vec::new(),
             stripe_mask: stripes - 1,
         }
     }
@@ -140,29 +152,50 @@ impl LockManager {
         guards
     }
 
-    /// 显式目标键写: 获取去重升序 `SlotLock::read`, 再获取去重升序 `KeyLock`.
+    /// 封装单机同步写锁与 Lua 互斥回退: 优先零 `.await` 快路径, 失败后异步等待 `SlotLock::read` 再持 `SyncKeyLock` 执行.
+    pub async fn with_keys_write_sync<R>(&self, keys: &[&[u8]], f: impl FnOnce() -> R) -> R {
+        if let Some(_guard) = self.try_lock_keys_write_sync(keys) {
+            return f();
+        }
+        let _slot_guards = self.lock_slot_reads_async(keys).await;
+        let _key_guards = self.lock_sync_keys_only(keys);
+        f()
+    }
+
+    /// 显式目标键异步写锁: 集群模式仅加去重升序 `KeyLock`; 若分配了 `SlotLock` 则先加 `SlotLock::read`.
     pub async fn lock_keys_write(&self, keys: &[&[u8]]) -> WriteLockGuard {
         if keys.is_empty() {
             return empty_guard();
         }
         if let [single] = keys {
-            let slot_guard = Arc::clone(&self.slot_locks[key_slot(single) as usize])
-                .read_owned()
-                .await;
+            let slot_guard = if self.slot_locks.is_empty() {
+                SlotReadGuards::None
+            } else {
+                SlotReadGuards::One(
+                    Arc::clone(&self.slot_locks[key_slot(single) as usize])
+                        .read_owned()
+                        .await,
+                )
+            };
             let key_guard = Arc::clone(&self.key_locks[self.stripe_index(single)])
                 .lock_owned()
                 .await;
             return WriteLockGuard {
                 _key_guards: KeyGuards::One(key_guard),
-                _slot_read_guards: SlotReadGuards::One(slot_guard),
+                _slot_read_guards: slot_guard,
                 _slot_write_guards: SlotWriteGuards::None,
             };
         }
-        let slots = sorted_unique_slots(keys);
-        let mut slot_read_guards = Vec::with_capacity(slots.len());
-        for s in slots {
-            slot_read_guards.push(Arc::clone(&self.slot_locks[s as usize]).read_owned().await);
-        }
+        let slot_read_guards = if self.slot_locks.is_empty() {
+            SlotReadGuards::None
+        } else {
+            let slots = sorted_unique_slots(keys);
+            let mut guards = Vec::with_capacity(slots.len());
+            for s in slots {
+                guards.push(Arc::clone(&self.slot_locks[s as usize]).read_owned().await);
+            }
+            SlotReadGuards::Many(guards)
+        };
         let stripes = sorted_unique_stripes(keys, self.stripe_mask);
         let mut key_guards = Vec::with_capacity(stripes.len());
         for idx in stripes {
@@ -170,7 +203,7 @@ impl LockManager {
         }
         WriteLockGuard {
             _key_guards: KeyGuards::Many(key_guards),
-            _slot_read_guards: SlotReadGuards::Many(slot_read_guards),
+            _slot_read_guards: slot_read_guards,
             _slot_write_guards: SlotWriteGuards::None,
         }
     }
@@ -242,12 +275,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ab_ba_multi_key_and_slot_exclusive_no_deadlock() {
-        let mgr = Arc::new(LockManager::new(64));
+    async fn cluster_ab_ba_multi_key_and_standalone_lua_fallback_no_deadlock() {
+        let cluster_mgr = Arc::new(LockManager::new_cluster(64));
         let counter = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
         for tid in 0..8usize {
-            let m = Arc::clone(&mgr);
+            let m = Arc::clone(&cluster_mgr);
             let c = Arc::clone(&counter);
             tasks.push(tokio::spawn(async move {
                 for round in 0..40usize {
@@ -262,21 +295,27 @@ mod tests {
                 }
             }));
         }
-        let ex = {
-            let m = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                let _g = m.lock_slots_exclusive(&[b"{s}:lua"]).await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            })
-        };
         tokio::time::timeout(Duration::from_secs(3), async {
-            ex.await.expect("ex");
             for t in tasks {
                 t.await.expect("task");
             }
         })
         .await
-        .expect("must not deadlock");
+        .expect("cluster keys must not deadlock");
         assert_eq!(counter.load(Ordering::Relaxed), 320);
+
+        let standalone_mgr = Arc::new(LockManager::new_standalone(64));
+        let lua_guard = standalone_mgr.lock_slots_exclusive(&[b"{s}:lua"]).await;
+        assert!(
+            standalone_mgr
+                .try_lock_keys_write_sync(&[b"{s}:k1"])
+                .is_none()
+        );
+        let m2 = Arc::clone(&standalone_mgr);
+        let waiter =
+            tokio::spawn(async move { m2.with_keys_write_sync(&[b"{s}:k1"], || 42usize).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(lua_guard);
+        assert_eq!(waiter.await.expect("waiter"), 42);
     }
 }

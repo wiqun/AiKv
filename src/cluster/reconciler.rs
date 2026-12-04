@@ -1,21 +1,17 @@
 //! 副本成员变更规划器与状态机驱动器 (`MembershipReconciler`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{BasicNode, ChangeMembers, ServerState};
 use tokio::sync::watch;
 
-use crate::cluster::group_registry::GroupRegistry;
+use crate::cluster::control::ClusterControl;
 use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{
-    GroupTopology, MembershipChange, MembershipChangePhase, MetaCommand, RouteSnapshot, RouteStore,
-    SlotState,
+    GroupTopology, MembershipChange, MembershipChangePhase, MetaCommand, RouteSnapshot, SlotState,
 };
-use crate::cluster::rpc::RpcClientPool;
-use crate::cluster::sync::propose_meta_via_leader;
 use crate::cluster::types::{GroupId, NodeId};
 use crate::common::{Error, Result};
 
@@ -23,14 +19,11 @@ const RECONCILE_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_CONCURRENT_RECONCILES: usize = 2;
 
 pub(crate) async fn schedule_rebalance(
-    node_id: NodeId,
+    control: &ClusterControl,
     replication_factor: u16,
-    registry: &GroupRegistry,
-    route_store: &RouteStore,
-    rpc_pool: &RpcClientPool,
     drain_node: Option<NodeId>,
 ) -> Result<usize> {
-    let snap = route_store.load();
+    let snap = control.route_store().load();
     if snap.version == 0 {
         return Err(Error::ClusterDown("cluster is initializing".into()));
     }
@@ -48,31 +41,18 @@ pub(crate) async fn schedule_rebalance(
     let plan = plan_replica_rebalance(&snap, usize::from(replication_factor), drain_node);
     let mut scheduled = 0usize;
     for (gid, change) in plan {
-        let ver = propose_meta_via_leader(
-            node_id,
-            registry,
-            route_store,
-            rpc_pool,
-            MetaCommand::BeginMembershipChange {
+        let ver = control
+            .propose_meta(MetaCommand::BeginMembershipChange {
                 group_id: gid,
                 change,
-            },
-        )
-        .await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while route_store.load().version < ver && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            })
+            .await?;
+        control
+            .wait_route_version(ver, Duration::from_secs(3))
+            .await?;
         scheduled += 1;
     }
     Ok(scheduled)
-}
-
-pub(crate) struct ReconcileCtx {
-    pub(crate) node_id: NodeId,
-    pub(crate) registry: Arc<GroupRegistry>,
-    pub(crate) route_store: RouteStore,
-    pub(crate) rpc_pool: Arc<RpcClientPool>,
 }
 
 /// 纯函数: 基于当前 `RouteSnapshot` 规划最小副本迁移步数 (`RF = target_rf`, 可选 `drain_node`).
@@ -320,7 +300,10 @@ fn plan_balance_pass(
     }
 }
 
-pub(crate) async fn reconcile_loop(ctx: ReconcileCtx, mut shutdown_rx: watch::Receiver<bool>) {
+pub(crate) async fn reconcile_loop(
+    control: ClusterControl,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     loop {
         tokio::select! {
@@ -328,40 +311,41 @@ pub(crate) async fn reconcile_loop(ctx: ReconcileCtx, mut shutdown_rx: watch::Re
             _ = ticker.tick() => {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = reconcile_once(&ctx) => {}
+                    _ = reconcile_once(&control) => {}
                 }
             }
         }
     }
 }
 
-async fn reconcile_once(ctx: &ReconcileCtx) {
-    let snap = ctx.route_store.load();
+async fn reconcile_once(control: &ClusterControl) {
+    let snap = control.route_store().load();
     if snap.version == 0 {
         return;
     }
-    reconcile_local_groups(ctx, &snap).await;
-    reconcile_pending_changes(ctx, &snap).await;
+    reconcile_local_groups(control, &snap).await;
+    reconcile_pending_changes(control, &snap).await;
 }
 
-async fn reconcile_local_groups(ctx: &ReconcileCtx, snap: &RouteSnapshot) {
+async fn reconcile_local_groups(control: &ClusterControl, snap: &RouteSnapshot) {
+    let node_id = control.node_id();
+    let registry = control.registry();
     for (&gid, topo) in &snap.groups {
-        let should_mount = topo.members.contains(&ctx.node_id)
+        let should_mount = topo.members.contains(&node_id)
             || topo
                 .pending_change
                 .as_ref()
-                .is_some_and(|c| c.add_node == Some(ctx.node_id));
-        if should_mount && ctx.registry.get(gid).is_none() {
-            let _ = ctx.registry.ensure_group(gid).await;
-        } else if !should_mount && topo.pending_change.is_none() && ctx.registry.get(gid).is_some()
-        {
+                .is_some_and(|c| c.add_node == Some(node_id));
+        if should_mount && registry.get(gid).is_none() {
+            let _ = registry.ensure_group(gid).await;
+        } else if !should_mount && topo.pending_change.is_none() && registry.get(gid).is_some() {
             let ranges = snap.group_slot_ranges(gid);
-            let _ = ctx.registry.remove_group(gid, &ranges).await;
+            let _ = registry.remove_group(gid, &ranges).await;
         }
     }
 }
 
-async fn reconcile_pending_changes(ctx: &ReconcileCtx, snap: &RouteSnapshot) {
+async fn reconcile_pending_changes(control: &ClusterControl, snap: &RouteSnapshot) {
     let mut tasks = Vec::new();
     for (&gid, topo) in &snap.groups {
         if tasks.len() >= MAX_CONCURRENT_RECONCILES {
@@ -370,13 +354,13 @@ async fn reconcile_pending_changes(ctx: &ReconcileCtx, snap: &RouteSnapshot) {
         let Some(change) = topo.pending_change else {
             continue;
         };
-        let Some(raft) = ctx.registry.get(gid) else {
+        let Some(raft) = control.registry().get(gid) else {
             continue;
         };
         if raft.metrics().borrow_watched().state != ServerState::Leader {
             continue;
         }
-        tasks.push(drive_group_change(ctx, snap, gid, topo, change, raft));
+        tasks.push(drive_group_change(control, snap, gid, topo, change, raft));
     }
     if !tasks.is_empty() {
         futures_util::future::join_all(tasks).await;
@@ -384,7 +368,7 @@ async fn reconcile_pending_changes(ctx: &ReconcileCtx, snap: &RouteSnapshot) {
 }
 
 async fn drive_group_change(
-    ctx: &ReconcileCtx,
+    control: &ClusterControl,
     snap: &RouteSnapshot,
     gid: GroupId,
     _topo: &GroupTopology,
@@ -393,19 +377,19 @@ async fn drive_group_change(
 ) {
     match change.phase {
         MembershipChangePhase::AddingLearner => {
-            drive_adding_learner(ctx, snap, gid, change, &raft).await;
+            drive_adding_learner(control, snap, gid, change, &raft).await;
         }
         MembershipChangePhase::PromotingVoter => {
-            drive_promoting_voter(ctx, gid, change, &raft).await;
+            drive_promoting_voter(control, gid, change, &raft).await;
         }
         MembershipChangePhase::RemovingOld => {
-            drive_removing_old(ctx, gid, change, &raft).await;
+            drive_removing_old(control, gid, change, &raft).await;
         }
     }
 }
 
 async fn drive_adding_learner(
-    ctx: &ReconcileCtx,
+    control: &ClusterControl,
     snap: &RouteSnapshot,
     gid: GroupId,
     change: MembershipChange,
@@ -430,34 +414,24 @@ async fn drive_adding_learner(
         {
             return;
         }
-        let _ = propose_meta_via_leader(
-            ctx.node_id,
-            &ctx.registry,
-            &ctx.route_store,
-            &ctx.rpc_pool,
-            MetaCommand::AdvanceMembershipChange {
+        let _ = control
+            .propose_meta(MetaCommand::AdvanceMembershipChange {
                 group_id: gid,
                 phase: MembershipChangePhase::PromotingVoter,
-            },
-        )
-        .await;
+            })
+            .await;
     } else {
-        let _ = propose_meta_via_leader(
-            ctx.node_id,
-            &ctx.registry,
-            &ctx.route_store,
-            &ctx.rpc_pool,
-            MetaCommand::AdvanceMembershipChange {
+        let _ = control
+            .propose_meta(MetaCommand::AdvanceMembershipChange {
                 group_id: gid,
                 phase: MembershipChangePhase::RemovingOld,
-            },
-        )
-        .await;
+            })
+            .await;
     }
 }
 
 async fn drive_promoting_voter(
-    ctx: &ReconcileCtx,
+    control: &ClusterControl,
     gid: GroupId,
     change: MembershipChange,
     raft: &ClusterRaft,
@@ -480,17 +454,12 @@ async fn drive_promoting_voter(
         }
     }
     if change.remove_node.is_some() {
-        let _ = propose_meta_via_leader(
-            ctx.node_id,
-            &ctx.registry,
-            &ctx.route_store,
-            &ctx.rpc_pool,
-            MetaCommand::AdvanceMembershipChange {
+        let _ = control
+            .propose_meta(MetaCommand::AdvanceMembershipChange {
                 group_id: gid,
                 phase: MembershipChangePhase::RemovingOld,
-            },
-        )
-        .await;
+            })
+            .await;
         return;
     }
     let members: BTreeSet<NodeId> = raft
@@ -500,27 +469,22 @@ async fn drive_promoting_voter(
         .membership()
         .voter_ids()
         .collect();
-    let _ = propose_meta_via_leader(
-        ctx.node_id,
-        &ctx.registry,
-        &ctx.route_store,
-        &ctx.rpc_pool,
-        MetaCommand::CommitMembershipChange {
+    let _ = control
+        .propose_meta(MetaCommand::CommitMembershipChange {
             group_id: gid,
             members,
-        },
-    )
-    .await;
+        })
+        .await;
 }
 
 async fn drive_removing_old(
-    ctx: &ReconcileCtx,
+    control: &ClusterControl,
     gid: GroupId,
     change: MembershipChange,
     raft: &ClusterRaft,
 ) {
     if let Some(rem_id) = change.remove_node {
-        if rem_id == ctx.node_id {
+        if rem_id == control.node_id() {
             let target = raft
                 .metrics()
                 .borrow_watched()
@@ -565,15 +529,10 @@ async fn drive_removing_old(
         .membership()
         .voter_ids()
         .collect();
-    let _ = propose_meta_via_leader(
-        ctx.node_id,
-        &ctx.registry,
-        &ctx.route_store,
-        &ctx.rpc_pool,
-        MetaCommand::CommitMembershipChange {
+    let _ = control
+        .propose_meta(MetaCommand::CommitMembershipChange {
             group_id: gid,
             members,
-        },
-    )
-    .await;
+        })
+        .await;
 }

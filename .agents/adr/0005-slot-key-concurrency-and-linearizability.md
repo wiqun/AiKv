@@ -22,10 +22,10 @@ reason:
 
 1. **纯只读请求完全无锁**:
    - `GET`, `HGET`, `HMGET`, `ZRANGEBYSCORE`, `JSON.GET`, 只读 `Lua` 脚本等所有只读请求不获取任何应用层写锁, 直接读取 `DataDB` 无锁 `SuperVersion` 或一致 `Snapshot`.
-2. **`SlotLock` -> 升序 `KeyLock` 两级固定顺序写锁**:
+2. **按模式隔离的无死锁写锁策略**:
    - 跨槽多键请求在路由入口立即拦截并返回 `CROSSSLOT`, 确保每次写请求, 事务批与脚本仅涉及单一 `Slot`;
-   - **普通单键 / 显式多键写 (`SET`, `HSET`, `ZADD`, `DEL`, `ATOM.EXEC`)**: 获取目标 `Slot` 的 `SlotLock::read` 后, 对全部目标键计算锁桶下标并**去重升序排列**, 严格按桶下标升序获取 `KeyLock`, 数学上彻底消除 AB-BA 死锁与同桶自死锁, 且热点单 `Slot` (如全局 `{0}`) 内不同业务键保持完全并发;
-   - **写型 `Lua` 脚本 (`EVAL` / `EVALSHA`)**: 获取目标 `Slot` 的 `SlotLock::write`, 自动覆盖脚本内基于前缀派生的全部同槽键, 彻底杜绝派生键无锁写;
+   - **单机模式 (`SlotLock -> 升序 SyncKeyLock`)**: 普通单键/显式多键写 (`SET`, `HSET`, `ZADD`, `DEL`, `ATOM.EXEC`) 获取目标 `Slot` 的 `SlotLock::read` 后按桶下标**去重升序**获取 `SyncKeyLock`; 写型 `Lua` 脚本 (`EVAL` / `EVALSHA`) 获取目标 `Slot` 的 `SlotLock::write`, 覆盖脚本内基于前缀派生的同槽键;
+   - **集群模式 (仅升序 `KeyLock`)**: 遵循 Redis Cluster 显式 `KEYS[]` 声明规范, 普通写与写型 `Lua` 脚本统一按桶下标**去重升序**获取异步 `KeyLock`, 不再分配或持有 `SlotLock` 以释放同槽并发度;
    - 彻底废弃任何进程级全局排他锁 (`transaction_gate` 等) 及热点全局统计写锁.
 3. **持锁直至 `ExecutionBackend` 提交完成 (零脏读线性一致)**:
    - 写锁严格持有至 `ExecutionBackend` 返回提交结果后再释放, 彻底取消提前放锁与跨请求未提交覆盖层;

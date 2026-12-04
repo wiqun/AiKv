@@ -1,30 +1,13 @@
 //! `INFO` 命令分段过滤与格式化调度 (`server`, `clients`, `memory`, `persistence`, `stats`, `replication`, `cpu`, `commandstats`, `latencystats`, `errorstats`, `cluster`, `keyspace`, `aidb`).
 
-use std::sync::Arc;
-
 use bytes::Bytes;
 
-use crate::common::{AiKvConfig, ServerMetrics};
-use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
-use crate::pubsub::PubSubHub;
-use crate::script::ScriptRuntime;
-use crate::server::ServerRuntimeInfo;
-use crate::server::backend::ExecutionBackend;
+use crate::server::dispatcher::ServerContext;
 
 mod aidb_section;
 mod sections;
 pub(crate) mod sys;
-
-pub(crate) struct InfoCtx<'a> {
-    pub(crate) cfg: &'a AiKvConfig,
-    pub(crate) backend: &'a ExecutionBackend,
-    pub(crate) metrics: &'a Arc<ServerMetrics>,
-    pub(crate) runtime: &'a Arc<ServerRuntimeInfo>,
-    pub(crate) scripts: &'a Arc<ScriptRuntime>,
-    pub(crate) pubsub: &'a Arc<PubSubHub>,
-    pub(crate) engine: &'a Arc<CommandEngine>,
-}
 
 #[derive(Default)]
 struct InfoSections {
@@ -116,7 +99,7 @@ impl InfoSections {
     }
 }
 
-pub(crate) fn handle_info(ctx: &InfoCtx<'_>, args: &[Bytes]) -> RespValue {
+pub(crate) fn handle_info(ctx: &ServerContext, args: &[Bytes]) -> RespValue {
     let sec = InfoSections::from_args(args);
     let snap = ctx.metrics.snapshot();
     let mut out = String::with_capacity(4096);
