@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::common::{ALL_ERROR_KINDS, MetricsSnapshot, all_commands, is_bitfield_lsb_first};
-use crate::server::info::InfoCtx;
+use crate::server::dispatcher::ServerContext;
 use crate::server::info::sys::{
     format_bytes_human, mem_allocator_name, multiplexing_api_name, read_executable_path,
     read_os_string, read_process_cpu_times, read_process_rss_bytes, read_process_rss_peak_bytes,
@@ -14,8 +14,8 @@ use crate::server::info::sys::{
 
 const REDIS_COMPAT_VERSION: &str = "8.8.4";
 
-pub(super) fn write_server_section(out: &mut String, ctx: &InfoCtx<'_>) {
-    let mode = if ctx.cfg.cluster.enabled && ctx.backend.is_cluster_enabled() {
+pub(super) fn write_server_section(out: &mut String, ctx: &ServerContext) {
+    let mode = if ctx.config.cluster.enabled && ctx.backend.is_cluster_enabled() {
         "cluster"
     } else {
         "standalone"
@@ -66,7 +66,7 @@ pub(super) fn write_server_section(out: &mut String, ctx: &InfoCtx<'_>) {
     );
 }
 
-pub(super) fn write_clients_section(out: &mut String, ctx: &InfoCtx<'_>, snap: &MetricsSnapshot) {
+pub(super) fn write_clients_section(out: &mut String, ctx: &ServerContext, snap: &MetricsSnapshot) {
     let (_, _, pubsub_clients) = ctx.pubsub.info_stats();
     let _ = write!(
         out,
@@ -75,11 +75,11 @@ pub(super) fn write_clients_section(out: &mut String, ctx: &InfoCtx<'_>, snap: &
          maxclients:{}\r\n\
          blocked_clients:0\r\n\
          pubsub_clients:{pubsub_clients}\r\n",
-        snap.active_connections, ctx.cfg.server.max_clients,
+        snap.active_connections, ctx.config.server.max_clients,
     );
 }
 
-pub(super) fn write_memory_section(out: &mut String, ctx: &InfoCtx<'_>) {
+pub(super) fn write_memory_section(out: &mut String, ctx: &ServerContext) {
     let rss = read_process_rss_bytes();
     let peak = read_process_rss_peak_bytes()
         .max(rss)
@@ -111,7 +111,7 @@ pub(super) fn write_memory_section(out: &mut String, ctx: &InfoCtx<'_>) {
     );
 }
 
-pub(super) fn write_persistence_section(out: &mut String, ctx: &InfoCtx<'_>) {
+pub(super) fn write_persistence_section(out: &mut String, ctx: &ServerContext) {
     let p = &ctx.runtime.persistence;
     let in_prog = u8::from(p.in_progress.load(Ordering::Acquire));
     let last_time = p.last_time_sec.load(Ordering::Relaxed);
@@ -121,7 +121,7 @@ pub(super) fn write_persistence_section(out: &mut String, ctx: &InfoCtx<'_>) {
         "err"
     };
     let last_dur = p.last_duration_sec.load(Ordering::Relaxed);
-    let sync_wal = u8::from(ctx.cfg.storage.sync_wal);
+    let sync_wal = u8::from(ctx.config.storage.sync_wal);
 
     let _ = write!(
         out,
@@ -135,7 +135,7 @@ pub(super) fn write_persistence_section(out: &mut String, ctx: &InfoCtx<'_>) {
     );
 }
 
-pub(super) fn write_stats_section(out: &mut String, ctx: &InfoCtx<'_>, snap: &MetricsSnapshot) {
+pub(super) fn write_stats_section(out: &mut String, ctx: &ServerContext, snap: &MetricsSnapshot) {
     let (channels, patterns, _) = ctx.pubsub.info_stats();
     let _ = write!(
         out,
@@ -251,8 +251,8 @@ pub(super) fn write_errorstats_section(out: &mut String, snap: &MetricsSnapshot)
     }
 }
 
-pub(super) fn write_cluster_section(out: &mut String, ctx: &InfoCtx<'_>) {
-    let enabled = u8::from(ctx.cfg.cluster.enabled && ctx.backend.is_cluster_enabled());
+pub(super) fn write_cluster_section(out: &mut String, ctx: &ServerContext) {
+    let enabled = u8::from(ctx.config.cluster.enabled && ctx.backend.is_cluster_enabled());
     let _ = write!(out, "# Cluster\r\ncluster_enabled:{enabled}\r\n");
     if let Some(s) = ctx.backend.cluster_info_summary() {
         let _ = write!(
@@ -281,7 +281,7 @@ pub(super) fn write_cluster_section(out: &mut String, ctx: &InfoCtx<'_>) {
     }
 }
 
-pub(super) fn write_keyspace_section(out: &mut String, ctx: &InfoCtx<'_>) {
+pub(super) fn write_keyspace_section(out: &mut String, ctx: &ServerContext) {
     let ks = ctx.engine.keyspace_scan_snapshot();
     let sm = ctx.backend.data_db().storage_metrics();
     let _ = write!(

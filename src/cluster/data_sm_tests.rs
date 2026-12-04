@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use super::*;
 use crate::cluster::route::RouteSnapshot;
 use crate::cluster::snapshot_transfer::{
-    CommittedTransfer, MigrationPushReq, push_migration_files,
+    CommittedTransfer, MigrationPushReq, file_len_and_crc32c, push_migration_files,
 };
 use crate::cluster::types::{ClusterLeaderId, NodeEndpoint};
 use crate::codec::{MetaValue, encode_meta_key};

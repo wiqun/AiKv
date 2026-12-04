@@ -6,55 +6,40 @@ use std::time::Duration;
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::{BasicNode, ChangeMembers};
 
-use crate::cluster::group_registry::GroupRegistry;
+use crate::cluster::control::ClusterControl;
 use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{MetaCommand, RouteStore};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
-use crate::cluster::sync::propose_meta_via_leader;
 use crate::cluster::types::{META_GROUP_ID, NodeEndpoint, NodeId};
 use crate::common::{Error, Result};
 
-pub(crate) struct MetaMembershipCtx<'a> {
-    pub(crate) node_id: NodeId,
-    pub(crate) meta_voter_cap: u16,
-    pub(crate) registry: &'a GroupRegistry,
-    pub(crate) route_store: &'a RouteStore,
-    pub(crate) rpc_pool: &'a RpcClientPool,
-}
-
-pub(crate) async fn add_cluster_node(ctx: &MetaMembershipCtx<'_>, ep: NodeEndpoint) -> Result<()> {
+pub(crate) async fn add_cluster_node(
+    control: &ClusterControl,
+    meta_voter_cap: u16,
+    ep: NodeEndpoint,
+) -> Result<()> {
     if ep.node_id == 0 || ep.client_addr.trim().is_empty() || ep.raft_addr.trim().is_empty() {
         return Err(Error::Command("invalid node endpoint".into()));
     }
-    let meta_raft = ctx
-        .registry
+    let meta_raft = control
+        .registry()
         .get(META_GROUP_ID)
         .ok_or_else(|| Error::Cluster("MetaRaft missing".into()))?;
     let leader_id = require_meta_leader(&meta_raft)?;
-    if leader_id != ctx.node_id {
-        return forward_add_node(ctx.rpc_pool, leader_id, ep).await;
+    if leader_id != control.node_id() {
+        return forward_add_node(control.rpc_pool(), leader_id, ep).await;
     }
-    if is_node_already_member(ctx.route_store, &meta_raft, ep.node_id) {
+    if is_node_already_member(control.route_store(), &meta_raft, ep.node_id) {
         return Ok(());
     }
-    propose_meta_via_leader(
-        ctx.node_id,
-        ctx.registry,
-        ctx.route_store,
-        ctx.rpc_pool,
-        MetaCommand::RegisterNode(ep.clone()),
-    )
-    .await?;
+    control
+        .propose_meta(MetaCommand::RegisterNode(ep.clone()))
+        .await?;
     let bnode = BasicNode::new(ep.raft_addr.clone());
     if let Err(err) = meta_raft.add_learner(ep.node_id, bnode, true).await {
-        let _ = propose_meta_via_leader(
-            ctx.node_id,
-            ctx.registry,
-            ctx.route_store,
-            ctx.rpc_pool,
-            MetaCommand::RemoveNode(ep.node_id),
-        )
-        .await;
+        let _ = control
+            .propose_meta(MetaCommand::RemoveNode(ep.node_id))
+            .await;
         return Err(Error::Cluster(err.to_string()));
     }
     let voter_count = meta_raft
@@ -71,7 +56,7 @@ pub(crate) async fn add_cluster_node(ctx: &MetaMembershipCtx<'_>, ep: NodeEndpoi
         .membership()
         .voter_ids()
         .any(|id| id == ep.node_id);
-    if !already_voter && voter_count < usize::from(ctx.meta_voter_cap) {
+    if !already_voter && voter_count < usize::from(meta_voter_cap) {
         meta_raft
             .change_membership(
                 ChangeMembers::AddVoterIds(BTreeSet::from([ep.node_id])),
@@ -83,11 +68,8 @@ pub(crate) async fn add_cluster_node(ctx: &MetaMembershipCtx<'_>, ep: NodeEndpoi
     Ok(())
 }
 
-pub(crate) async fn remove_cluster_node(
-    ctx: &MetaMembershipCtx<'_>,
-    target_id: NodeId,
-) -> Result<()> {
-    let snap = ctx.route_store.load();
+pub(crate) async fn remove_cluster_node(control: &ClusterControl, target_id: NodeId) -> Result<()> {
+    let snap = control.route_store().load();
     if !snap.nodes.contains_key(&target_id) {
         return Err(Error::Command(format!("node {target_id} not found")));
     }
@@ -107,29 +89,24 @@ pub(crate) async fn remove_cluster_node(
             )));
         }
     }
-    let meta_raft = ctx
-        .registry
+    let meta_raft = control
+        .registry()
         .get(META_GROUP_ID)
         .ok_or_else(|| Error::Cluster("MetaRaft missing".into()))?;
     let leader_id = require_meta_leader(&meta_raft)?;
-    if leader_id != ctx.node_id {
-        return forward_remove_node(ctx.rpc_pool, leader_id, target_id).await;
+    if leader_id != control.node_id() {
+        return forward_remove_node(control.rpc_pool(), leader_id, target_id).await;
     }
-    remove_from_meta_membership(ctx, &meta_raft, target_id).await?;
-    propose_meta_via_leader(
-        ctx.node_id,
-        ctx.registry,
-        ctx.route_store,
-        ctx.rpc_pool,
-        MetaCommand::RemoveNode(target_id),
-    )
-    .await?;
-    ctx.rpc_pool.evict_peer(target_id);
+    remove_from_meta_membership(control, &meta_raft, target_id).await?;
+    control
+        .propose_meta(MetaCommand::RemoveNode(target_id))
+        .await?;
+    control.rpc_pool().evict_peer(target_id);
     Ok(())
 }
 
 async fn remove_from_meta_membership(
-    ctx: &MetaMembershipCtx<'_>,
+    control: &ClusterControl,
     meta_raft: &ClusterRaft,
     target_id: NodeId,
 ) -> Result<()> {
@@ -149,7 +126,7 @@ async fn remove_from_meta_membership(
                 .await
                 .map_err(|e| Error::Cluster(e.to_string()))?;
         }
-        if target_id == ctx.node_id {
+        if target_id == control.node_id() {
             let new_leader = replacement
                 .or(other_voter)
                 .ok_or_else(|| Error::Cluster("no remaining voter for MetaRaft".into()))?;
@@ -159,7 +136,7 @@ async fn remove_from_meta_membership(
                 .await
                 .map_err(|e| Error::Cluster(e.to_string()))?;
             wait_leader_change(meta_raft, target_id).await?;
-            return forward_remove_node(ctx.rpc_pool, new_leader, target_id).await;
+            return forward_remove_node(control.rpc_pool(), new_leader, target_id).await;
         }
         meta_raft
             .change_membership(

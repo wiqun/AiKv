@@ -6,7 +6,7 @@ MultiRaft 分布式共识与节点间通信组件, 基于 `openraft v0.10.2` 构
 
 - **做什么**:
   - 打开并管理节点级物理隔离 `RaftLogDB` (独占 `BlockCache` 与 `WriteBufferManager`, 仅共享 `DataDB` 的 `TableCache`), 通过专用异步刷盘线程单次合批 `WriteBatch` 并按 `WriteOptions { sync: has_append }` 同步刷盘后回调 `IOFlushed`;
-  - 维护 `MetaRaft` + `DataGroup` 状态机 (`GroupStateMachine`), 将业务 `StorageBatch` 与 `RaftMetaCF` 提交位点单次跨列族原子落盘, 并通过 `storage::export_slot_range_to_ssts` / `install_slot_range_from_ssts` 实现在线零关库 `Snapshot` 安装;
+  - 维护 `MetaRaft` + `DataGroup` 状态机 (`GroupStateMachine`), 将业务 `StorageBatch` 与 `RaftMetaCF` 提交位点单次跨列族原子落盘, 并通过 `storage::export_slot_ranges_staged` / `install_slot_range_from_ssts` 实现在线零关库 `Snapshot` 安装;
   - 无锁原子发布唯一权威 `RouteSnapshot`, 提供 `MOVED`/`ASK`/`CLUSTERDOWN` 路由判定, 在线动态 `SlotMigration`, 线性一致 `LeaseRead` 校验与 `PubSubHub` 全节点广播;
   - 提供通道隔离的轻量二进制 TCP `RpcTransport` 与 `AppendBatcher` 批量心跳聚合.
 - **不做什么**:

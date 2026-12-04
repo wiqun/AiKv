@@ -29,7 +29,7 @@ flowchart LR
 
 ## 3. 在线安全 `Slot` 区间 `Snapshot`
 
-- **导出**: `DataStateMachine::get_snapshot_builder` 在同步阶段立即捕获 `DataDB::owned_snapshot()` 与当前 `RouteSnapshot::group_slot_ranges(group_id)`, 随后在阻塞池调用 `storage::export_slot_range_from_view` 导出至本地 `StagedSnapshot` 磁盘目录并计算 CRC32C.
+- **导出**: `DataStateMachine::get_snapshot_builder` 在同步阶段立即捕获 `DataDB::owned_snapshot()` 与当前 `RouteSnapshot::group_slot_ranges(group_id)`, 随后在阻塞池调用 `storage::export_slot_ranges_staged` 直出暂存目录 `StagedSnapshot` 并计算 CRC32C.
 - **流式传输与安装**: `SnapshotTransfer` 在隔离 `ChannelKind::Snapshot` 通道上以 `4 MiB` 分块与逐块 CRC32C 流式推送至对端 `SnapshotReceiver`, 接收端校验完整后直接在 `install_snapshot` 内调用 `storage::install_slot_range_from_ssts`, 全程保持 `DataDB` 打开与 `MetaFilter`/`SubkeyFilter` 挂载, 绝不误删其他 `DataGroup` 的槽位数据.
 
 ## 4. 动态共识组, `MetaRaft` Voter 上限与安全换副本

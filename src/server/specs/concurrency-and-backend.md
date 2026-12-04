@@ -15,10 +15,9 @@ flowchart LR
 ```
 
 - **纯只读零锁**: 所有带 `CommandFlags::READONLY` 的数据命令 (`GET`, `HGET`, `ZRANGEBYSCORE`, `JSON.GET` 等) 及 `EVAL_RO`/`EVALSHA_RO` 不获取任何应用层读写锁, 直接读取 `DataDB` 一致快照.
-- **两级固定锁序 (`LockManager`)**:
-  - 维护 `16_384` 个 `SlotLock` (支持读共享与写独占) 与 `key_lock_buckets` 个互斥 `KeyLock` (按 FNV-1a 64-bit 哈希取模映射);
-  - **显式目标键写 (`SET`, `MSET`, `DEL`, `ATOM.EXEC` 等)**: 先按去重升序 `Slot` 获取 `SlotLock::read`, 再按去重升序桶下标获取 `KeyLock`, 彻底消除 AB-BA 死锁与同桶自死锁;
-  - **写型 `Lua` 脚本 (`EVAL` / `EVALSHA`)**: 按去重升序 `Slot` 获取 `SlotLock::write`, 覆盖脚本内基于 `HashTag` 前缀动态派生的全部同槽键;
+- **按模式隔离的无死锁写锁 (`LockManager`)**:
+  - **单机模式**: 维护 `16_384` 个 `SlotLock` 与 `key_lock_buckets` 个 `SyncKeyLock`; 显式目标键写获取 `SlotLock::read -> 去重升序 KeyLock` (`with_keys_write_sync` 内部封装快路径与回退), 写型 `Lua` 脚本获取 `SlotLock::write` 覆盖派生键;
+  - **集群模式**: 遵循 Redis Cluster 显式 `KEYS[]` 规范仅分配异步 `KeyLock` (`new_cluster`), 零 `SlotLock` 分配与持有;
   - `WriteLockGuard` 析构严格遵循先释放 `KeyLock` 再释放 `SlotLock`, 并在请求生命周期内持锁直至 `ExecutionBackend` 返回提交结果 (`ADR-0005` 零脏读线性一致).
 
 ## 2. `StorageWorkerPool` 与 `ExecutionBackend`
@@ -26,7 +25,7 @@ flowchart LR
 - **专用阻塞工作池**: `StorageWorkerPool` 启动 `ServerConfig::storage_worker_threads` 条专用 OS 线程 (`aikv-io-{idx}`), 通过并发安全任务队列调度阻塞 I/O 并异步唤醒 `tokio` 协程.
 - **统一后端契约 (`ExecutionBackend`)**: 收敛为闭合 2 变体枚举 (`Standalone` / `Cluster`), 将路由, 锁策略, 合批与提交收口至模式后端内部:
   - `StandaloneBackend`: 内部持有 `LockManager`, `StandaloneCoalescer` 与 `DataDB`, 承接单键同步直通, 热点键合批, 流水线连段批执行及写型 `Lua` 脚本在脚本工作线程原地单跳提交;
-  - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager` 与 `StorageWorkerPool`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, `SlotLock -> KeyLock`, `LeaseRead` 线性读与 `DataGroup` Raft 提案;
+  - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager` 与 `StorageWorkerPool`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, 去重升序 `KeyLock`, `prepare_slot_access` 准入与 `commit_slot_batch` 共识提交;
   - 统一对外暴露 `execute_data_cmd`, `execute_atom_cmd`, `execute_script_eval`, `execute_pipeline_batch`, `handle_cluster_command`, `publish_message` 与 `data_db` 接口.
 
 对应组件白盒测试见 [concurrency-and-backend-test.md](./concurrency-and-backend-test.md).

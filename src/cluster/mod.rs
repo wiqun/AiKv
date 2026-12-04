@@ -2,6 +2,7 @@
 
 mod append_worker;
 mod batcher;
+mod control;
 mod data_sm;
 mod group_registry;
 mod membership;
@@ -26,10 +27,10 @@ mod reconciler_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use node::{ClusterInfoSummary, ClusterNode};
+pub(crate) use node::{ClusterInfoSummary, ClusterNode, PreparedSlot};
 pub(crate) use raft_log_db::RaftLogMetrics;
 pub(crate) use route::{MetaCommand, RouteSnapshot, SlotState};
-pub(crate) use types::{GroupId, NodeEndpoint, NodeId, data_group_id};
+pub(crate) use types::{GroupId, NodeEndpoint, NodeId};
 
 #[cfg(test)]
-pub(crate) use types::{GroupRole, META_GROUP_ID};
+pub(crate) use types::{GroupRole, META_GROUP_ID, data_group_id};

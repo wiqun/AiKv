@@ -35,7 +35,7 @@ pub(crate) async fn serve_connection(
     mut shutdown_rx: watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
 ) {
-    let srv_cfg = &dispatcher.config.server;
+    let srv_cfg = &dispatcher.ctx().config.server;
     let _ = stream.set_nodelay(srv_cfg.tcp_nodelay);
     let mut parser = RespParser::new(ParseLimits {
         max_bulk_len: srv_cfg.proto_max_bulk_len,
@@ -50,6 +50,7 @@ pub(crate) async fn serve_connection(
     let (sub_tx, mut sub_rx) = mpsc::channel::<PubSubMessage>(1024);
     conn.subscriber_id = Some(
         dispatcher
+            .ctx()
             .pubsub
             .register_subscriber(Arc::new(TcpPubSubSink { tx: sub_tx })),
     );
@@ -63,11 +64,11 @@ pub(crate) async fn serve_connection(
             maybe_msg = sub_rx.recv(), if !conn.subscribed_channels.is_empty() => {
                 let Some(msg) = maybe_msg else { break; };
                 encode(&pubsub_to_resp(msg), conn.protocol, &mut write_buf);
-                if write_flush(&mut stream, &mut write_buf, &dispatcher.metrics).await.is_err() {
+                if write_flush(&mut stream, &mut write_buf, &dispatcher.ctx().metrics).await.is_err() {
                     break;
                 }
             }
-            read_res = read_into_parser(&mut stream, &mut parser, timeout_dur, &dispatcher.metrics) => {
+            read_res = read_into_parser(&mut stream, &mut parser, timeout_dur, &dispatcher.ctx().metrics) => {
                 let Ok(true) = read_res else { break; };
                 if !handle_parsed_frames(&mut stream, &mut parser, &dispatcher, &mut conn, &mut write_buf).await {
                     break;
@@ -79,7 +80,7 @@ pub(crate) async fn serve_connection(
     if let Some(id) = conn.subscriber_id {
         dispatcher.unregister_pubsub(id);
     }
-    dispatcher.metrics.connection_closed();
+    dispatcher.ctx().metrics.connection_closed();
 }
 
 async fn handle_parsed_frames(
@@ -97,25 +98,28 @@ async fn handle_parsed_frames(
             conn.protocol,
             write_buf,
         );
-        let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
+        let _ = write_flush(stream, write_buf, &dispatcher.ctx().metrics).await;
         return false;
     }
     match drain_parsed_frames(parser, dispatcher, conn, write_buf).await {
-        Ok(true) => write_flush(stream, write_buf, &dispatcher.metrics)
+        Ok(true) => write_flush(stream, write_buf, &dispatcher.ctx().metrics)
             .await
             .is_ok(),
         Ok(false) => {
-            let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
+            let _ = write_flush(stream, write_buf, &dispatcher.ctx().metrics).await;
             false
         }
         Err(err) => {
-            dispatcher.metrics.record_error_resp(&err.to_resp_error());
+            dispatcher
+                .ctx()
+                .metrics
+                .record_error_resp(&err.to_resp_error());
             encode(
                 &RespValue::Error(err.to_resp_error()),
                 conn.protocol,
                 write_buf,
             );
-            let _ = write_flush(stream, write_buf, &dispatcher.metrics).await;
+            let _ = write_flush(stream, write_buf, &dispatcher.ctx().metrics).await;
             false
         }
     }

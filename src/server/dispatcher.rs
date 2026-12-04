@@ -15,7 +15,7 @@ use crate::protocol::{RespValue, encode};
 use crate::pubsub::{PubSubHub, SubscriberId};
 use crate::script::ScriptRuntime;
 use crate::server::ServerRuntimeInfo;
-use crate::server::admin::{AdminCtx, ConnMeta, dispatch_admin};
+use crate::server::admin::{ConnMeta, dispatch_admin};
 use crate::server::backend::{BatchItem, ExecutionBackend, has_single_first_key};
 use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
@@ -26,7 +26,8 @@ pub(crate) enum DispatchOutcome {
     Close(RespValue),
 }
 
-pub(crate) struct Dispatcher {
+/// 服务端只读共享上下文: 由 `Dispatcher`, `admin` 与 `info` 直接借用, 消除逐层参数搬运.
+pub(crate) struct ServerContext {
     pub(crate) config: Arc<AiKvConfig>,
     pub(crate) engine: Arc<CommandEngine>,
     pub(crate) scripts: Arc<ScriptRuntime>,
@@ -39,7 +40,19 @@ pub(crate) struct Dispatcher {
     pub(crate) shutdown_tx: watch::Sender<bool>,
 }
 
+pub(crate) struct Dispatcher {
+    ctx: Arc<ServerContext>,
+}
+
 impl Dispatcher {
+    pub(crate) fn new(ctx: ServerContext) -> Arc<Self> {
+        Arc::new(Self { ctx: Arc::new(ctx) })
+    }
+
+    #[inline]
+    pub(crate) fn ctx(&self) -> &ServerContext {
+        &self.ctx
+    }
     pub(crate) async fn dispatch(
         &self,
         conn: &mut ConnMeta,
@@ -52,15 +65,11 @@ impl Dispatcher {
             Ok(outcome) => outcome,
             Err(err) => {
                 let msg = err.to_resp_error();
-                self.metrics.record_error_resp(&msg);
-                if let Some(id) = cmd_id {
-                    self.metrics
-                        .record_command(id, started.elapsed().as_micros() as u64, true);
-                }
+                self.record_err_metrics(cmd_id, &msg, started.elapsed().as_micros() as u64);
                 match err {
-                    Error::CrossSlot => self.metrics.record_cross_slot_reject(),
-                    Error::Moved { .. } => self.metrics.record_redirect_moved(),
-                    Error::Ask { .. } => self.metrics.record_redirect_ask(),
+                    Error::CrossSlot => self.ctx.metrics.record_cross_slot_reject(),
+                    Error::Moved { .. } => self.ctx.metrics.record_redirect_moved(),
+                    Error::Ask { .. } => self.ctx.metrics.record_redirect_ask(),
                     _ => {}
                 }
                 DispatchOutcome::Reply(RespValue::Error(msg))
@@ -136,25 +145,10 @@ impl Dispatcher {
                 self.exec_data_cmd(conn, meta, args, asking, started).await
             }
             CommandCategory::Server | CommandCategory::Cluster => {
-                let ctx = AdminCtx {
-                    config: &self.config,
-                    backend: &self.backend,
-                    io_pool: &self.io_pool,
-                    metrics: &self.metrics,
-                    runtime: &self.runtime,
-                    scripts: &self.scripts,
-                    pubsub: &self.pubsub,
-                    engine: &self.engine,
-                    slowlog: &self.slowlog,
-                    shutdown_tx: &self.shutdown_tx,
-                    now_ms: self.engine.now_ms(),
-                };
-                let (resp, close) = dispatch_admin(&ctx, conn, meta.name, &args).await?;
-                if matches!(meta.name, "AUTH" | "SLOWLOG") {
-                    self.record_metric(meta.id, &resp, started);
-                } else {
-                    self.finish_op(conn, meta, &args, &resp, started);
-                }
+                let (resp, close) = dispatch_admin(&self.ctx, conn, meta.name, &args).await?;
+                let slow_args =
+                    (!matches!(meta.name, "AUTH" | "SLOWLOG")).then_some(args.as_slice());
+                self.record_outcome(conn, meta, slow_args, &resp, started);
                 Ok(if close {
                     DispatchOutcome::Close(resp)
                 } else {
@@ -182,15 +176,16 @@ impl Dispatcher {
     ) -> Result<DispatchOutcome> {
         let out = match meta.name {
             "PUBLISH" => {
-                let cnt = self.backend.publish_message(&args[0], &args[1]);
-                self.metrics.record_pubsub_published();
+                let cnt = self.ctx.backend.publish_message(&args[0], &args[1]);
+                self.ctx.metrics.record_pubsub_published();
                 DispatchOutcome::Reply(RespValue::Integer(cnt as i64))
             }
             "SUBSCRIBE" => DispatchOutcome::ReplyMany(self.handle_subscribe(conn, args)),
             "UNSUBSCRIBE" => DispatchOutcome::ReplyMany(self.handle_unsubscribe(conn, args)),
             _ => return Err(Error::UnknownCommand(meta.name.to_string())),
         };
-        self.metrics
+        self.ctx
+            .metrics
             .record_command(meta.id, started.elapsed().as_micros() as u64, false);
         Ok(out)
     }
@@ -202,7 +197,7 @@ impl Dispatcher {
         let mut out = Vec::with_capacity(channels.len());
         for ch in channels {
             conn.subscribed_channels.insert(ch.clone());
-            let total = self.pubsub.subscribe(id, std::slice::from_ref(ch));
+            let total = self.ctx.pubsub.subscribe(id, std::slice::from_ref(ch));
             out.push(pubsub_ack("subscribe", Some(ch.clone()), total));
         }
         out
@@ -218,13 +213,13 @@ impl Dispatcher {
             channels.to_vec()
         };
         if targets.is_empty() {
-            let total = self.pubsub.unsubscribe(id, &[]);
+            let total = self.ctx.pubsub.unsubscribe(id, &[]);
             return vec![pubsub_ack("unsubscribe", None, total)];
         }
         let mut out = Vec::with_capacity(targets.len());
         for ch in targets {
             conn.subscribed_channels.remove(&ch);
-            let total = self.pubsub.unsubscribe(id, std::slice::from_ref(&ch));
+            let total = self.ctx.pubsub.unsubscribe(id, std::slice::from_ref(&ch));
             out.push(pubsub_ack("unsubscribe", Some(ch), total));
         }
         out
@@ -239,21 +234,23 @@ impl Dispatcher {
         started: Instant,
     ) -> Result<DispatchOutcome> {
         if meta.name == "SCRIPT" {
-            let sr = Arc::clone(&self.scripts);
+            let sr = Arc::clone(&self.ctx.scripts);
             let resp = self
+                .ctx
                 .io_pool
                 .run(move || sr.dispatch_script_command(&args))
                 .await??;
-            self.record_metric(meta.id, &resp, started);
+            self.record_outcome(conn, meta, None, &resp, started);
             return Ok(DispatchOutcome::Reply(resp));
         }
-        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
+        let slow_args = self.ctx.slowlog.is_enabled().then(|| args.clone());
         let (keys, argv) = crate::script::parse_eval_args(&args)?;
         let ro = meta.name.ends_with("_RO");
         let resp = self
+            .ctx
             .backend
             .execute_script_eval(
-                &self.scripts,
+                &self.ctx.scripts,
                 meta.name,
                 &args[0],
                 keys,
@@ -263,11 +260,7 @@ impl Dispatcher {
                 conn.readonly,
             )
             .await?;
-        if let Some(ref sa) = slow_args {
-            self.finish_op(conn, meta, sa, &resp, started);
-        } else {
-            self.record_metric(meta.id, &resp, started);
-        }
+        self.record_outcome(conn, meta, slow_args.as_deref(), &resp, started);
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -279,17 +272,14 @@ impl Dispatcher {
         asking: bool,
         started: Instant,
     ) -> Result<DispatchOutcome> {
-        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
+        let slow_args = self.ctx.slowlog.is_enabled().then(|| args.clone());
         let keys = extract_atom_exec_keys(&args[0])?;
         let resp = self
+            .ctx
             .backend
             .execute_atom_cmd(meta, args, &keys, asking, conn.readonly)
             .await?;
-        if let Some(ref sa) = slow_args {
-            self.finish_op(conn, meta, sa, &resp, started);
-        } else {
-            self.record_metric(meta.id, &resp, started);
-        }
+        self.record_outcome(conn, meta, slow_args.as_deref(), &resp, started);
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -301,57 +291,56 @@ impl Dispatcher {
         asking: bool,
         started: Instant,
     ) -> Result<DispatchOutcome> {
-        let slow_args = self.slowlog.is_enabled().then(|| args.clone());
+        let slow_args = self.ctx.slowlog.is_enabled().then(|| args.clone());
         let resp = self
+            .ctx
             .backend
             .execute_data_cmd(meta, args, asking, conn.readonly)
             .await?;
-        if let Some(ref sa) = slow_args {
-            self.finish_op(conn, meta, sa, &resp, started);
-        } else {
-            self.record_metric(meta.id, &resp, started);
-        }
+        self.record_outcome(conn, meta, slow_args.as_deref(), &resp, started);
         Ok(DispatchOutcome::Reply(resp))
     }
 
     pub(crate) fn unregister_pubsub(&self, id: SubscriberId) {
-        self.pubsub.unregister_subscriber(id);
+        self.ctx.pubsub.unregister_subscriber(id);
     }
 
-    fn record_metric(&self, cmd_id: u16, resp: &RespValue, started: Instant) {
+    fn record_err_metrics(&self, cmd_id: Option<u16>, msg: &str, elapsed_us: u64) {
+        self.ctx.metrics.record_error_resp(msg);
+        if let Some(id) = cmd_id {
+            self.ctx.metrics.record_command(id, elapsed_us, true);
+        }
+    }
+
+    fn record_resp_metrics(&self, cmd_id: u16, resp: &RespValue, elapsed_us: u64) {
         let failed = if let RespValue::Error(msg) = resp {
-            self.metrics.record_error_resp(msg);
+            self.ctx.metrics.record_error_resp(msg);
             true
         } else {
             false
         };
-        self.metrics
-            .record_command(cmd_id, started.elapsed().as_micros() as u64, failed);
+        self.ctx.metrics.record_command(cmd_id, elapsed_us, failed);
     }
 
-    fn finish_op(
+    fn record_outcome(
         &self,
         conn: &ConnMeta,
         meta: &'static CommandMeta,
-        args: &[Bytes],
+        slow_args: Option<&[Bytes]>,
         resp: &RespValue,
         started: Instant,
     ) {
         let elapsed_us = started.elapsed().as_micros() as u64;
-        let failed = if let RespValue::Error(msg) = resp {
-            self.metrics.record_error_resp(msg);
-            true
-        } else {
-            false
-        };
-        self.metrics.record_command(meta.id, elapsed_us, failed);
-        self.slowlog.maybe_record(
-            meta.name,
-            args,
-            elapsed_us,
-            conn.peer_addr.as_deref().unwrap_or(""),
-            conn.name.as_deref(),
-        );
+        self.record_resp_metrics(meta.id, resp, elapsed_us);
+        if let Some(args) = slow_args {
+            self.ctx.slowlog.maybe_record(
+                meta.name,
+                args,
+                elapsed_us,
+                conn.peer_addr.as_deref().unwrap_or(""),
+                conn.name.as_deref(),
+            );
+        }
     }
 
     pub(crate) async fn dispatch_pipeline(
@@ -360,7 +349,7 @@ impl Dispatcher {
         frames: Vec<(Bytes, Vec<Bytes>)>,
         write_buf: &mut BytesMut,
     ) -> bool {
-        if !self.backend.supports_pipeline_batch()
+        if !self.ctx.backend.supports_pipeline_batch()
             || !conn.authenticated
             || !conn.subscribed_channels.is_empty()
         {
@@ -439,7 +428,11 @@ impl Dispatcher {
         let items = std::mem::take(pending);
         let cmd_ids: Vec<u16> = items.iter().map(|(m, _)| m.id).collect();
         let started = Instant::now();
-        let batch_res = self.backend.execute_pipeline_batch(items, was_write).await;
+        let batch_res = self
+            .ctx
+            .backend
+            .execute_pipeline_batch(items, was_write)
+            .await;
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.encode_batch_results(batch_res, &cmd_ids, elapsed_us, conn.protocol, write_buf);
     }
@@ -462,9 +455,7 @@ impl Dispatcher {
             Ok(DispatchOutcome::Close(resp)) => encode(&resp, ver, write_buf),
             Err(err) => {
                 let msg = err.to_resp_error();
-                self.metrics.record_error_resp(&msg);
-                self.metrics
-                    .record_command(cmd_id, started.elapsed().as_micros() as u64, true);
+                self.record_err_metrics(Some(cmd_id), &msg, started.elapsed().as_micros() as u64);
                 encode(&RespValue::Error(msg), ver, write_buf);
             }
         }
@@ -484,19 +475,12 @@ impl Dispatcher {
                 for (res, &cmd_id) in results.into_iter().zip(cmd_ids) {
                     match res {
                         Ok(resp) => {
-                            let failed = if let RespValue::Error(msg) = &resp {
-                                self.metrics.record_error_resp(msg);
-                                true
-                            } else {
-                                false
-                            };
-                            self.metrics.record_command(cmd_id, per_cmd_us, failed);
+                            self.record_resp_metrics(cmd_id, &resp, per_cmd_us);
                             encode(&resp, ver, write_buf);
                         }
                         Err(err) => {
                             let msg = err.to_resp_error();
-                            self.metrics.record_error_resp(&msg);
-                            self.metrics.record_command(cmd_id, per_cmd_us, true);
+                            self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us);
                             encode(&RespValue::Error(msg), ver, write_buf);
                         }
                     }
@@ -506,8 +490,7 @@ impl Dispatcher {
                 let msg = err.to_resp_error();
                 let resp = RespValue::Error(msg.clone());
                 for &cmd_id in cmd_ids {
-                    self.metrics.record_error_resp(&msg);
-                    self.metrics.record_command(cmd_id, per_cmd_us, true);
+                    self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us);
                     encode(&resp, ver, write_buf);
                 }
             }

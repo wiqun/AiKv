@@ -1,21 +1,27 @@
 //! 集群后台 Leader 同步, 初始拓扑收敛与 `MetaRaft` 请求转发.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, ForwardReason, RaftError};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use crate::cluster::control::ClusterControl;
 use crate::cluster::group_registry::GroupRegistry;
-use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore, SlotState};
-use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
-use crate::cluster::types::{
-    META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload, RaftResponse, data_group_id,
-};
-use crate::common::{Error, Result};
+use crate::cluster::migration::MigrationManager;
+use crate::cluster::reconciler::reconcile_loop;
+use crate::cluster::route::{MetaCommand, RouteSnapshot, SlotState};
+use crate::cluster::rpc::RpcServer;
+use crate::cluster::rpc_router::{RpcRouterCtx, build_rpc_router};
+use crate::cluster::snapshot_transfer::SnapshotReceiver;
+use crate::cluster::types::{META_GROUP_ID, NodeEndpoint, NodeId, data_group_id};
+use crate::common::{ClusterConfig, Result};
+use crate::pubsub::PubSubHub;
+use crate::storage::DataDB;
 
 const BALANCE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const BALANCE_COOLDOWN: Duration = Duration::from_secs(30);
@@ -47,32 +53,23 @@ impl BalanceState {
 }
 
 pub(crate) struct SyncCtx {
-    pub(crate) node_id: NodeId,
+    pub(crate) control: ClusterControl,
     pub(crate) data_group_count: u16,
     pub(crate) auto_balance_leaders: bool,
-    pub(crate) registry: Arc<GroupRegistry>,
-    pub(crate) route_store: RouteStore,
-    pub(crate) rpc_pool: Arc<RpcClientPool>,
     pub(crate) initial_peers: Arc<RwLock<Vec<NodeEndpoint>>>,
 }
 
 impl SyncCtx {
     pub(crate) fn new(
-        node_id: NodeId,
+        control: ClusterControl,
         data_group_count: u16,
         auto_balance_leaders: bool,
-        registry: &Arc<GroupRegistry>,
-        route_store: &RouteStore,
-        rpc_pool: &Arc<RpcClientPool>,
         initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
     ) -> Self {
         Self {
-            node_id,
+            control,
             data_group_count,
             auto_balance_leaders,
-            registry: Arc::clone(registry),
-            route_store: route_store.clone(),
-            rpc_pool: Arc::clone(rpc_pool),
             initial_peers: Arc::clone(initial_peers),
         }
     }
@@ -95,7 +92,7 @@ pub(crate) async fn leader_sync_loop(ctx: SyncCtx, mut shutdown_rx: watch::Recei
 }
 
 async fn sync_once(ctx: &SyncCtx, balance_state: &mut BalanceState) {
-    ctx.rpc_pool.evict_stale_peers();
+    ctx.control.rpc_pool().evict_stale_peers();
     maybe_init_topology(ctx).await;
     sync_group_leaders(ctx).await;
     if ctx.auto_balance_leaders {
@@ -104,11 +101,11 @@ async fn sync_once(ctx: &SyncCtx, balance_state: &mut BalanceState) {
 }
 
 async fn maybe_init_topology(ctx: &SyncCtx) {
-    let Some(meta_raft) = ctx.registry.get(META_GROUP_ID) else {
+    let Some(meta_raft) = ctx.control.registry().get(META_GROUP_ID) else {
         return;
     };
     let meta_leader = meta_raft.metrics().borrow_watched().current_leader;
-    if ctx.route_store.load().version != 0 || meta_leader != Some(ctx.node_id) {
+    if ctx.control.route_store().load().version != 0 || meta_leader != Some(ctx.control.node_id()) {
         return;
     }
     let peers = ctx.initial_peers.read().clone();
@@ -116,43 +113,36 @@ async fn maybe_init_topology(ctx: &SyncCtx) {
         return;
     }
     let init = RouteSnapshot::from_peers_uniform(&peers, ctx.data_group_count, true);
-    let _ = propose_meta_via_leader(
-        ctx.node_id,
-        &ctx.registry,
-        &ctx.route_store,
-        &ctx.rpc_pool,
-        MetaCommand::InitTopology(init),
-    )
-    .await;
+    let _ = ctx
+        .control
+        .propose_meta(MetaCommand::InitTopology(init))
+        .await;
 }
 
 async fn sync_group_leaders(ctx: &SyncCtx) {
-    let snap = ctx.route_store.load();
+    let snap = ctx.control.route_store().load();
     if snap.version == 0 {
         return;
     }
+    let node_id = ctx.control.node_id();
     for idx in 0..ctx.data_group_count {
         let gid = data_group_id(idx);
-        let Some(raft) = ctx.registry.get(gid) else {
+        let Some(raft) = ctx.control.registry().get(gid) else {
             continue;
         };
         if raft.metrics().borrow_watched().state != openraft::ServerState::Leader {
             continue;
         }
-        if snap.groups.get(&gid).and_then(|g| g.leader) == Some(ctx.node_id) {
+        if snap.groups.get(&gid).and_then(|g| g.leader) == Some(node_id) {
             continue;
         }
-        let _ = propose_meta_via_leader(
-            ctx.node_id,
-            &ctx.registry,
-            &ctx.route_store,
-            &ctx.rpc_pool,
-            MetaCommand::UpdateGroupLeader {
+        let _ = ctx
+            .control
+            .propose_meta(MetaCommand::UpdateGroupLeader {
                 group_id: gid,
-                leader: Some(ctx.node_id),
-            },
-        )
-        .await;
+                leader: Some(node_id),
+            })
+            .await;
     }
 }
 
@@ -171,7 +161,7 @@ fn count_group_leaders(snap: &RouteSnapshot) -> FxHashMap<NodeId, usize> {
 async fn transfer_one_group(ctx: &SyncCtx, snap: &RouteSnapshot, min_node: NodeId) -> bool {
     for idx in 0..ctx.data_group_count {
         let gid = data_group_id(idx);
-        let Some(raft) = ctx.registry.get(gid) else {
+        let Some(raft) = ctx.control.registry().get(gid) else {
             continue;
         };
         let m = raft.metrics().borrow_watched().clone();
@@ -208,7 +198,7 @@ async fn transfer_one_group(ctx: &SyncCtx, snap: &RouteSnapshot, min_node: NodeI
 }
 
 pub(crate) async fn balance_leaders_step(ctx: &SyncCtx, state: &mut BalanceState) {
-    let snap = ctx.route_store.load();
+    let snap = ctx.control.route_store().load();
     if snap.version == 0
         || snap.nodes.len() <= 1
         || snap.groups.values().any(|g| g.leader.is_none())
@@ -217,7 +207,7 @@ pub(crate) async fn balance_leaders_step(ctx: &SyncCtx, state: &mut BalanceState
     }
     let now = Instant::now();
     let counts = count_group_leaders(&snap);
-    let my_count = counts.get(&ctx.node_id).copied().unwrap_or(0);
+    let my_count = counts.get(&ctx.control.node_id()).copied().unwrap_or(0);
     let max_count = counts.values().copied().max().unwrap_or(0);
     let Some((&min_node, &min_count)) = counts.iter().min_by_key(|&(&nid, &c)| (c, nid)) else {
         return;
@@ -246,55 +236,11 @@ pub(crate) async fn balance_leaders_step(ctx: &SyncCtx, state: &mut BalanceState
     {
         return;
     }
-    if min_node == ctx.node_id || my_count < max_count {
+    if min_node == ctx.control.node_id() || my_count < max_count {
         return;
     }
     if transfer_one_group(ctx, &snap, min_node).await {
         state.last_transfer = Some(now);
-    }
-}
-
-pub(crate) async fn propose_meta_via_leader(
-    node_id: NodeId,
-    registry: &GroupRegistry,
-    route_store: &RouteStore,
-    rpc_pool: &RpcClientPool,
-    cmd: MetaCommand,
-) -> Result<u64> {
-    let meta_raft = registry
-        .get(META_GROUP_ID)
-        .ok_or_else(|| Error::Cluster("MetaRaft missing".into()))?;
-    match meta_raft.client_write(RaftPayload::Meta(cmd.clone())).await {
-        Ok(res) => match res.data {
-            RaftResponse::TopologyVersion(v) => Ok(v),
-            RaftResponse::Ok => Ok(route_store.load().version),
-        },
-        Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
-            if fwd.reason != ForwardReason::NotLeader {
-                return Err(Error::TryAgain(
-                    "MetaRaft leadership transfer in progress".into(),
-                ));
-            }
-            let Some(leader_id) = fwd.leader_id.filter(|&id| id != node_id) else {
-                return Err(Error::TryAgain(
-                    "MetaRaft leader election in progress".into(),
-                ));
-            };
-            match rpc_pool
-                .call(
-                    leader_id,
-                    ChannelKind::Replication,
-                    &RpcRequest::ProposeMeta(cmd),
-                )
-                .await?
-            {
-                RpcResponse::ProposeMeta(Ok(v)) => Ok(v),
-                RpcResponse::ProposeMeta(Err(msg)) => Err(Error::Cluster(msg)),
-                RpcResponse::Err(msg) => Err(Error::Cluster(msg)),
-                _ => Err(Error::Cluster("unexpected ProposeMeta RPC response".into())),
-            }
-        }
-        Err(err) => Err(Error::Cluster(err.to_string())),
     }
 }
 
@@ -320,4 +266,89 @@ pub(crate) async fn heartbeat_loop(
             }
         }
     }
+}
+
+pub(crate) struct NodeRuntime {
+    pub(crate) rpc_server: RpcServer,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) heartbeat_task: JoinHandle<()>,
+    pub(crate) leader_sync_task: JoinHandle<()>,
+    pub(crate) reconcile_task: JoinHandle<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_node_services(
+    cfg: &ClusterConfig,
+    raft_bind_addr: &str,
+    data_db: &Arc<DataDB>,
+    snap_dir: PathBuf,
+    snap_receiver: &Arc<SnapshotReceiver>,
+    control: &ClusterControl,
+    initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
+    pubsub: &Arc<PubSubHub>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(Arc<MigrationManager>, NodeRuntime)> {
+    let migration = Arc::new(MigrationManager::new(
+        control.clone(),
+        Arc::clone(data_db),
+        snap_dir,
+        Arc::clone(snap_receiver),
+    ));
+    let sync_ctx = SyncCtx::new(
+        control.clone(),
+        cfg.data_group_count,
+        cfg.auto_balance_leaders,
+        initial_peers,
+    );
+    let rt = start_runtime(
+        raft_bind_addr,
+        cfg.heartbeat_interval_ms,
+        cfg.meta_voter_cap,
+        sync_ctx,
+        pubsub,
+        &migration,
+        snap_receiver,
+        shutdown_tx,
+        shutdown_rx,
+    )
+    .await?;
+    Ok((migration, rt))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_runtime(
+    raft_bind_addr: &str,
+    heartbeat_interval_ms: u64,
+    meta_voter_cap: u16,
+    sync_ctx: SyncCtx,
+    pubsub: &Arc<PubSubHub>,
+    migration: &Arc<MigrationManager>,
+    snap_receiver: &Arc<SnapshotReceiver>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<NodeRuntime> {
+    let control = sync_ctx.control.clone();
+    let handler = build_rpc_router(RpcRouterCtx {
+        control: control.clone(),
+        meta_voter_cap,
+        pubsub: Arc::clone(pubsub),
+        migration: Arc::clone(migration),
+        snap_receiver: Arc::clone(snap_receiver),
+    });
+    let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
+    let heartbeat_task = tokio::spawn(heartbeat_loop(
+        Arc::clone(control.registry()),
+        Duration::from_millis(heartbeat_interval_ms),
+        shutdown_rx.clone(),
+    ));
+    let reconcile_task = tokio::spawn(reconcile_loop(control, shutdown_rx.clone()));
+    let leader_sync_task = tokio::spawn(leader_sync_loop(sync_ctx, shutdown_rx));
+    Ok(NodeRuntime {
+        rpc_server,
+        shutdown_tx,
+        heartbeat_task,
+        leader_sync_task,
+        reconcile_task,
+    })
 }

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,27 +10,26 @@ use openraft::vote::RaftLeaderId;
 use openraft::{BasicNode, LinearizerOption, ServerState as RaftServerState};
 use parking_lot::RwLock as SyncRwLock;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task::JoinHandle;
 
 use crate::cluster::batcher::AppendBatcher;
+use crate::cluster::control::ClusterControl;
 use crate::cluster::data_sm::GroupStateMachine;
 use crate::cluster::group_registry::{
     GroupRegistry, GroupRegistryConfig, init_cluster_infra, mount_initial_groups,
 };
-use crate::cluster::membership::{MetaMembershipCtx, add_cluster_node, remove_cluster_node};
+use crate::cluster::membership::{add_cluster_node, remove_cluster_node};
 use crate::cluster::migration::{
     MigrationManager, MigrationStatus, MigrationSummary, SlotOwnerFence,
 };
 use crate::cluster::raft_log_db::{RaftLogDB, RaftLogMetrics};
-use crate::cluster::reconciler::{ReconcileCtx, reconcile_loop, schedule_rebalance};
+use crate::cluster::reconciler::schedule_rebalance;
 use crate::cluster::route::{
     MetaCommand, RouteSnapshot, RouteStore, SlotAccess, SlotState, map_raft_read_err_for_slot,
     map_raft_write_err_for_slot,
 };
-use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcServer};
-use crate::cluster::rpc_router::{RpcRouterCtx, build_rpc_router};
+use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest};
 use crate::cluster::snapshot_transfer::SnapshotReceiver;
-use crate::cluster::sync::{SyncCtx, heartbeat_loop, leader_sync_loop, propose_meta_via_leader};
+use crate::cluster::sync::{NodeRuntime, start_node_services};
 use crate::cluster::types::{
     ClusterTypeConfig, GroupId, GroupRole, META_GROUP_ID, NodeEndpoint, NodeId, RaftPayload,
 };
@@ -41,12 +39,11 @@ use crate::storage::{DataDB, StorageBatch};
 
 pub(crate) type ClusterRaft = openraft::Raft<ClusterTypeConfig, GroupStateMachine>;
 
-struct NodeRuntime {
-    rpc_server: RpcServer,
-    shutdown_tx: watch::Sender<bool>,
-    heartbeat_task: JoinHandle<()>,
-    leader_sync_task: JoinHandle<()>,
-    reconcile_task: JoinHandle<()>,
+/// 经过路由裁决与一致性就绪校验后的闭合 `Slot` 执行凭证.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedSlot {
+    pub(crate) slot: u16,
+    pub(crate) group_id: GroupId,
 }
 
 /// 单节点 MultiRaft 与 `RaftLogDB` 精简只读摘要.
@@ -75,6 +72,7 @@ pub struct ClusterNode {
     raft_addr: SocketAddr,
     data_db: Arc<DataDB>,
     log_db: Arc<RaftLogDB>,
+    control: ClusterControl,
     route_store: RouteStore,
     registry: Arc<GroupRegistry>,
     rpc_pool: Arc<RpcClientPool>,
@@ -160,15 +158,19 @@ impl ClusterNode {
         )
         .await?;
         let initial_peers = Arc::new(SyncRwLock::new(Vec::new()));
+        let control = ClusterControl::new(
+            node_id,
+            Arc::clone(&registry),
+            route_store.clone(),
+            Arc::clone(&rpc_pool),
+        );
         let (migration, rt) = start_node_services(
             cfg,
             raft_bind_addr,
             &data_db,
             snap_dir,
             &snap_receiver,
-            &route_store,
-            &registry,
-            &rpc_pool,
+            &control,
             &initial_peers,
             &pubsub,
             shutdown_tx,
@@ -184,6 +186,7 @@ impl ClusterNode {
             raft_addr: rt.rpc_server.local_addr(),
             data_db,
             log_db,
+            control,
             route_store,
             registry,
             rpc_pool,
@@ -236,45 +239,21 @@ impl ClusterNode {
             .await
             .ok_or_else(|| Error::Cluster("MetaRaft leader election timeout".into()))?;
         if meta_leader == self.node_id {
-            for _ in 0..10 {
-                match self
-                    .propose_meta(MetaCommand::InitTopology(initial_route.clone()))
-                    .await
-                {
-                    Ok(_) => return Ok(()),
-                    Err(Error::TryAgain(_)) => {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                    Err(Error::Cluster(msg)) if msg.contains("forward") => {
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            self.control
+                .propose_meta_retry(MetaCommand::InitTopology(initial_route))
+                .await?;
         }
         Ok(())
     }
 
     pub async fn propose_meta(&self, cmd: MetaCommand) -> Result<u64> {
-        propose_meta_via_leader(
-            self.node_id,
-            &self.registry,
-            &self.route_store,
-            &self.rpc_pool,
-            cmd,
-        )
-        .await
+        self.control.propose_meta(cmd).await
     }
 
     pub async fn wait_route_version(&self, target_ver: u64) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.route_store.load().version < target_ver {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::TryAgain("route version sync timeout".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok(())
+        self.control
+            .wait_route_version(target_ver, Duration::from_secs(5))
+            .await
     }
 
     pub async fn propose_data_batch(&self, group_id: GroupId, batch: StorageBatch) -> Result<()> {
@@ -310,8 +289,77 @@ impl ClusterNode {
         )
     }
 
+    /// 统一槽位准入与一致性就绪校验: 收口 `authorize_slot`, 写 Leader 快速就绪检查与 `LeaseRead` 线性读.
+    pub(crate) async fn prepare_slot_access(
+        &self,
+        slot: Option<u16>,
+        is_write: bool,
+        asking: bool,
+        readonly_conn: bool,
+    ) -> Result<Option<PreparedSlot>> {
+        let Some(s) = slot else {
+            return Ok(None);
+        };
+        let group_id = self.authorize_slot(s, is_write, asking, readonly_conn)?;
+        if is_write {
+            if !self.ensure_write_leader_ready(s, group_id)? {
+                self.ensure_linearizable_read_for_slot(s, group_id).await?;
+            }
+        } else if !readonly_conn {
+            self.ensure_linearizable_read_for_slot(s, group_id).await?;
+        }
+        Ok(Some(PreparedSlot { slot: s, group_id }))
+    }
+
+    /// 统一批次提交入口: 依据 `PreparedSlot` 走单槽提案, 无槽批则按 `RouteSnapshot` 拆组提交.
+    pub(crate) async fn commit_slot_batch(
+        &self,
+        prepared: Option<PreparedSlot>,
+        asking: bool,
+        batch: StorageBatch,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = prepared {
+            return self
+                .propose_data_batch_for_slot(p.slot, p.group_id, batch)
+                .await;
+        }
+        if let Some(s) = batch.ops().iter().find_map(|op| op.single_slot()) {
+            let gid = self.authorize_slot(s, true, asking, false)?;
+            return self.propose_data_batch_for_slot(s, gid, batch).await;
+        }
+        self.commit_unslotted_batch(batch).await
+    }
+
+    async fn commit_unslotted_batch(&self, batch: StorageBatch) -> Result<()> {
+        let snap = self.route_store.load();
+        let mut per_group: BTreeMap<GroupId, StorageBatch> = BTreeMap::new();
+        for op in batch.ops().iter().cloned() {
+            if let Some(slot) = op.single_slot() {
+                let gid = snap
+                    .slot_entry(slot)
+                    .map(|e| e.group_id)
+                    .filter(|&g| g > 0)
+                    .unwrap_or_else(|| crate::cluster::types::data_group_id(0));
+                per_group.entry(gid).or_default().push(op);
+            } else {
+                for idx in 0..self.data_group_count {
+                    let gid = crate::cluster::types::data_group_id(idx);
+                    per_group.entry(gid).or_default().push(op.clone());
+                }
+            }
+        }
+        for (gid, sub) in per_group {
+            self.propose_data_batch(gid, sub).await?;
+        }
+        Ok(())
+    }
+
     /// 面向客户端 `Slot` 的共识写提案, 自动映射 `ForwardToLeader` 为 `MOVED`/`TRYAGAIN`.
-    pub async fn propose_data_batch_for_slot(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn propose_data_batch_for_slot(
         &self,
         slot: u16,
         group_id: GroupId,
@@ -367,7 +415,7 @@ impl ClusterNode {
     }
 
     /// 写路径零跳转快速校验: 确认本地已作为已提交 Leader 应用本任期日志.
-    pub fn ensure_write_leader_ready(&self, slot: u16, group_id: GroupId) -> Result<bool> {
+    fn ensure_write_leader_ready(&self, slot: u16, group_id: GroupId) -> Result<bool> {
         let raft = self
             .registry
             .get(group_id)
@@ -410,7 +458,8 @@ impl ClusterNode {
     }
 
     /// 面向客户端 `Slot` 的线性一致读校验, 自动映射 `ForwardToLeader` 与 `QuorumNotEnough` 为 `MOVED`/`TRYAGAIN`.
-    pub async fn ensure_linearizable_read_for_slot(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn ensure_linearizable_read_for_slot(
         &self,
         slot: u16,
         group_id: GroupId,
@@ -487,17 +536,13 @@ impl ClusterNode {
 
     /// 查询本地是否承载指定共识组及其当前实时 Leader (`None` = 未承载该组).
     pub fn group_live_leader(&self, group_id: GroupId) -> Option<Option<NodeId>> {
-        let raft = self.registry.get(group_id)?;
-        Some(raft.metrics().borrow_watched().current_leader)
+        self.control.group_live_leader(group_id)
     }
 
     /// 优先采用本节点承载组的实时已提交 Leader (`Some(None)` 表示选主中, 不回退过期快照),
     /// 仅当本节点未承载该组时回退 `RouteSnapshot`.
     pub fn resolved_group_leader(&self, snap: &RouteSnapshot, group_id: GroupId) -> Option<NodeId> {
-        match self.group_live_leader(group_id) {
-            Some(live) => live,
-            None => snap.groups.get(&group_id).and_then(|g| g.leader),
-        }
+        self.control.resolve_group_leader(snap, group_id)
     }
 
     pub fn data_db(&self) -> &Arc<DataDB> {
@@ -513,25 +558,11 @@ impl ClusterNode {
     }
 
     pub async fn add_node(&self, ep: NodeEndpoint) -> Result<()> {
-        let mctx = MetaMembershipCtx {
-            node_id: self.node_id,
-            meta_voter_cap: self.meta_voter_cap,
-            registry: &self.registry,
-            route_store: &self.route_store,
-            rpc_pool: &self.rpc_pool,
-        };
-        add_cluster_node(&mctx, ep).await
+        add_cluster_node(&self.control, self.meta_voter_cap, ep).await
     }
 
     pub async fn remove_node(&self, node_id: NodeId) -> Result<()> {
-        let mctx = MetaMembershipCtx {
-            node_id: self.node_id,
-            meta_voter_cap: self.meta_voter_cap,
-            registry: &self.registry,
-            route_store: &self.route_store,
-            rpc_pool: &self.rpc_pool,
-        };
-        remove_cluster_node(&mctx, node_id).await
+        remove_cluster_node(&self.control, node_id).await
     }
 
     pub fn replication_factor(&self) -> u16 {
@@ -562,15 +593,7 @@ impl ClusterNode {
     }
 
     pub async fn rebalance(&self, drain_node: Option<NodeId>) -> Result<usize> {
-        schedule_rebalance(
-            self.node_id,
-            self.replication_factor,
-            &self.registry,
-            &self.route_store,
-            &self.rpc_pool,
-            drain_node,
-        )
-        .await
+        schedule_rebalance(&self.control, self.replication_factor, drain_node).await
     }
 
     pub fn pending_membership_changes(&self) -> usize {
@@ -669,13 +692,10 @@ impl ClusterNode {
         &self,
         state: &mut crate::cluster::sync::BalanceState,
     ) {
-        let ctx = SyncCtx::new(
-            self.node_id,
+        let ctx = crate::cluster::sync::SyncCtx::new(
+            self.control.clone(),
             self.data_group_count,
             true,
-            &self.registry,
-            &self.route_store,
-            &self.rpc_pool,
             &self.initial_peers,
         );
         crate::cluster::sync::balance_leaders_step(&ctx, state).await;
@@ -706,100 +726,6 @@ impl ClusterNode {
 
 pub(crate) fn lease_or_read_index_option() -> LinearizerOption {
     LinearizerOption::new(None, true).with_wait_timeout(Duration::from_secs(2))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_node_services(
-    cfg: &ClusterConfig,
-    raft_bind_addr: &str,
-    data_db: &Arc<DataDB>,
-    snap_dir: PathBuf,
-    snap_receiver: &Arc<SnapshotReceiver>,
-    route_store: &RouteStore,
-    registry: &Arc<GroupRegistry>,
-    rpc_pool: &Arc<RpcClientPool>,
-    initial_peers: &Arc<SyncRwLock<Vec<NodeEndpoint>>>,
-    pubsub: &Arc<PubSubHub>,
-    shutdown_tx: watch::Sender<bool>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> Result<(Arc<MigrationManager>, NodeRuntime)> {
-    let migration = Arc::new(MigrationManager::new(
-        u64::from(cfg.node_id),
-        Arc::clone(data_db),
-        snap_dir,
-        Arc::clone(snap_receiver),
-        route_store.clone(),
-        Arc::clone(registry),
-        Arc::clone(rpc_pool),
-    ));
-    let sync_ctx = SyncCtx::new(
-        u64::from(cfg.node_id),
-        cfg.data_group_count,
-        cfg.auto_balance_leaders,
-        registry,
-        route_store,
-        rpc_pool,
-        initial_peers,
-    );
-    let rt = start_runtime(
-        raft_bind_addr,
-        cfg.heartbeat_interval_ms,
-        cfg.meta_voter_cap,
-        sync_ctx,
-        pubsub,
-        &migration,
-        snap_receiver,
-        shutdown_tx,
-        shutdown_rx,
-    )
-    .await?;
-    Ok((migration, rt))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_runtime(
-    raft_bind_addr: &str,
-    heartbeat_interval_ms: u64,
-    meta_voter_cap: u16,
-    sync_ctx: SyncCtx,
-    pubsub: &Arc<PubSubHub>,
-    migration: &Arc<MigrationManager>,
-    snap_receiver: &Arc<SnapshotReceiver>,
-    shutdown_tx: watch::Sender<bool>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> Result<NodeRuntime> {
-    let handler = build_rpc_router(RpcRouterCtx {
-        node_id: sync_ctx.node_id,
-        meta_voter_cap,
-        registry: Arc::clone(&sync_ctx.registry),
-        append_workers: Arc::clone(sync_ctx.registry.append_workers()),
-        pubsub: Arc::clone(pubsub),
-        route_store: sync_ctx.route_store.clone(),
-        rpc_pool: Arc::clone(&sync_ctx.rpc_pool),
-        migration: Arc::clone(migration),
-        snap_receiver: Arc::clone(snap_receiver),
-    });
-    let rpc_server = RpcServer::start(raft_bind_addr, handler).await?;
-    let heartbeat_task = tokio::spawn(heartbeat_loop(
-        Arc::clone(&sync_ctx.registry),
-        Duration::from_millis(heartbeat_interval_ms),
-        shutdown_rx.clone(),
-    ));
-    let reconcile_ctx = ReconcileCtx {
-        node_id: sync_ctx.node_id,
-        registry: Arc::clone(&sync_ctx.registry),
-        route_store: sync_ctx.route_store.clone(),
-        rpc_pool: Arc::clone(&sync_ctx.rpc_pool),
-    };
-    let reconcile_task = tokio::spawn(reconcile_loop(reconcile_ctx, shutdown_rx.clone()));
-    let leader_sync_task = tokio::spawn(leader_sync_loop(sync_ctx, shutdown_rx));
-    Ok(NodeRuntime {
-        rpc_server,
-        shutdown_tx,
-        heartbeat_task,
-        leader_sync_task,
-        reconcile_task,
-    })
 }
 
 fn raft_err(err: impl std::fmt::Display) -> Error {

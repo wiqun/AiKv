@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::cluster::types::{GroupId, NodeEndpoint, NodeId, data_group_id};
 use crate::common::{Error, Result, SLOT_COUNT};
@@ -488,16 +490,19 @@ pub fn apply_meta_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
     snap.version = snap.version.saturating_add(1);
 }
 
-/// 无锁读取, 原子发布的 `RouteSnapshot` 句柄.
+/// 无锁读取, 原子发布并支持版本事件通知的 `RouteSnapshot` 句柄.
 #[derive(Clone)]
 pub struct RouteStore {
     inner: Arc<ArcSwap<RouteSnapshot>>,
+    version_tx: Arc<watch::Sender<u64>>,
 }
 
 impl RouteStore {
     pub fn new(initial: RouteSnapshot) -> Self {
+        let (tx, _) = watch::channel(initial.version);
         Self {
             inner: Arc::new(ArcSwap::from_pointee(initial)),
+            version_tx: Arc::new(tx),
         }
     }
 
@@ -506,7 +511,31 @@ impl RouteStore {
     }
 
     pub fn publish(&self, snapshot: RouteSnapshot) {
+        let ver = snapshot.version;
         self.inner.store(Arc::new(snapshot));
+        self.version_tx.send_replace(ver);
+    }
+
+    /// 事件驱动等待本地 `RouteSnapshot::version >= target_ver`, 超时返回 `Error::TryAgain`.
+    pub(crate) async fn wait_version(&self, target_ver: u64, timeout: Duration) -> Result<()> {
+        if self.inner.load().version >= target_ver {
+            return Ok(());
+        }
+        let mut rx = self.version_tx.subscribe();
+        let wait_fut = async {
+            loop {
+                if self.inner.load().version >= target_ver {
+                    return Ok(());
+                }
+                if rx.changed().await.is_err() {
+                    return Err(Error::TryAgain("route store closed".into()));
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(res) => res,
+            Err(_) => Err(Error::TryAgain("route version sync timeout".into())),
+        }
     }
 }
 

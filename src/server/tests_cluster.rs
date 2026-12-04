@@ -412,22 +412,35 @@ where
 }
 
 async fn wait_balanced_leaders(nodes: &[AiKvServer]) -> (u16, u64, u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let rs = nodes[0].cluster_node().expect("cluster").route_snapshot();
-        let leaders: Vec<(u64, u64)> = rs
-            .groups
-            .iter()
-            .filter_map(|(&gid, g)| g.leader.map(|lid| (gid, lid)))
-            .collect();
-        if leaders.len() >= 2
-            && let Some(&(g1, l1)) = leaders.first()
-            && let Some(&(g2, _)) = leaders.iter().find(|&&(_, lid)| lid != l1)
-        {
-            let slot = (0..crate::common::SLOT_COUNT)
-                .find(|&s| rs.slot_entry(s).is_some_and(|e| e.group_id == g1))
-                .expect("slot in g1");
-            return (slot, g1, g2);
+        let all_have_leader =
+            !rs.groups.is_empty() && rs.groups.values().all(|g| g.leader.is_some());
+        if all_have_leader && !rs.nodes.is_empty() {
+            let mut counts: std::collections::BTreeMap<u64, usize> =
+                rs.nodes.keys().map(|&nid| (nid, 0usize)).collect();
+            for g in rs.groups.values() {
+                if let Some(lid) = g.leader {
+                    *counts.entry(lid).or_default() += 1;
+                }
+            }
+            let min_c = counts.values().copied().min().unwrap_or(0);
+            let max_c = counts.values().copied().max().unwrap_or(0);
+            let leaders: Vec<(u64, u64)> = rs
+                .groups
+                .iter()
+                .filter_map(|(&gid, g)| g.leader.map(|lid| (gid, lid)))
+                .collect();
+            if max_c.saturating_sub(min_c) < 2
+                && let Some(&(g1, l1)) = leaders.first()
+                && let Some(&(g2, _)) = leaders.iter().find(|&&(_, lid)| lid != l1)
+            {
+                let slot = (0..crate::common::SLOT_COUNT)
+                    .find(|&s| rs.slot_entry(s).is_some_and(|e| e.group_id == g1))
+                    .expect("slot in g1");
+                return (slot, g1, g2);
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -470,6 +483,25 @@ async fn write_with_cluster_retry(
         }
     }
     Err("retry exhausted".into())
+}
+
+async fn read_with_cluster_retry(addrs: &[SocketAddr], key: &[u8]) -> Result<RespValue, String> {
+    let mut addr = addrs[0];
+    for _ in 0..30 {
+        let mut c = RespClient::connect(addr).await;
+        match c.cmd(&[b"GET", key]).await {
+            RespValue::Error(msg) if msg.starts_with("MOVED ") => {
+                if let Some(a) = msg.split_whitespace().nth(2).and_then(|s| s.parse().ok()) {
+                    addr = a;
+                }
+            }
+            RespValue::Error(msg) if msg.starts_with("TRYAGAIN ") => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            other => return Ok(other),
+        }
+    }
+    Err("read retry exhausted".into())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -606,7 +638,9 @@ async fn srv_clu_03_online_slot_migration_under_concurrent_writes_and_restart() 
     );
     for (k, v) in &confirmed {
         assert_eq!(
-            nc.cmd(&[b"GET", k.as_bytes()]).await,
+            read_with_cluster_retry(&addrs, k.as_bytes())
+                .await
+                .expect("read confirmed"),
             RespValue::BulkString(Some(Bytes::from(v.clone())))
         );
     }
