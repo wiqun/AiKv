@@ -126,10 +126,11 @@ impl ClusterBackend {
             self.cluster
                 .authorize_slot(s, !read_only, asking, readonly_conn)?;
         }
+        // 集群脚本按 Redis Cluster 规范仅访问 KEYS 声明的键, 用 Key 级写锁代替整 Slot 排他锁以释放并发度
         let _guard = if read_only {
             None
         } else {
-            Some(self.locks.lock_slots_exclusive(&key_refs).await)
+            Some(self.locks.lock_keys_write(&key_refs).await)
         };
         if let Some(s) = slot
             && !(read_only && readonly_conn)
