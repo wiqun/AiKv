@@ -19,6 +19,7 @@ struct CliArgs {
     bind: Option<String>,
     data_dir: Option<String>,
     requirepass: Option<String>,
+    metrics_bind: Option<String>,
     raft_bind: Option<String>,
     raft_log_dir: Option<String>,
     node_id: Option<u16>,
@@ -34,6 +35,7 @@ fn parse_args() -> Result<CliArgs> {
         bind: None,
         data_dir: None,
         requirepass: None,
+        metrics_bind: None,
         raft_bind: None,
         raft_log_dir: None,
         node_id: None,
@@ -60,6 +62,7 @@ fn apply_cli_flag(
         "-b" | "--bind" => out.bind = Some(next_val(iter, "--bind")?),
         "-d" | "--data-dir" => out.data_dir = Some(next_val(iter, "--data-dir")?),
         "--requirepass" => out.requirepass = Some(next_val(iter, "--requirepass")?),
+        "--metrics-bind" => out.metrics_bind = Some(next_val(iter, "--metrics-bind")?),
         "--raft-bind" => out.raft_bind = Some(next_val(iter, "--raft-bind")?),
         "--raft-log-dir" => out.raft_log_dir = Some(next_val(iter, "--raft-log-dir")?),
         "--node-id" => {
@@ -94,7 +97,9 @@ async fn main() {
 async fn run() -> Result<()> {
     let cli = parse_args()?;
     if cli.help {
-        println!("Usage: aikv [--config PATH] [--bind ADDR] [--data-dir DIR] [--requirepass PASS]");
+        println!(
+            "Usage: aikv [--config PATH] [--bind ADDR] [--metrics-bind ADDR] [--data-dir DIR] [--requirepass PASS]"
+        );
         return Ok(());
     }
     let config_path = cli
@@ -113,6 +118,9 @@ async fn run() -> Result<()> {
     }
     if let Some(pass) = cli.requirepass {
         cfg.server.requirepass = Some(pass);
+    }
+    if let Some(mb) = cli.metrics_bind {
+        cfg.server.metrics_bind = Some(mb);
     }
     if let Some(rb) = cli.raft_bind {
         cfg.cluster.raft_bind = rb;

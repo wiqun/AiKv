@@ -30,6 +30,7 @@ mod connection;
 mod dispatcher;
 mod info;
 mod locks;
+mod metrics_http;
 mod slowlog;
 mod worker;
 
@@ -173,6 +174,7 @@ fn generate_run_id(seed_sec: u64) -> String {
 /// `AiKv` 服务端句柄.
 pub struct AiKvServer {
     local_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
     state: Arc<AtomicU8>,
     metrics: Arc<ServerMetrics>,
     db: Arc<DataDB>,
@@ -271,14 +273,27 @@ impl AiKvServer {
             .state
             .store(ServerState::Running as u8, Ordering::Release);
         info!(addr = %startup.local_addr, workers = startup.listeners.len(), "AiKv server listening");
-        let worker_handles = spawn_worker_runtimes(
+        let mut worker_handles = spawn_worker_runtimes(
             startup.listeners,
-            dispatcher,
-            shutdown_rx,
+            Arc::clone(&dispatcher),
+            shutdown_rx.clone(),
             startup.cfg.server.max_clients,
         )?;
+        let metrics_addr = match startup.cfg.server.metrics_bind {
+            Some(ref bind) => {
+                let (m_addr, m_handle) = metrics_http::spawn_metrics_server(
+                    bind,
+                    Arc::clone(dispatcher.context()),
+                    shutdown_rx,
+                )?;
+                worker_handles.push(m_handle);
+                Some(m_addr)
+            }
+            None => None,
+        };
         Ok(Self {
             local_addr: startup.local_addr,
+            metrics_addr,
             state: startup.state,
             metrics: startup.metrics,
             db: startup.db,
@@ -296,6 +311,10 @@ impl AiKvServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
     }
 
     pub fn state(&self) -> ServerState {
