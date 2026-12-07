@@ -68,6 +68,7 @@ pub struct ServerConfig {
     pub requirepass: Option<String>,
     pub slowlog_log_slower_than: i64,
     pub slowlog_max_len: usize,
+    pub metrics_bind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +147,7 @@ impl Default for ServerConfig {
             requirepass: None,
             slowlog_log_slower_than: 5_000,
             slowlog_max_len: 2048,
+            metrics_bind: None,
         }
     }
 }

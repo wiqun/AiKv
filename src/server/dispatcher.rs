@@ -53,6 +53,11 @@ impl Dispatcher {
     pub(crate) fn ctx(&self) -> &ServerContext {
         &self.ctx
     }
+
+    #[inline]
+    pub(crate) fn context(&self) -> &Arc<ServerContext> {
+        &self.ctx
+    }
     pub(crate) async fn dispatch(
         &self,
         conn: &mut ConnMeta,

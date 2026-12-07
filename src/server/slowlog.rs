@@ -42,6 +42,28 @@ impl SlowLogEntry {
             RespValue::BulkString(Some(Bytes::from(self.client_name.clone()))),
         ]))
     }
+
+    /// 序列化为单行结构化 JSON, 供外部日志采集器消费.
+    pub(crate) fn to_json_line(&self) -> String {
+        let argv: Vec<String> = self
+            .argv
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        let cmd = argv.first().cloned().unwrap_or_default();
+        serde_json::json!({
+            "event": "aikv_slowlog",
+            "id": self.id,
+            "timestamp": self.timestamp_secs,
+            "duration_us": self.duration_us,
+            "cmd": cmd,
+            "argc": argv.len(),
+            "argv": argv,
+            "client_addr": self.client_addr,
+            "client_name": self.client_name,
+        })
+        .to_string()
+    }
 }
 
 /// 并发安全的慢日志环形缓冲区 (`SlowLog`).
@@ -111,6 +133,7 @@ impl SlowLog {
             client_addr: client_addr.to_owned(),
             client_name: client_name.unwrap_or("").to_owned(),
         };
+        eprintln!("{}", entry.to_json_line());
         let mut guard = self.entries.lock();
         guard.push_front(entry);
         while guard.len() > max_len {
@@ -169,4 +192,31 @@ fn truncate_arg(raw: &[u8]) -> Bytes {
     buf.extend_from_slice(&raw[..SLOWLOG_MAX_ARG_BYTES]);
     buf.extend_from_slice(suffix.as_bytes());
     Bytes::from(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slowlog_entry_to_json_line_contains_expected_fields() {
+        let log = SlowLog::new(1_000, 16);
+        log.maybe_record(
+            "SET",
+            &[Bytes::from_static(b"mykey"), Bytes::from_static(b"myval")],
+            2_500,
+            "127.0.0.1:50000",
+            Some("bench"),
+        );
+        let entries = log.get(Some(1));
+        assert_eq!(entries.len(), 1);
+        let val: serde_json::Value =
+            serde_json::from_str(&entries[0].to_json_line()).expect("valid json");
+        assert_eq!(val["event"], "aikv_slowlog");
+        assert_eq!(val["cmd"], "SET");
+        assert_eq!(val["duration_us"], 2_500);
+        assert_eq!(val["argc"], 3);
+        assert_eq!(val["client_addr"], "127.0.0.1:50000");
+        assert_eq!(val["client_name"], "bench");
+    }
 }
