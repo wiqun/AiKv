@@ -12,6 +12,8 @@ use crate::protocol::RespValue;
 const SLOWLOG_MAX_ARGC: usize = 32;
 const SLOWLOG_MAX_ARG_BYTES: usize = 128;
 const SLOWLOG_DEFAULT_GET_COUNT: usize = 10;
+const MAX_ERROR_LOGS_PER_SEC: u64 = 20;
+const ERROR_MSG_MAX_BYTES: usize = 256;
 
 /// 单条慢日志记录.
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ pub(crate) struct SlowLog {
     slower_than_us: AtomicI64,
     max_len: AtomicUsize,
     next_id: AtomicU64,
+    error_sample_state: AtomicU64,
     entries: Mutex<VecDeque<SlowLogEntry>>,
 }
 
@@ -87,6 +90,7 @@ impl SlowLog {
             slower_than_us: AtomicI64::new(slower_than_us),
             max_len: AtomicUsize::new(max_len),
             next_id: AtomicU64::new(0),
+            error_sample_state: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(max_len.min(256))),
         }
     }
@@ -164,6 +168,80 @@ impl SlowLog {
     pub(crate) fn reset(&self) {
         self.entries.lock().clear();
     }
+
+    pub(crate) fn try_acquire_error_sample(&self, now_sec: u64) -> bool {
+        let mut cur = self.error_sample_state.load(Ordering::Relaxed);
+        loop {
+            let cur_sec = cur >> 16;
+            let cur_cnt = cur & 0xFFFF;
+            let next = if cur_sec != now_sec {
+                (now_sec << 16) | 1
+            } else if cur_cnt >= MAX_ERROR_LOGS_PER_SEC {
+                return false;
+            } else {
+                (now_sec << 16) | (cur_cnt + 1)
+            };
+            match self.error_sample_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn format_error_json_line(
+        &self,
+        now_sec: u64,
+        kind: &str,
+        cmd: &str,
+        error_msg: &str,
+        client_addr: &str,
+    ) -> String {
+        let truncated = truncate_utf8(error_msg, ERROR_MSG_MAX_BYTES);
+        serde_json::json!({
+            "event": "aikv_error",
+            "instance": self.instance,
+            "timestamp": now_sec,
+            "kind": kind,
+            "cmd": cmd,
+            "error": truncated,
+            "client_addr": client_addr,
+        })
+        .to_string()
+    }
+
+    /// 无锁秒级限速采样输出结构化错误日志至 `stderr` (每秒至多 20 条, 防日志风暴).
+    pub(crate) fn maybe_log_error(
+        &self,
+        kind: &str,
+        cmd: &str,
+        error_msg: &str,
+        client_addr: &str,
+    ) {
+        let now_sec = unix_now_secs();
+        if !self.try_acquire_error_sample(now_sec) {
+            return;
+        }
+        eprintln!(
+            "{}",
+            self.format_error_json_line(now_sec, kind, cmd, error_msg, client_addr)
+        );
+    }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn unix_now_secs() -> u64 {
@@ -227,5 +305,30 @@ mod tests {
         assert_eq!(val["argc"], 3);
         assert_eq!(val["client_addr"], "127.0.0.1:50000");
         assert_eq!(val["client_name"], "bench");
+    }
+
+    #[test]
+    fn error_log_sampler_caps_per_second_and_formats_json() {
+        let log = SlowLog::with_instance(1_000, 16, "0.0.0.0:6379");
+        let passed_sec1 = (0..30)
+            .filter(|_| log.try_acquire_error_sample(100))
+            .count();
+        assert_eq!(passed_sec1, MAX_ERROR_LOGS_PER_SEC as usize);
+        // 进入下一秒后自动重置配额
+        assert!(log.try_acquire_error_sample(101));
+
+        let line = log.format_error_json_line(
+            101,
+            "WRONGTYPE",
+            "HGET",
+            "WRONGTYPE Operation against a key holding the wrong kind of value",
+            "127.0.0.1:12345",
+        );
+        let val: serde_json::Value = serde_json::from_str(&line).expect("valid error json");
+        assert_eq!(val["event"], "aikv_error");
+        assert_eq!(val["instance"], "0.0.0.0:6379");
+        assert_eq!(val["kind"], "WRONGTYPE");
+        assert_eq!(val["cmd"], "HGET");
+        assert_eq!(val["client_addr"], "127.0.0.1:12345");
     }
 }
