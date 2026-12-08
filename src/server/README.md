@@ -29,4 +29,5 @@
 - 并发锁, 工作池与执行后端规约: [specs/concurrency-and-backend.md](./specs/concurrency-and-backend.md) | 对应组件白盒: [specs/concurrency-and-backend-test.md](./specs/concurrency-and-backend-test.md)
 - 网络流水线, 运维命令与生命周期规约: [specs/network-and-lifecycle.md](./specs/network-and-lifecycle.md) | 对应组件白盒: [specs/network-and-lifecycle-test.md](./specs/network-and-lifecycle-test.md)
 - `INFO` 输出分段与字段规约: [specs/info-sections.md](./specs/info-sections.md) | 对应组件白盒: [specs/info-sections-test.md](./specs/info-sections-test.md)
+- HTTP `/metrics` 与慢日志观测规约: [specs/metrics-http.md](./specs/metrics-http.md) | 对应组件白盒: [specs/metrics-http-test.md](./specs/metrics-http-test.md)
 - 集群执行后端与 `CLUSTER *` 协议规约: [specs/cluster-backend.md](./specs/cluster-backend.md) | 对应组件白盒: [specs/cluster-backend-test.md](./specs/cluster-backend-test.md)

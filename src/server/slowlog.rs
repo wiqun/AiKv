@@ -44,7 +44,7 @@ impl SlowLogEntry {
     }
 
     /// 序列化为单行结构化 JSON, 供外部日志采集器消费.
-    pub(crate) fn to_json_line(&self) -> String {
+    pub(crate) fn to_json_line(&self, instance: &str) -> String {
         let argv: Vec<String> = self
             .argv
             .iter()
@@ -53,6 +53,7 @@ impl SlowLogEntry {
         let cmd = argv.first().cloned().unwrap_or_default();
         serde_json::json!({
             "event": "aikv_slowlog",
+            "instance": instance,
             "id": self.id,
             "timestamp": self.timestamp_secs,
             "duration_us": self.duration_us,
@@ -68,6 +69,7 @@ impl SlowLogEntry {
 
 /// 并发安全的慢日志环形缓冲区 (`SlowLog`).
 pub(crate) struct SlowLog {
+    instance: String,
     slower_than_us: AtomicI64,
     max_len: AtomicUsize,
     next_id: AtomicU64,
@@ -75,8 +77,13 @@ pub(crate) struct SlowLog {
 }
 
 impl SlowLog {
-    pub(crate) fn new(slower_than_us: i64, max_len: usize) -> Self {
+    pub(crate) fn with_instance(
+        slower_than_us: i64,
+        max_len: usize,
+        instance: impl Into<String>,
+    ) -> Self {
         Self {
+            instance: instance.into(),
             slower_than_us: AtomicI64::new(slower_than_us),
             max_len: AtomicUsize::new(max_len),
             next_id: AtomicU64::new(0),
@@ -133,7 +140,7 @@ impl SlowLog {
             client_addr: client_addr.to_owned(),
             client_name: client_name.unwrap_or("").to_owned(),
         };
-        eprintln!("{}", entry.to_json_line());
+        eprintln!("{}", entry.to_json_line(&self.instance));
         let mut guard = self.entries.lock();
         guard.push_front(entry);
         while guard.len() > max_len {
@@ -200,7 +207,7 @@ mod tests {
 
     #[test]
     fn slowlog_entry_to_json_line_contains_expected_fields() {
-        let log = SlowLog::new(1_000, 16);
+        let log = SlowLog::with_instance(1_000, 16, "node-1-0.0.0.0:6379");
         log.maybe_record(
             "SET",
             &[Bytes::from_static(b"mykey"), Bytes::from_static(b"myval")],
@@ -211,8 +218,10 @@ mod tests {
         let entries = log.get(Some(1));
         assert_eq!(entries.len(), 1);
         let val: serde_json::Value =
-            serde_json::from_str(&entries[0].to_json_line()).expect("valid json");
+            serde_json::from_str(&entries[0].to_json_line("node-1-0.0.0.0:6379"))
+                .expect("valid json");
         assert_eq!(val["event"], "aikv_slowlog");
+        assert_eq!(val["instance"], "node-1-0.0.0.0:6379");
         assert_eq!(val["cmd"], "SET");
         assert_eq!(val["duration_us"], 2_500);
         assert_eq!(val["argc"], 3);
