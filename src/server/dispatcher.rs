@@ -66,11 +66,17 @@ impl Dispatcher {
     ) -> DispatchOutcome {
         let started = Instant::now();
         let cmd_id = lookup_bytes(&raw_cmd).map(|m| m.id);
+        let peer_addr = conn.peer_addr.clone();
         match self.dispatch_inner(conn, raw_cmd, args, started).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 let msg = err.to_resp_error();
-                self.record_err_metrics(cmd_id, &msg, started.elapsed().as_micros() as u64);
+                self.record_err_metrics(
+                    cmd_id,
+                    &msg,
+                    started.elapsed().as_micros() as u64,
+                    peer_addr.as_deref().unwrap_or(""),
+                );
                 match err {
                     Error::CrossSlot => self.ctx.metrics.record_cross_slot_reject(),
                     Error::Moved { .. } => self.ctx.metrics.record_redirect_moved(),
@@ -310,16 +316,42 @@ impl Dispatcher {
         self.ctx.pubsub.unregister_subscriber(id);
     }
 
-    fn record_err_metrics(&self, cmd_id: Option<u16>, msg: &str, elapsed_us: u64) {
-        self.ctx.metrics.record_error_resp(msg);
+    fn record_err_metrics(
+        &self,
+        cmd_id: Option<u16>,
+        msg: &str,
+        elapsed_us: u64,
+        client_addr: &str,
+    ) {
+        let kind = crate::common::ErrorStatKind::from_resp_error(msg);
+        self.ctx.metrics.record_error_kind(kind);
+        let cmd_name = cmd_id
+            .and_then(|id| crate::common::all_commands().get(id as usize))
+            .map_or("unknown", |m| m.name);
+        self.ctx
+            .slowlog
+            .maybe_log_error(kind.as_str(), cmd_name, msg, client_addr);
         if let Some(id) = cmd_id {
             self.ctx.metrics.record_command(id, elapsed_us, true);
         }
     }
 
-    fn record_resp_metrics(&self, cmd_id: u16, resp: &RespValue, elapsed_us: u64) {
+    fn record_resp_metrics(
+        &self,
+        cmd_id: u16,
+        resp: &RespValue,
+        elapsed_us: u64,
+        client_addr: &str,
+    ) {
         let failed = if let RespValue::Error(msg) = resp {
-            self.ctx.metrics.record_error_resp(msg);
+            let kind = crate::common::ErrorStatKind::from_resp_error(msg);
+            self.ctx.metrics.record_error_kind(kind);
+            let cmd_name = crate::common::all_commands()
+                .get(cmd_id as usize)
+                .map_or("unknown", |m| m.name);
+            self.ctx
+                .slowlog
+                .maybe_log_error(kind.as_str(), cmd_name, msg, client_addr);
             true
         } else {
             false
@@ -336,7 +368,8 @@ impl Dispatcher {
         started: Instant,
     ) {
         let elapsed_us = started.elapsed().as_micros() as u64;
-        self.record_resp_metrics(meta.id, resp, elapsed_us);
+        let client_addr = conn.peer_addr.as_deref().unwrap_or("");
+        self.record_resp_metrics(meta.id, resp, elapsed_us, client_addr);
         if let Some(args) = slow_args {
             self.ctx.slowlog.maybe_record(
                 meta.name,
@@ -460,7 +493,7 @@ impl Dispatcher {
             Ok(DispatchOutcome::Close(resp)) => encode(&resp, ver, write_buf),
             Err(err) => {
                 let msg = err.to_resp_error();
-                self.record_err_metrics(Some(cmd_id), &msg, started.elapsed().as_micros() as u64);
+                self.record_err_metrics(Some(cmd_id), &msg, started.elapsed().as_micros() as u64, "");
                 encode(&RespValue::Error(msg), ver, write_buf);
             }
         }
@@ -480,12 +513,12 @@ impl Dispatcher {
                 for (res, &cmd_id) in results.into_iter().zip(cmd_ids) {
                     match res {
                         Ok(resp) => {
-                            self.record_resp_metrics(cmd_id, &resp, per_cmd_us);
+                            self.record_resp_metrics(cmd_id, &resp, per_cmd_us, "");
                             encode(&resp, ver, write_buf);
                         }
                         Err(err) => {
                             let msg = err.to_resp_error();
-                            self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us);
+                            self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us, "");
                             encode(&RespValue::Error(msg), ver, write_buf);
                         }
                     }
@@ -495,7 +528,7 @@ impl Dispatcher {
                 let msg = err.to_resp_error();
                 let resp = RespValue::Error(msg.clone());
                 for &cmd_id in cmd_ids {
-                    self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us);
+                    self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us, "");
                     encode(&resp, ver, write_buf);
                 }
             }
