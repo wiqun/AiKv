@@ -66,6 +66,7 @@ class BlackboxConfig:
     cleanup: bool = True
     managed: str | None = None
     binary: Path | None = None
+    metrics_port: int | None = None
 
     @classmethod
     def from_env(cls) -> BlackboxConfig:
@@ -87,6 +88,10 @@ class BlackboxConfig:
         if db < 0:
             raise ValueError(f"无效的 BLACKBOX_DB={db}")
         bin_raw = os.getenv("BLACKBOX_BIN", "").strip()
+        metrics_port_raw = os.getenv("BLACKBOX_METRICS_PORT", "").strip()
+        metrics_port = int(metrics_port_raw) if metrics_port_raw else None
+        if metrics_port is not None and (metrics_port <= 0 or metrics_port > 65535):
+            raise ValueError(f"无效的 BLACKBOX_METRICS_PORT={metrics_port}")
         return cls(
             host=os.getenv("BLACKBOX_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=port,
@@ -100,4 +105,5 @@ class BlackboxConfig:
             cleanup=_parse_bool(os.getenv("BLACKBOX_CLEANUP"), default=True),
             managed=managed_raw or None,
             binary=Path(bin_raw).expanduser() if bin_raw else None,
+            metrics_port=metrics_port,
         )

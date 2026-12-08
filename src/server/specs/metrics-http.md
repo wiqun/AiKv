@@ -1,0 +1,110 @@
+# server: HTTP `/metrics` 与慢日志 JSON 观测规约
+
+> 定义 `AiKv` 进程内只读 HTTP `/metrics` (Prometheus/OpenMetrics 文本格式), `/healthz` 健康检查端点与 `SlowLog` 结构化 JSON 输出契约, 对应测试见 [metrics-http-test.md](./metrics-http-test.md).
+
+```mermaid
+flowchart LR
+    HTTP["GET /metrics 或 /healthz"] --> Handler["metrics_http 轻量异步响应层"]
+    Handler -->|"GET /healthz"| OK["200 OK ok"]
+    Handler -->|"GET /metrics"| Snap["无锁读取 ServerMetrics + DataDB + /proc"]
+    Snap --> Render["渲染 aikv_* 与 aidb_* Prometheus 文本"]
+    Slow["SlowLog::maybe_record"] -->|"命中阈值"| Stderr["stderr 输出 aikv_slowlog JSON 行"]
+```
+
+---
+
+## 1. 端点与配置边界
+
+- **启用方式**: 通过 `server.metrics_bind` 或 CLI `--metrics-bind <ADDR>` 启用 (默认 `None` 关闭).
+- **路由行为**:
+  - `GET /metrics`: 返回 `200 OK`, `Content-Type: text/plain; version=0.0.4; charset=utf-8`.
+  - `GET /healthz`: 返回 `200 OK`, 响应体 `ok\n`.
+  - 其他路径或方法: 返回 `404 Not Found`.
+- **反压隔离**: 仅在收到抓包请求时按需格式化只读快照, 不引入外部遥测 SDK, 对命令热路径零阻塞.
+
+---
+
+## 2. Histogram 桶边界与查询口径
+
+`aikv_cmd_duration_us`, `aidb_db_op_duration_us`, `aidb_write_stall_duration_us` 均基于 `aidb::common::statistics::HISTOGRAM_BOUNDS_US` 导出标准 Prometheus `histogram` (`*_bucket`, `*_sum`, `*_count`):
+- 15 个指数上界 (单位 us): `1`, `4`, `16`, `64`, `256`, `1000`, `4000`, `16000`, `64000`, `250000`, `1000000`, `4000000`, `16000000`, `64000000`, `256000000`, 外加 `+Inf`.
+- 命令侧仅导出 `calls > 0` 的 `cmd`, 控制时间线基数.
+- 推荐 1 分钟滑动窗口 P99 查询: `histogram_quantile(0.99, sum by (container_name, cmd, le) (rate(aikv_cmd_duration_us_bucket[1m])))`.
+
+---
+
+## 3. 全量指标参考字典
+
+### 3.1 服务, 连接, 流量与命令 (`aikv_*`)
+
+| 指标名 | TYPE | 标签 | 单位/语义 | 对应 `INFO` 字段 |
+| :--- | :--- | :--- | :--- | :--- |
+| `aikv_uptime_seconds` | gauge | — | 秒, 进程运行时长 | `uptime_in_seconds` |
+| `aikv_cluster_enabled` | gauge | — | `0/1`, 是否启用集群 | `cluster_enabled` |
+| `aikv_process_cpu_seconds_total` | counter | `mode="sys\|user"` | 秒, 进程 CPU 累计耗时 | `used_cpu_{sys,user}` |
+| `aikv_connected_clients` | gauge | — | 当前活跃客户端连接数 | `connected_clients` |
+| `aikv_connections_received_total` | counter | — | 累计接收连接数 | `total_connections_received` |
+| `aikv_connections_rejected_total` | counter | — | 累计拒绝连接数 | `rejected_connections` |
+| `aikv_memory_rss_bytes` | gauge | — | bytes, 进程 RSS | `used_memory_rss` |
+| `aikv_memory_lua_bytes` | gauge | — | bytes, Lua VM 内存 | `used_memory_lua` |
+| `aikv_cached_scripts` | gauge | — | 当前缓存 Lua 脚本数 | `number_of_cached_scripts` |
+| `aikv_commands_processed_total` | counter | — | 累计执行命令总数 | `total_commands_processed` |
+| `aikv_instantaneous_ops_per_sec` | gauge | — | ops/s, 200ms 窗口 OPS | `instantaneous_ops_per_sec` |
+| `aikv_net_input_bytes_total` | counter | — | bytes, RESP 读入总字节 | `total_net_input_bytes` |
+| `aikv_net_output_bytes_total` | counter | — | bytes, RESP 写出总字节 | `total_net_output_bytes` |
+| `aikv_keyspace_hits_total` / `misses_total` | counter | — | 点查命中与未命中次数 | `keyspace_{hits,misses}` |
+| `aikv_eval_cache_hits_total` / `misses_total` | counter | — | `EVALSHA` 命中与 `NOSCRIPT` 次数 | `eval_cache_{hits,misses}` |
+| `aikv_redirect_total` | counter | `type="moved\|ask"` | 集群重定向次数 | `redirect_{moved,ask}` |
+| `aikv_cross_slot_rejects_total` | counter | — | 跨槽拒绝次数 | `cross_slot_rejects` |
+| `aikv_slowlog_entries` | gauge | — | SlowLog 环形缓冲当前条数 | — |
+| `aikv_cmd_calls_total` / `failed_calls_total` | counter | `cmd` | 按命令调用与失败次数 | `cmdstat_<cmd>` |
+| `aikv_cmd_duration_us` | histogram | `cmd` | us, 按命令耗时分布 | — |
+| `aikv_error_replies_total` | counter | `kind` | 按 13 类 RESP 错误前缀计数 | `errorstat_<CODE>` |
+
+### 3.2 `AiDb` 存储引擎 (`aidb_*`)
+
+| 指标名 | TYPE | 标签 | 单位/语义 |
+| :--- | :--- | :--- | :--- |
+| `aidb_logical_write_bytes_total` | counter | — | bytes, 逻辑写入字节 |
+| `aidb_wal_written_bytes_total` | counter | — | bytes, WAL 写入字节 |
+| `aidb_flush_written_bytes_total` | counter | — | bytes, Flush 落盘字节 |
+| `aidb_compaction_{written,read}_bytes_total` | counter | — | bytes, Compaction 读写字节 |
+| `aidb_block_cache_usage_bytes` | gauge | — | bytes, BlockCache 当前占用 |
+| `aidb_block_cache_{hits,misses,evictions}_total` | counter | — | BlockCache 总命中, 未命中与淘汰 |
+| `aidb_block_cache_{high_pri,data}_{hits,misses}_total` | counter | — | Index/Filter (`high_pri`) 与 Data 块命中统计 |
+| `aidb_table_cache_{hits,misses}_total` | counter | — | TableCache 命中与未命中 |
+| `aidb_table_cache_entries` | gauge | — | TableCache 当前缓存 SST Reader 数 |
+| `aidb_bloom_{useful,false_positive}_total` | counter | — | Bloom Filter 有效过滤与假阳性次数 |
+| `aidb_write_buffer_manager_used_bytes` | gauge | — | bytes, WriteBufferManager 已用字节 |
+| `aidb_memtable_bytes` | gauge | `kind="all\|active"` | bytes, 全部/活跃 MemTable 字节 |
+| `aidb_immutable_memtables` | gauge | — | 等待 Flush 的 Immutable MemTable 个数 |
+| `aidb_running_{flushes,compactions}` | gauge | — | 当前并发运行中的 Flush/Compaction 任务数 |
+| `aidb_{flushes,compactions}_total` | counter | — | 累计完成的 Flush/Compaction 次数 |
+| `aidb_{tombstone_compactions,periodic_compactions,trivial_moves}_total` | counter | — | 墓碑压实, 周期压实与零拷贝升级次数 |
+| `aidb_background_errors` / `aidb_snapshots` | gauge | — | 后台致命错误 (`0/1`) 与活跃 Snapshot 数 |
+| `aidb_write_stall_count_total` / `duration_us` | counter / histogram | `kind` | 4 类写停顿次数与耗时分布 |
+| `aidb_write_stall_delayed_bytes_total` / `no_slowdown_rejects_total` | counter | — | 令牌桶限速写入字节与 `no_slowdown` 拒绝次数 |
+| `aidb_db_op_count_total` / `duration_us` | counter / histogram | `op` | 9 类底层 `DbOp` 次数与耗时分布 |
+| `aidb_cf_{sst_bytes,pending_compaction_bytes,estimate_keys}` | gauge | `cf` | 按 CF 统计的 SST 体积, 待压实字节与估算键数 |
+| `aidb_cf_level_files` | gauge | `cf`, `level` | 按 CF 与层级 (`L0`..`L6`) 统计的 SST 文件数 |
+
+### 3.3 集群与 `RaftLogDB` (仅集群模式输出)
+
+| 指标名 | TYPE | 标签 | 语义 |
+| :--- | :--- | :--- | :--- |
+| `aikv_cluster_route_version` | gauge | — | 集群路由版本号 |
+| `aikv_cluster_meta_raft_is_leader` | gauge | — | `MetaRaft` 是否为 Leader (`0/1`) |
+| `aikv_cluster_groups` | gauge | `role="total\|leader\|follower"` | MultiRaft Group 总数与角色分布 |
+| `aikv_cluster_migration_active` | gauge | — | 是否存在活跃槽迁移 (`0/1`) |
+| `aikv_cluster_pending_membership_changes` | gauge | — | 待处理成员变更数 |
+| `aikv_cluster_batcher_{flushes,entries}_total` | counter | — | Raft AppendBatcher 刷批次数与条目数 |
+| `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | `RaftLogDB` 存储与内存占用 |
+| `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
+
+---
+
+## 4. `SlowLog` 结构化 JSON 输出契约
+
+`SlowLog::maybe_record` 命中阈值时向 `stderr` 输出单行 JSON:
+- 固定字段: `event` (`"aikv_slowlog"`), `instance`, `id`, `timestamp`, `duration_us`, `cmd`, `argc`, `argv`, `client_addr`, `client_name`.
+- `instance` 优先级: 环境变量 `AIKV_INSTANCE` (非空) -> 集群模式 `node-<node_id>-<bind>` -> 单机 `<bind>`.

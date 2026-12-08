@@ -379,6 +379,16 @@ fn build_dispatcher(
         cfg.server.script_worker_threads,
         Some(Arc::clone(metrics)),
     )?);
+    let slowlog_instance = std::env::var("AIKV_INSTANCE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg.cluster.enabled {
+                format!("node-{}-{}", cfg.cluster.node_id, cfg.server.bind)
+            } else {
+                cfg.server.bind.clone()
+            }
+        });
     Ok(Dispatcher::new(ServerContext {
         config: Arc::new(cfg.clone()),
         engine,
@@ -388,9 +398,10 @@ fn build_dispatcher(
         pubsub,
         metrics: Arc::clone(metrics),
         runtime: Arc::clone(runtime),
-        slowlog: Arc::new(SlowLog::new(
+        slowlog: Arc::new(SlowLog::with_instance(
             cfg.server.slowlog_log_slower_than,
             cfg.server.slowlog_max_len,
+            slowlog_instance,
         )),
         shutdown_tx,
     }))
