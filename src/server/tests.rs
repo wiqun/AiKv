@@ -376,7 +376,7 @@ async fn srv_info_01_default_all_13_sections_and_filtering() {
         assert!(!def_txt.contains(omitted), "unexpected section {omitted}");
     }
     assert!(def_txt.contains("\r\n\r\n# Clients\r\n"));
-    assert!(def_txt.contains("redis_version:8.8.4\r\n"));
+    assert!(def_txt.contains("redis_version:8.12.0\r\n"));
     assert!(def_txt.contains("aikv_version:"));
     assert!(def_txt.contains("redis_mode:standalone\r\n"));
     assert!(def_txt.contains("role:master\r\nconnected_slaves:0\r\n"));

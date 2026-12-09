@@ -12,7 +12,7 @@ use crate::server::info::sys::{
     read_total_system_memory_bytes,
 };
 
-const REDIS_COMPAT_VERSION: &str = "8.8.4";
+const REDIS_COMPAT_VERSION: &str = "8.12.0";
 
 pub(super) fn write_server_section(out: &mut String, ctx: &ServerContext) {
     let mode = if ctx.config.cluster.enabled && ctx.backend.is_cluster_enabled() {
