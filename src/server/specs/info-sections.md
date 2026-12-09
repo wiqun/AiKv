@@ -302,6 +302,7 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
   - `db_op_merge`: Merge 算子写入 (`DB::merge`)
   - `db_op_write_batch`: 原子写批 (`DB::write`)
   - `db_op_snapshot`: 创建只读快照 (`DB::snapshot`)
+  - `db_op_iter`: 创建范围迭代器 (`DB::iter` / `DB::iter_cf`)
 
 ### 13.6 `RaftLogDB` 明细 (仅集群模式输出)
 
