@@ -43,7 +43,7 @@ fi
 exec /usr/local/bin/aikv "$@"
 EOF
 RUN chmod 755 /usr/local/bin/docker-entrypoint /usr/local/bin/aikv
-ENV MALLOC_CONF="dirty_decay_ms:500,muzzy_decay_ms:500,background_thread:true"
+ENV _RJEM_MALLOC_CONF="thp:never,narenas:4,dirty_decay_ms:500,muzzy_decay_ms:0,background_thread:true"
 EXPOSE 6379 16379
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]
 HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=12 \
