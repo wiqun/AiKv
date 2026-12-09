@@ -84,7 +84,7 @@ flowchart LR
 | `aidb_background_errors` / `aidb_snapshots` | gauge | — | 后台致命错误 (`0/1`) 与活跃 Snapshot 数 |
 | `aidb_write_stall_count_total` / `duration_us` | counter / histogram | `kind` | 4 类写停顿次数与耗时分布 |
 | `aidb_write_stall_delayed_bytes_total` / `no_slowdown_rejects_total` | counter | — | 令牌桶限速写入字节与 `no_slowdown` 拒绝次数 |
-| `aidb_db_op_count_total` / `duration_us` | counter / histogram | `op` | 9 类底层 `DbOp` 次数与耗时分布 |
+| `aidb_db_op_count_total` / `duration_us` | counter / histogram | `op` | 10 类底层 `DbOp` 次数与耗时分布 |
 | `aidb_cf_{sst_bytes,pending_compaction_bytes,estimate_keys}` | gauge | `cf` | 按 CF 统计的 SST 体积, 待压实字节与估算键数 |
 | `aidb_cf_level_files` | gauge | `cf`, `level` | 按 CF 与层级 (`L0`..`L6`) 统计的 SST 文件数 |
 

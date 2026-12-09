@@ -385,7 +385,7 @@ fn write_aidb_stalls_and_ops(out: &mut String, ctx: &ServerContext) {
         st.write_stall_delayed_bytes, st.write_stall_no_slowdown_rejects,
     );
 
-    const DB_OPS: [(DbOp, &str); 9] = [
+    const DB_OPS: [(DbOp, &str); 10] = [
         (DbOp::Get, "get"),
         (DbOp::MultiGet, "multi_get"),
         (DbOp::KeyExists, "key_exists"),
@@ -395,6 +395,7 @@ fn write_aidb_stalls_and_ops(out: &mut String, ctx: &ServerContext) {
         (DbOp::Merge, "merge"),
         (DbOp::WriteBatch, "write_batch"),
         (DbOp::Snapshot, "snapshot"),
+        (DbOp::Iter, "iter"),
     ];
     let _ = write!(
         out,

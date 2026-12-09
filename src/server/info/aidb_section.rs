@@ -168,8 +168,8 @@ fn write_write_stalls(out: &mut String, counts: &[u64; 4], durs: &[HistogramSnap
     }
 }
 
-fn write_db_ops(out: &mut String, counts: &[u64; 9], durs: &[HistogramSnapshot; 9]) {
-    const DB_OPS: [(DbOp, &str); 9] = [
+fn write_db_ops(out: &mut String, counts: &[u64; 10], durs: &[HistogramSnapshot; 10]) {
+    const DB_OPS: [(DbOp, &str); 10] = [
         (DbOp::Get, "get"),
         (DbOp::MultiGet, "multi_get"),
         (DbOp::KeyExists, "key_exists"),
@@ -179,6 +179,7 @@ fn write_db_ops(out: &mut String, counts: &[u64; 9], durs: &[HistogramSnapshot; 
         (DbOp::Merge, "merge"),
         (DbOp::WriteBatch, "write_batch"),
         (DbOp::Snapshot, "snapshot"),
+        (DbOp::Iter, "iter"),
     ];
     for (op, name) in DB_OPS {
         let idx = op as usize;
