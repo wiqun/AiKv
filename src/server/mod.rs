@@ -38,6 +38,8 @@ mod worker;
 mod tests;
 #[cfg(test)]
 mod tests_cluster;
+#[cfg(test)]
+mod tests_cluster_migration;
 
 use backend::{ExecutionBackend, StandaloneBackend};
 use cluster_backend::ClusterBackend;

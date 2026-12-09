@@ -264,6 +264,8 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
 | :--- | :--- | :--- | :--- |
 | `logical_write_bytes` | counter (bytes) | 业务写入引擎的逻辑键值总字节数 | 计算写放大分母 |
 | `wal_written_bytes` | counter (bytes) | WAL 顺序写入总字节数 | 开启 WAL 时 `>= logical_write_bytes` |
+| `wal_bytes` | gauge (bytes) | 当前存活 WAL 文件总字节数 (含活跃与归档 WAL) | `use_wal = false` 时为 `0` |
+| `wal_files` | gauge | 当前存活 WAL 文件个数 (含活跃与归档 WAL) | `use_wal = false` 时为 `0` |
 | `flush_written_bytes` | counter (bytes) | MemTable Flush 写入 L0 SST 的总字节数 | — |
 | `compaction_read_bytes` | counter (bytes) | Compaction 阶段从 SST 读取的总字节数 | — |
 | `compaction_written_bytes` | counter (bytes) | Compaction 阶段写出新 SST 的总字节数 | — |
@@ -314,4 +316,6 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
 | `raft_log_block_cache_usage` | gauge (bytes) | `RaftLogDB` `BlockCache` 当前占用字节数 | — |
 | `raft_log_write_buffer_used_bytes` | gauge (bytes) | `RaftLogDB` `WriteBufferManager` 已用字节数 | — |
 | `raft_log_wal_written_bytes` | counter (bytes) | `RaftLogDB` WAL 累计写入字节数 | — |
+| `raft_log_wal_bytes` | gauge (bytes) | `RaftLogDB` 当前存活 WAL 总字节数 | — |
+| `raft_log_wal_files` | gauge | `RaftLogDB` 当前存活 WAL 文件个数 | — |
 | `raft_log_write_stall_count` | counter | `RaftLogDB` 累计触发的 Write Stall 次数 | — |
