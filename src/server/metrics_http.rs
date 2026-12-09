@@ -563,7 +563,9 @@ mod tests {
         assert!(metrics.contains("aikv_cmd_duration_us_count{cmd=\"set\"} 1"));
         assert!(metrics.contains("aikv_cmd_duration_us_sum{cmd=\"set\"}"));
         assert!(metrics.contains("aidb_db_op_duration_us_bucket{op=\"put\",le=\"+Inf\"}"));
-        assert!(metrics.contains("aidb_write_stall_duration_us_bucket{kind=\"memtable\",le=\"+Inf\"}"));
+        assert!(
+            metrics.contains("aidb_write_stall_duration_us_bucket{kind=\"memtable\",le=\"+Inf\"}")
+        );
         assert!(metrics.contains("aidb_logical_write_bytes_total"));
         assert!(metrics.contains("aidb_block_cache_hits_total"));
         assert!(metrics.contains("aikv_process_cpu_seconds_total{mode=\"sys\"}"));
@@ -659,9 +661,20 @@ mod tests {
         assert!(get_u64(prom, "aidb_flushes_total") >= 1);
         assert!(get_u64(prom, "aidb_flush_written_bytes_total") > 0);
         assert!(get_u64(prom, "aidb_logical_write_bytes_total") > 0);
-        assert!(get_u64(prom, "aidb_wal_written_bytes_total") >= get_u64(prom, "aidb_logical_write_bytes_total"));
-        assert!(get_u64(prom, "aidb_block_cache_hits_total") + get_u64(prom, "aidb_block_cache_misses_total") > 0);
-        assert!(get_u64(prom, "aidb_table_cache_hits_total") + get_u64(prom, "aidb_table_cache_misses_total") > 0);
+        assert!(
+            get_u64(prom, "aidb_wal_written_bytes_total")
+                >= get_u64(prom, "aidb_logical_write_bytes_total")
+        );
+        assert!(
+            get_u64(prom, "aidb_block_cache_hits_total")
+                + get_u64(prom, "aidb_block_cache_misses_total")
+                > 0
+        );
+        assert!(
+            get_u64(prom, "aidb_table_cache_hits_total")
+                + get_u64(prom, "aidb_table_cache_misses_total")
+                > 0
+        );
         assert!(get_u64(prom, "aidb_table_cache_entries") >= 1);
         assert!(get_u64(prom, "aidb_bloom_useful_total") > 0);
         assert!(
@@ -672,19 +685,27 @@ mod tests {
         assert!(get_u64(prom, "aikv_memory_rss_bytes") > 0);
         assert_eq!(
             get_u64(prom, "aidb_block_cache_hits_total"),
-            get_u64(prom, "aidb_block_cache_high_pri_hits_total") + get_u64(prom, "aidb_block_cache_data_hits_total")
+            get_u64(prom, "aidb_block_cache_high_pri_hits_total")
+                + get_u64(prom, "aidb_block_cache_data_hits_total")
         );
         assert_eq!(
             get_u64(prom, "aidb_block_cache_misses_total"),
-            get_u64(prom, "aidb_block_cache_high_pri_misses_total") + get_u64(prom, "aidb_block_cache_data_misses_total")
+            get_u64(prom, "aidb_block_cache_high_pri_misses_total")
+                + get_u64(prom, "aidb_block_cache_data_misses_total")
         );
         let mut prev = 0u64;
         for b in HISTOGRAM_BOUNDS_US {
-            let v = get_u64(prom, &format!("aikv_cmd_duration_us_bucket{{cmd=\"set\",le=\"{b}\"}}"));
+            let v = get_u64(
+                prom,
+                &format!("aikv_cmd_duration_us_bucket{{cmd=\"set\",le=\"{b}\"}}"),
+            );
             assert!(v >= prev);
             prev = v;
         }
-        assert_eq!(get_u64(prom, "aikv_cmd_duration_us_bucket{cmd=\"set\",le=\"+Inf\"}"), 60);
+        assert_eq!(
+            get_u64(prom, "aikv_cmd_duration_us_bucket{cmd=\"set\",le=\"+Inf\"}"),
+            60
+        );
     }
 
     #[tokio::test]
@@ -712,10 +733,19 @@ mod tests {
 
         assert_eq!(get_u64(&prom, "aikv_eval_cache_hits_total"), 3);
         assert_eq!(get_u64(&prom, "aikv_eval_cache_misses_total"), 1);
-        assert_eq!(get_u64(&prom, "aikv_error_replies_total{kind=\"WRONGTYPE\"}"), 1);
-        assert_eq!(get_u64(&prom, "aikv_error_replies_total{kind=\"NOSCRIPT\"}"), 1);
+        assert_eq!(
+            get_u64(&prom, "aikv_error_replies_total{kind=\"WRONGTYPE\"}"),
+            1
+        );
+        assert_eq!(
+            get_u64(&prom, "aikv_error_replies_total{kind=\"NOSCRIPT\"}"),
+            1
+        );
         assert_eq!(get_u64(&prom, "aikv_cmd_calls_total{cmd=\"set\"}"), 60);
-        assert_eq!(get_u64(&prom, "aikv_cmd_duration_us_count{cmd=\"set\"}"), 60);
+        assert_eq!(
+            get_u64(&prom, "aikv_cmd_duration_us_count{cmd=\"set\"}"),
+            60
+        );
         assert!(get_u64(&prom, "aikv_cmd_duration_us_sum{cmd=\"set\"}") > 0);
         // 120 次 GET 命中 + 1 次 HGET 命中键后报 WRONGTYPE
         assert_eq!(get_u64(&prom, "aikv_keyspace_hits_total"), 121);
@@ -741,7 +771,10 @@ mod tests {
             ("sst_bytes[default]", "aidb_cf_sst_bytes{cf=\"default\"}"),
             ("sst_bytes[subkey]", "aidb_cf_sst_bytes{cf=\"subkey\"}"),
         ] {
-            assert!(get_u64(&prom, pk) >= get_u64(&info, ik), "mismatch {ik} vs {pk}");
+            assert!(
+                get_u64(&prom, pk) >= get_u64(&info, ik),
+                "mismatch {ik} vs {pk}"
+            );
         }
         server.shutdown().await.expect("shutdown");
     }

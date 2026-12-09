@@ -1,5 +1,6 @@
 //! 纯 Safe Rust 进程与宿主机资源采样 (`/proc` + 环境元信息).
 
+#[cfg(target_os = "linux")]
 use std::fs;
 
 #[derive(Debug, Clone, Copy, Default)]

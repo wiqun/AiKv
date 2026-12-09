@@ -493,7 +493,12 @@ impl Dispatcher {
             Ok(DispatchOutcome::Close(resp)) => encode(&resp, ver, write_buf),
             Err(err) => {
                 let msg = err.to_resp_error();
-                self.record_err_metrics(Some(cmd_id), &msg, started.elapsed().as_micros() as u64, "");
+                self.record_err_metrics(
+                    Some(cmd_id),
+                    &msg,
+                    started.elapsed().as_micros() as u64,
+                    "",
+                );
                 encode(&RespValue::Error(msg), ver, write_buf);
             }
         }
