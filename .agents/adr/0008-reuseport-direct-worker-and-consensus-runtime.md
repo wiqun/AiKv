@@ -27,7 +27,7 @@ reason:
    - `LockManager` 为单机写路径提供 `parking_lot` 同步 `KeyLock` 与 `SlotLock::try_read()` 无 `.await` 快速通道 (遇写型 `Lua` 互斥时安全回退 `.await` `SlotLock::read`, 严格保持 `SlotLock -> 升序去重 KeyLock` 全序);
    - `StandaloneCoalescer` 在 `try_lock_single_sync` 成功且分片空闲时零入队直接原地执行, 仅在热键碰撞时入队合批.
 3. **`tikv-jemallocator` 与存储配置治理 (取代 ADR-0007)**:
-   - 启用全 Safe Rust `tikv-jemallocator` 配合 `MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:1000,background_thread:true"` 控制 `2G` 容器 RSS 回收;
+   - 启用全 Safe Rust `tikv-jemallocator` (`_rjem_` 前缀构建) 配合 `_RJEM_MALLOC_CONF="thp:never,narenas:4,dirty_decay_ms:500,muzzy_decay_ms:0,background_thread:true"` 控制 `2C / 2G` 容器 RSS 回收并免疫宿主机 THP 膨胀;
    - 默认调整为 `L0/L1` 无压缩 + `L2+` `LZ4`, `SubkeyCF` `block_size = 16 KiB`, `max_write_buffer_number = 6`, `meta_cf_write_buffer_bytes = 64 MiB`.
 
 ## 3. 否决的备选方案
