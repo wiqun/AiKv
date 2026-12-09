@@ -13,13 +13,13 @@ reason:
 ## 1. 问题与背景
 
 此前 `AiKv` 的 `INFO` 仅输出 8 个简化分段, 存在以下结构性偏差:
-- 缺少 `Persistence`, `Replication`, `CPU`, `Commandstats`, `Latencystats`, `Errorstats` 等 Redis `8.8.4` / Kvrocks `2.17.0` 标准分段, `total_connections_received` 错放于 `# Clients`;
+- 缺少 `Persistence`, `Replication`, `CPU`, `Commandstats`, `Latencystats`, `Errorstats` 等 Redis `8.12.0` / Kvrocks `2.17.0` 标准分段, `total_connections_received` 错放于 `# Clients`;
 - 命令耗时停留在 6 类粗粒度 `# Latency`, 缺乏按命令粒度的计数, 失败率与分位延迟, 也无网络吞吐与 `keyspace_hits`/`keyspace_misses`;
 - 原 `# Storage` 仅暴露 `Statistics` 计数器与总缓存用量, 无法观测 `AiDb` 各 `ColumnFamily` 层级文件分布, 活跃/冻结 `MemTable` 与 `RaftLogDB` 状态.
 
 ## 2. 最终决策
 
-1. **12 标准分段 + `# AiDb` 专属分段**: 对齐 Redis `8.8.4` 与 Kvrocks `2.17.0` 建立 `Server`, `Clients`, `Memory`, `Persistence`, `Stats`, `Replication`, `CPU`, `Commandstats`, `Latencystats`, `Errorstats`, `Cluster`, `Keyspace` 12 个标准分段, 并将底层存储指标统一收敛至 `# AiDb` (对标 Kvrocks `# RocksDB`), 不另设 `# AiKv` 杂项分段; `AiKv` 特有字段按语义归入 `# Server`, `# Stats` 与 `# Cluster`.
+1. **12 标准分段 + `# AiDb` 专属分段**: 对齐 Redis `8.12.0` 与 Kvrocks `2.17.0` 建立 `Server`, `Clients`, `Memory`, `Persistence`, `Stats`, `Replication`, `CPU`, `Commandstats`, `Latencystats`, `Errorstats`, `Cluster`, `Keyspace` 12 个标准分段, 并将底层存储指标统一收敛至 `# AiDb` (对标 Kvrocks `# RocksDB`), 不另设 `# AiKv` 杂项分段; `AiKv` 特有字段按语义归入 `# Server`, `# Stats` 与 `# Cluster`.
 2. **`default` 与 `all` 分级输出**: `INFO` (无参) 与 `INFO default` 输出 11 个核心分段 (保留 `# AiDb` 默认可见, 省略随命令数膨胀的 `Commandstats` 与 `Latencystats`), `INFO all` / `INFO everything` 输出全量 13 分段, 分段间统一以 `\r\n\r\n` 空行分隔.
 3. **领域口径诚实原则**:
    - `# Replication` 输出 `role:master` 与 `connected_slaves:0` 保障生态探针兼容, MultiRaft 组角色与迁槽摘要置于 `# Cluster`, 集群 `RaftLogDB` 7 项精简指标置于 `# AiDb`;

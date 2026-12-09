@@ -1,6 +1,6 @@
 # server: `INFO` 输出分段与逐字段参考手册
 
-> 对齐 Redis `8.8.4` 与 Apache Kvrocks `2.17.0` 编写, 引擎底层指标收敛于 `# AiDb`.
+> 对齐 Redis `8.12.0` 与 Apache Kvrocks `2.17.0` 编写, 引擎底层指标收敛于 `# AiDb`.
 > `INFO [section ...]` 支持按分段名过滤 (大小写不敏感), 分段间以 `\r\n\r\n` 空行分隔; 无参数或 `default` 返回 11 个核心分段 (含 `# AiDb`, 省略 `Commandstats` 与 `Latencystats`); `all` / `everything` 返回全量 13 分段; 未识别分段将被忽略. 对应白盒与黑盒验收见 [info-sections-test.md](./info-sections-test.md).
 
 ```mermaid
@@ -41,7 +41,7 @@ flowchart LR
 ```text
 # Server
 aikv_version:2.0.0-rc.1
-redis_version:8.8.4
+redis_version:8.12.0
 aidb_version:2.0.0-rc.1
 aikv_git_sha1:abc1234
 redis_mode:standalone
@@ -63,7 +63,7 @@ config_file:/etc/aikv/aikv.toml
 | 字段名 | 类型/单位 | 精确语义与计算口径 | 备注 |
 | :--- | :--- | :--- | :--- |
 | `aikv_version` | string | `AiKv` 编译期 Crate 版本 (`CARGO_PKG_VERSION`) | — |
-| `redis_version` | string | 兼容声明版本, 固定 `8.8.4` | Redis 生态探针兼容 |
+| `redis_version` | string | 兼容声明版本, 固定 `8.12.0` | Redis 生态探针兼容 |
 | `aidb_version` | string | 底层 `aidb::VERSION` | — |
 | `aikv_git_sha1` | string | 构建期注入的 Git 提交哈希 (`AIKV_GIT_SHA1`) | — |
 | `redis_mode` / `aikv_mode` | enum | `standalone` 或 `cluster` | 取决于集群配置与后端 |

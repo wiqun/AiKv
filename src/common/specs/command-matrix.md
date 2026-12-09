@@ -1,6 +1,6 @@
 # common: 命令支持矩阵与三引擎对比规约
 
-> 对照基准: `Kvrocks` 以 `v2.17.0` 为准, `Redis` 以 `8.8.4` 核心命令集为准 (不含 Redis Stack 模块).
+> 对照基准: `Kvrocks` 以 `v2.17.0` 为准, `Redis` 以 `8.12.0` 核心命令集为准 (不含 Redis Stack 模块).
 > 表中 `✓` 表示支持或语义一致, `✗` 表示不支持; 存在差异时在「语义」列直接说明区别. 对应白盒测试见 [command-matrix-test.md](./command-matrix-test.md).
 
 ```mermaid
@@ -16,7 +16,7 @@ flowchart LR
 
 ## 1. String (19 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `GET` | ✓ | ✓ | ✓ | ✓ |
 | `SET` | ✓ | ✓ | ✓ | ✓ (支持 `EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`/`KEEPTTL`/`GET`) |
@@ -40,7 +40,7 @@ flowchart LR
 
 ## 2. Bitmap (7 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `SETBIT` | ✓ | ✓ | ✓ | ✓ |
 | `GETBIT` | ✓ | ✓ | ✓ | ✓ |
@@ -52,7 +52,7 @@ flowchart LR
 
 ## 3. Hash (13 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `HSET` | ✓ | ✓ | ✓ | ✓ |
 | `HMSET` | ✓ | ✓ | ✓ | ✓ |
@@ -70,7 +70,7 @@ flowchart LR
 
 ## 4. List (13 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `LPUSH` | ✓ | ✓ | ✓ | ✓ |
 | `LPUSHX` | ✓ | ✓ | ✓ | ✓ |
@@ -88,7 +88,7 @@ flowchart LR
 
 ## 5. Set (8 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `SADD` | ✓ | ✓ | ✓ | ✓ |
 | `SREM` | ✓ | ✓ | ✓ | ✓ |
@@ -101,7 +101,7 @@ flowchart LR
 
 ## 6. ZSet (21 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `ZADD` | ✓ | ✓ | ✓ | ✓ |
 | `ZREM` | ✓ | ✓ | ✓ | ✓ |
@@ -127,7 +127,7 @@ flowchart LR
 
 ## 7. Stream (5 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `XADD` | ✓ | ✓ | ✓ | ✓ (暂不支持 Consumer Group 消费组族命令) |
 | `XDEL` | ✓ | ✓ | ✓ | ✓ |
@@ -137,7 +137,7 @@ flowchart LR
 
 ## 8. JSON 与事务扩展 (13 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `JSON.GET` | ✓ | ✓ | ✗ | Redis 核心无 (需 RedisJSON 模块); AiKv 与 Kvrocks 均支持 JSONPath 读取 |
 | `JSON.MGET` | ✓ | ✓ | ✗ | 同上 (集群下要求全部键同 Slot) |
@@ -155,7 +155,7 @@ flowchart LR
 
 ## 9. Key (13 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `DEL` | ✓ | ✓ | ✓ | ✓ (AiKv 对集合按版本代际 O(1) 逻辑删除, 后台 Compaction 清理) |
 | `UNLINK` | ✓ | ✓ | ✓ | ✓ (AiKv 与 `DEL` 均采用 O(1) 元数据删除, 行为一致) |
@@ -173,7 +173,7 @@ flowchart LR
 
 ## 10. Script (5 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `EVAL` | ✓ | ✓ | ✓ | AiKv 与 Redis 使用标准 Lua 5.1; Kvrocks 使用 LuaJIT |
 | `EVALSHA` | ✓ | ✓ | ✓ | 同上 |
@@ -183,7 +183,7 @@ flowchart LR
 
 ## 11. PubSub (3 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `PUBLISH` | ✓ | ✓ | ✓ | ✓ (AiKv 集群下跨节点广播) |
 | `SUBSCRIBE` | ✓ | ✓ | ✓ | ✓ |
@@ -191,7 +191,7 @@ flowchart LR
 
 ## 12. Server (19 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `PING` | ✓ | ✓ | ✓ | ✓ |
 | `ECHO` | ✓ | ✓ | ✓ | ✓ |
@@ -215,7 +215,7 @@ flowchart LR
 
 ## 13. Cluster (4 条)
 
-| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 语义 |
+| 命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 语义 |
 | :--- | :---: | :---: | :---: | :--- |
 | `CLUSTER` | ✓ | ✓ | ✓ | AiKv 基于 MultiRaft, 支持 `INFO`/`SLOTS`/`NODES`/`SHARDS`/`MYID`/`KEYSLOT`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT`/`MIGRATE`/`MIGRATION`/`SETSLOT`/`ADDNODE`/`DELNODE`/`REBALANCE`/`HELP`; 不使用 `CLUSTER MEET`/`ADDSLOTS` |
 | `READONLY` | ✓ | ✓ | ✓ | ✓ |
@@ -226,7 +226,7 @@ flowchart LR
 
 ## 14. Kvrocks / Redis 常见但 AiKv 暂不支持的命令族
 
-| 命令族 / 代表命令 | AiKv | Kvrocks (2.17.0) | Redis (8.8.4) | 说明 / 替代方案 |
+| 命令族 / 代表命令 | AiKv | Kvrocks (2.17.0) | Redis (8.12.0) | 说明 / 替代方案 |
 | :--- | :---: | :---: | :---: | :--- |
 | `MULTI` / `EXEC` / `DISCARD` / `WATCH` | ✗ | ✓ | ✓ | AiKv 使用 `ATOM.EXEC` 或 `EVAL`/`EVALSHA` 实现同槽原子批 |
 | `BLPOP` / `BRPOP` / `BZPOPMIN` / `BZPOPMAX` | ✗ | ✓ | ✓ | 暂不支持阻塞式弹出命令 |
