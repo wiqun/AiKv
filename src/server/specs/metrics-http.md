@@ -67,6 +67,8 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `aidb_logical_write_bytes_total` | counter | — | bytes, 逻辑写入字节 |
 | `aidb_wal_written_bytes_total` | counter | — | bytes, WAL 写入字节 |
+| `aidb_wal_bytes` | gauge | — | bytes, 当前存活 WAL 总字节数 |
+| `aidb_wal_files` | gauge | — | 当前存活 WAL 文件个数 |
 | `aidb_flush_written_bytes_total` | counter | — | bytes, Flush 落盘字节 |
 | `aidb_compaction_{written,read}_bytes_total` | counter | — | bytes, Compaction 读写字节 |
 | `aidb_block_cache_usage_bytes` | gauge | — | bytes, BlockCache 当前占用 |
@@ -100,6 +102,7 @@ flowchart LR
 | `aikv_cluster_batcher_{flushes,entries}_total` | counter | — | Raft AppendBatcher 刷批次数与条目数 |
 | `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | `RaftLogDB` 存储与内存占用 |
 | `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
+| `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `RaftLogDB` 当前存活 WAL 字节数与文件个数 |
 
 ---
 

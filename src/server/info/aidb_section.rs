@@ -43,6 +43,8 @@ pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
          bloom_false_positive:{}\r\n\
          logical_write_bytes:{}\r\n\
          wal_written_bytes:{}\r\n\
+         wal_bytes:{}\r\n\
+         wal_files:{}\r\n\
          flush_written_bytes:{}\r\n\
          compaction_read_bytes:{}\r\n\
          compaction_written_bytes:{}\r\n\
@@ -76,6 +78,8 @@ pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
         st.bloom_false_positive,
         st.logical_write_bytes,
         st.wal_written_bytes,
+        sm.total_wal_bytes,
+        sm.wal_file_count,
         st.flush_written_bytes,
         st.compaction_read_bytes,
         st.compaction_written_bytes,
@@ -211,11 +215,15 @@ fn write_raft_log_metrics(out: &mut String, rl: &crate::cluster::RaftLogMetrics)
          raft_log_block_cache_usage:{}\r\n\
          raft_log_write_buffer_used_bytes:{}\r\n\
          raft_log_wal_written_bytes:{}\r\n\
+         raft_log_wal_bytes:{}\r\n\
+         raft_log_wal_files:{}\r\n\
          raft_log_write_stall_count:{}\r\n",
         rl.storage.total_sst_bytes,
         rl.block_cache_usage_bytes,
         rl.write_buffer_manager_used_bytes,
         rl.wal_written_bytes,
+        rl.storage.total_wal_bytes,
+        rl.storage.wal_file_count,
         rl.write_stall_count,
     );
 }

@@ -258,6 +258,10 @@ fn write_aidb_storage_metrics(out: &mut String, ctx: &ServerContext) {
          aidb_logical_write_bytes_total {}\n\
          # TYPE aidb_wal_written_bytes_total counter\n\
          aidb_wal_written_bytes_total {}\n\
+         # TYPE aidb_wal_bytes gauge\n\
+         aidb_wal_bytes {}\n\
+         # TYPE aidb_wal_files gauge\n\
+         aidb_wal_files {}\n\
          # TYPE aidb_flush_written_bytes_total counter\n\
          aidb_flush_written_bytes_total {}\n\
          # TYPE aidb_compaction_written_bytes_total counter\n\
@@ -317,6 +321,8 @@ fn write_aidb_storage_metrics(out: &mut String, ctx: &ServerContext) {
          aidb_snapshots {}\n",
         st.logical_write_bytes,
         st.wal_written_bytes,
+        sm.total_wal_bytes,
+        sm.wal_file_count,
         st.flush_written_bytes,
         st.compaction_written_bytes,
         st.compaction_read_bytes,
@@ -479,6 +485,10 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
              aidb_raft_log_write_buffer_used_bytes {}\n\
              # TYPE aidb_raft_log_wal_written_bytes_total counter\n\
              aidb_raft_log_wal_written_bytes_total {}\n\
+             # TYPE aidb_raft_log_wal_bytes gauge\n\
+             aidb_raft_log_wal_bytes {}\n\
+             # TYPE aidb_raft_log_wal_files gauge\n\
+             aidb_raft_log_wal_files {}\n\
              # TYPE aidb_raft_log_write_stall_count_total counter\n\
              aidb_raft_log_write_stall_count_total {}\n",
             summary.route_version,
@@ -493,6 +503,8 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
             summary.raft_log.block_cache_usage_bytes,
             summary.raft_log.write_buffer_manager_used_bytes,
             summary.raft_log.wal_written_bytes,
+            summary.raft_log.storage.total_wal_bytes,
+            summary.raft_log.storage.wal_file_count,
             summary.raft_log.write_stall_count,
         );
     }
@@ -575,6 +587,8 @@ mod tests {
         assert!(metrics.contains("aidb_tombstone_compactions_total"));
         assert!(metrics.contains("aidb_periodic_compactions_total"));
         assert!(metrics.contains("aidb_cf_sst_bytes{cf="));
+        assert!(metrics.contains("aidb_wal_bytes"));
+        assert!(metrics.contains("aidb_wal_files"));
 
         let missing = http_get(metrics_addr, "/nope");
         assert!(missing.starts_with("HTTP/1.1 404 Not Found"));
@@ -752,6 +766,7 @@ mod tests {
         assert_eq!(get_u64(&prom, "aikv_keyspace_misses_total"), 30);
 
         assert_storage_and_invariants(&prom);
+        assert!(get_u64(&prom, "aidb_wal_files") >= 1);
 
         for (ik, pk) in [
             ("total_commands_processed", "aikv_commands_processed_total"),
@@ -761,6 +776,8 @@ mod tests {
             ("eval_cache_misses", "aikv_eval_cache_misses_total"),
             ("logical_write_bytes", "aidb_logical_write_bytes_total"),
             ("wal_written_bytes", "aidb_wal_written_bytes_total"),
+            ("wal_bytes", "aidb_wal_bytes"),
+            ("wal_files", "aidb_wal_files"),
             ("flush_written_bytes", "aidb_flush_written_bytes_total"),
             ("block_cache_hits", "aidb_block_cache_hits_total"),
             ("block_cache_misses", "aidb_block_cache_misses_total"),
