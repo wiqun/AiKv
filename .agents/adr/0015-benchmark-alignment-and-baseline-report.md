@@ -2,7 +2,7 @@
 status: Superseded
 date: 2026-12-01
 components: [blackbox]
-related: [0002-unified-target-seam-and-observable-resilience]
+related: [0014-unified-target-seam-and-observable-resilience]
 supersedes:
 superseded_by: 0009-retire-local-benchmark-for-lab-campaign
 reason:

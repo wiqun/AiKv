@@ -2,7 +2,7 @@
 
 本目录存放与 `AiKv` 内部源码彻底解耦的外部协议黑盒测试套件, 仅通过公开的 `RESP2` / `RESP3` 网络协议 (`JSON.*`, `ATOM.EXEC`, `Lua`, `Streams`, `Pub/Sub` 与 `Cluster`), `TOML` 配置与外部可执行文件对系统进行验收.
 
-- **黑盒扩展**: 黑盒专属术语维护于 [GLOSSARY.md](./GLOSSARY.md) (仅单向增量补充仓根 [GLOSSARY.md](../../GLOSSARY.md)); 隔离与压测决策沉淀于 `adr/`.
+- **领域术语与决策**: 统一维护于仓根 [GLOSSARY.md](../../GLOSSARY.md) 与 `.agents/adr/`.
 
 ## 1. 层级递进与按需执行路由
 
@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **第 1 级** | 常规功能黑盒 | [functional/](./functional/README.md) | 在线安全执行; 涵盖核心契约 (`6` 条 `[FC]`) 与业务剧本 (`37` 条 `[FB]`) | `uv run --project .agents/tests pytest .agents/tests/functional/` |
 | **第 2 级** | 容错稳定性黑盒 | [resilience/](./resilience/README.md) | 危险运维, `SIGKILL` 切主, 并发迁槽, 在线扩缩容与热键/随机状态机 (`4` `[RF]` + `2` `[RS]`) | `uv run --project .agents/tests pytest .agents/tests/resilience/` |
-| **第 3 级** | 性能基准 | [benchmark/](./benchmark/README.md) | 已停用. 吞吐只认 `lab` 的 `CampaignSpec` | 见 `lab` 的 `bench --spec v3` |
+| **第 3 级** | 性能基准 | [benchmark/](./benchmark/README.md) | 纯协议自研 Python 六阶段性能压测, 支持单机/集群与 Grafana 联动 | `uv run --project .agents/tests python .agents/tests/benchmark/cli.py run --profile smoke` |
 
 ## 2. 环境变量配置
 

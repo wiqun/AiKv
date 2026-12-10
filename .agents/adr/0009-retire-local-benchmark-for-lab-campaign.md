@@ -1,10 +1,10 @@
 ---
-status: Accepted
+status: Superseded
 date: 2026-12-03
 components: [blackbox]
 related: []
 supersedes:
-superseded_by:
+superseded_by: 0016-aikv-python-benchmark-and-protocol-seam
 reason:
 ---
 

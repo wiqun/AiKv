@@ -1,0 +1,26 @@
+[[scenarios]]
+id = "set_p1"
+display_name = "[PG] SET 256B (P=1)"
+group = "generic"
+cmd_template = ["SET", "{prefix}:str:{id}", "$VAL_1K"]
+clients = 16
+workers = 2
+pipeline = 1
+duration_s = 1.5
+keyspace = 5000
+warmup_mode = "fixed"
+warmup_window_s = 0.5
+
+[[scenarios]]
+id = "get_p1"
+display_name = "[PG] GET 256B (P=1)"
+group = "generic"
+cmd_template = ["GET", "{prefix}:str:{id}"]
+clients = 16
+workers = 2
+pipeline = 1
+duration_s = 1.5
+keyspace = 5000
+seed_mode = "string"
+warmup_mode = "fixed"
+warmup_window_s = 0.5

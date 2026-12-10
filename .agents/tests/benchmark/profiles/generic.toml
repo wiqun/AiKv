@@ -1,0 +1,141 @@
+[[scenarios]]
+id = "set_1k_p1"
+display_name = "[PG] SET 1KB (P=1)"
+group = "generic"
+cmd_template = ["SET", "{prefix}:str:{id}", "$VAL_1K"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 50000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "get_1k_p1"
+display_name = "[PG] GET 1KB (P=1)"
+group = "generic"
+cmd_template = ["GET", "{prefix}:str:{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 50000
+seed_mode = "string"
+warmup_mode = "steady"
+warmup_window_s = 2.0
+max_warmup_s = 8.0
+
+[[scenarios]]
+id = "get_1k_p16"
+display_name = "[PG] GET 1KB (P=16)"
+group = "generic"
+cmd_template = ["GET", "{prefix}:str:{id}"]
+clients = 32
+workers = 4
+pipeline = 16
+duration_s = 5.0
+keyspace = 50000
+seed_mode = "string"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "hset_p1"
+display_name = "[PG] HSET (P=1)"
+group = "generic"
+cmd_template = ["HSET", "{prefix}:h:{id}", "f0", "$VAL_128"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 5000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "hget_p1"
+display_name = "[PG] HGET (P=1)"
+group = "generic"
+cmd_template = ["HGET", "{prefix}:h:{id}", "f0"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 5000
+seed_mode = "hash"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "zadd_p1"
+display_name = "[PG] ZADD (P=1)"
+group = "generic"
+cmd_template = ["ZADD", "{prefix}:z:{id}", "150", "m_{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 2000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "zrangebyscore_p1"
+display_name = "[PG] ZRANGEBYSCORE (P=1)"
+group = "generic"
+cmd_template = ["ZRANGEBYSCORE", "{prefix}:z:{id}", "100", "150", "WITHSCORES"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 2000
+seed_mode = "zset"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "del_p1"
+display_name = "[PG] DEL (P=1)"
+group = "generic"
+cmd_template = ["DEL", "{prefix}:del:{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 0.0
+requests = 30000
+keyspace = 50000
+seed_mode = "del"
+warmup_mode = "none"
+
+[[scenarios]]
+id = "mixed_rw_80_20"
+display_name = "[PG] 混合读写 80/20 (P=1)"
+group = "generic"
+cmd_template = ["SET", "{prefix}:str:{id}", "$VAL_1K"]
+mixed_read_template = ["GET", "{prefix}:str:{id}"]
+read_pct = 80
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 50000
+seed_mode = "string"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "mixed_rw_50_50"
+display_name = "[PG] 混合读写 50/50 (P=1)"
+group = "generic"
+cmd_template = ["SET", "{prefix}:str:{id}", "$VAL_1K"]
+mixed_read_template = ["GET", "{prefix}:str:{id}"]
+read_pct = 50
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 50000
+seed_mode = "string"
+warmup_mode = "fixed"
+warmup_window_s = 2.0

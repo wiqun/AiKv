@@ -1,0 +1,169 @@
+[[scenarios]]
+id = "evalsha_light_p1"
+display_name = "[PB] 轻 Lua EVALSHA (P=1)"
+group = "business"
+cmd_template = ["EVALSHA", "{lua_sha}", "1", "{prefix}:lua:{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 10000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "evalsha_heavy_p1"
+display_name = "[PB] 重 cjson+zset EVALSHA (P=1)"
+group = "business"
+cmd_template = ["EVALSHA", "{heavy_lua_sha}", "2", "{prefix}:hlua:{id}:h", "{prefix}:hlua:{id}:z", "{\"u\":\"{id}\",\"op\":\"w\"}", "m_{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 10000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "hmget_x10_p1"
+display_name = "[PB] HMGET x10 (P=1)"
+group = "business"
+cmd_template = ["HMGET", "{prefix}:h:{id}", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 5000
+seed_mode = "hash"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "hgetall_p1"
+display_name = "[PB] HGETALL (P=1)"
+group = "business"
+cmd_template = ["HGETALL", "{prefix}:h:{id}"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 2000
+seed_mode = "hash"
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "hdel_p1"
+display_name = "[PB] HDEL 破坏性删 (P=1)"
+group = "business"
+cmd_template = ["HDEL", "{prefix}:hdel:{id}", "f0"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 0.0
+requests = 30000
+keyspace = 50000
+seed_mode = "hdel"
+warmup_mode = "none"
+
+[[scenarios]]
+id = "zrem_p1"
+display_name = "[PB] ZREM 破坏性删 (P=1)"
+group = "business"
+cmd_template = ["ZREM", "{prefix}:zrem:{id}", "m00000001"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 0.0
+requests = 20000
+keyspace = 1000
+seed_mode = "zrem"
+warmup_mode = "none"
+
+[[scenarios]]
+id = "blob15m_getrange_p1"
+display_name = "[PB] 1.5MiB GETRANGE (P=1)"
+group = "business"
+cmd_template = ["GETRANGE", "{prefix}:blob:{id}", "1572852", "1572863"]
+clients = 16
+workers = 2
+pipeline = 1
+duration_s = 3.0
+keyspace = 8
+seed_mode = "blob15m"
+warmup_mode = "fixed"
+warmup_window_s = 1.0
+
+[[scenarios]]
+id = "blob15m_setrange_p1"
+display_name = "[PB] 1.5MiB SETRANGE (P=1)"
+group = "business"
+cmd_template = ["SETRANGE", "{prefix}:blob:{id}", "4096", "0123456789ab"]
+clients = 8
+workers = 2
+pipeline = 1
+duration_s = 3.0
+keyspace = 8
+seed_mode = "blob15m"
+warmup_mode = "fixed"
+warmup_window_s = 1.0
+
+[[scenarios]]
+id = "setbit_p1"
+display_name = "[PB] SETBIT 4K (P=1)"
+group = "business"
+cmd_template = ["SETBIT", "{prefix}:bit:{id}", "4095", "1"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 1000
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "json_set_p1"
+display_name = "[PB] JSON.SET (P=1)"
+group = "business"
+cmd_template = ["JSON.SET", "{prefix}:json:{id}", "$", "[{\"Version\":1,\"Val\":10,\"Tag\":\"t\"}]"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 1000
+requires_capabilities = ["JSON.SET"]
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "json_get_p1"
+display_name = "[PB] JSON.GET 投影 (P=1)"
+group = "business"
+cmd_template = ["JSON.GET", "{prefix}:json:{id}", "$[*]['Version','Val']"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 1000
+seed_mode = "json"
+requires_capabilities = ["JSON.GET"]
+warmup_mode = "fixed"
+warmup_window_s = 2.0
+
+[[scenarios]]
+id = "atom_exec_p1"
+display_name = "[PB] ATOM.EXEC JSON.NUMINCRBY x2 (P=1)"
+group = "business"
+cmd_template = ["ATOM.EXEC", "$ATOM_BATCH"]
+clients = 64
+workers = 4
+pipeline = 1
+duration_s = 5.0
+keyspace = 1
+requires_capabilities = ["ATOM.EXEC"]
+prep_cmds = [
+  ["JSON.SET", "{prefix}:atom:d1", "$", "[{\"Version\":1,\"Val\":1}]"],
+  ["JSON.SET", "{prefix}:atom:d2", "$", "[{\"Version\":1,\"Val\":1}]"]
+]
+warmup_mode = "fixed"
+warmup_window_s = 2.0
