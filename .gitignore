@@ -2,6 +2,7 @@
 board.html
 .agents/tests/.venv/
 .agents/tests/.pytest_cache/
+.agents/tests/benchmark/reports/
 __pycache__/
 .DS_Store
 /issues/

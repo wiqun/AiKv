@@ -65,7 +65,7 @@ def _read_proc_rss_mb(pid: int) -> float | None:
         elif line.startswith("VmRSS:"):
             parts = line.split()
             if len(parts) >= 2 and parts[1].isdigit():
-                fallback_kb = int(parts[1]) / 1024.0
+                fallback_kb = float(int(parts[1]))
     return fallback_kb / 1024.0 if fallback_kb is not None else None
 
 

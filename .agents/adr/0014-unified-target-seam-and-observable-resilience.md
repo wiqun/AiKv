@@ -3,7 +3,7 @@ status: Accepted
 date: 2026-12-01
 components: [blackbox]
 related: []
-supersedes: 0001-protocol-blackbox-and-isolation
+supersedes: 0013-protocol-blackbox-and-isolation
 superseded_by:
 reason:
 ---

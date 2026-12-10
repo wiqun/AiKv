@@ -4,7 +4,7 @@ date: 2026-12-01
 components: [blackbox]
 related: []
 supersedes:
-superseded_by: 0002-unified-target-seam-and-observable-resilience
+superseded_by: 0014-unified-target-seam-and-observable-resilience
 reason:
 ---
 
