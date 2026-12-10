@@ -243,6 +243,15 @@ impl DataDB {
     pub fn storage_metrics(&self) -> aidb::StorageMetrics {
         self.db.storage_metrics()
     }
+
+    pub fn estimate_meta_keys(&self) -> u64 {
+        self.db
+            .storage_metrics()
+            .column_families
+            .into_iter()
+            .find(|cf| cf.name == "default")
+            .map_or(0, |cf| cf.estimate_num_keys)
+    }
 }
 
 fn require_cf(db: &DB, name: &str) -> Result<ColumnFamilyHandle> {

@@ -14,6 +14,51 @@ use crate::pubsub::glob_match;
 use crate::storage::{CfKind, StoreView};
 
 const MAX_SCAN_CURSORS: usize = 4096;
+const MIN_SCAN_STEPS: usize = 256;
+const MAX_SCAN_STEPS: usize = 4096;
+
+fn scan_step_budget(count: usize) -> usize {
+    count
+        .saturating_mul(10)
+        .clamp(MIN_SCAN_STEPS, MAX_SCAN_STEPS)
+}
+
+fn extract_literal_prefix(pattern: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < pattern.len() {
+        match pattern[i] {
+            b'*' | b'?' | b'[' => break,
+            b'\\' => {
+                if i + 1 >= pattern.len() {
+                    break;
+                }
+                out.push(pattern[i + 1]);
+                i += 2;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn meta_scan_bounds(pattern: Option<&[u8]>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let lit = extract_literal_prefix(pattern?);
+    let open = lit.iter().position(|&b| b == b'{')?;
+    let rel_close = lit[open + 1..].iter().position(|&b| b == b'}')?;
+    if rel_close == 0 {
+        return None;
+    }
+    let slot = crate::common::key_slot(&lit);
+    let mut prefix = Vec::with_capacity(2 + lit.len());
+    prefix.extend_from_slice(&slot.to_be_bytes());
+    prefix.extend_from_slice(&lit);
+    let end = crate::codec::prefix_upper_bound(&prefix);
+    Some((prefix, end))
+}
 
 #[derive(Default)]
 struct ScanCursorCache {
@@ -106,7 +151,7 @@ fn match_live_meta_key(
     Some(user_key.to_vec())
 }
 
-pub(super) fn scan_keyspace_stats(
+pub(crate) fn scan_keyspace_stats(
     view: &dyn StoreView,
     now_ms: u64,
 ) -> Result<crate::engine::KeyspaceScanSnapshot> {
@@ -144,8 +189,11 @@ pub(super) fn collect_live_keys(
     pattern: Option<&[u8]>,
     type_filter: Option<&str>,
 ) -> Result<Vec<Vec<u8>>> {
+    let bounds = meta_scan_bounds(pattern);
+    let start = bounds.as_ref().map_or(&[][..], |(s, _)| s.as_slice());
+    let end = bounds.as_ref().and_then(|(_, e)| e.as_deref());
     let mut out = Vec::new();
-    view.scan_range_uncached(CfKind::Meta, &[], None, false, &mut |k, v| {
+    view.scan_range_uncached(CfKind::Meta, start, end, false, &mut |k, v| {
         if let Some(user_key) = match_live_meta_key(k, v, now_ms, pattern, type_filter) {
             out.push(user_key);
         }
@@ -164,7 +212,7 @@ pub(super) fn cmd_keys(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValu
 pub(super) fn cmd_scan(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let cursor = parse_u64(&args[0])?;
     let (pattern, count, type_filter) = parse_scan_options(&args[1..], true)?;
-    let start = if cursor == 0 {
+    let cursor_start = if cursor == 0 {
         Vec::new()
     } else {
         let mut s = cursor_cache()
@@ -178,26 +226,42 @@ pub(super) fn cmd_scan(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValu
         s
     };
 
+    let bounds = meta_scan_bounds(pattern.as_deref());
+    let start = match (&bounds, cursor_start.is_empty()) {
+        (Some((pref, _)), true) => pref.clone(),
+        (Some((pref, _)), false) if cursor_start.as_slice() < pref.as_slice() => pref.clone(),
+        _ => cursor_start,
+    };
+    let end = bounds.as_ref().and_then(|(_, e)| e.as_deref());
+    if end.is_some_and(|e| start.as_slice() >= e) {
+        return Ok(RespValue::Array(Some(vec![
+            bulk_vec(b"0".to_vec()),
+            RespValue::Array(Some(Vec::new())),
+        ])));
+    }
+
+    let step_budget = scan_step_budget(count);
     let mut batch = Vec::with_capacity(count);
-    let mut last_meta_key: Option<Vec<u8>> = None;
+    let mut last_seen_key: Option<Vec<u8>> = None;
+    let mut scanned = 0usize;
     let mut has_more = false;
     ctx.overlay
-        .scan_range_uncached(CfKind::Meta, &start, None, false, &mut |k, v| {
-            let Some(user_key) =
-                match_live_meta_key(k, v, ctx.now_ms, pattern.as_deref(), type_filter.as_deref())
-            else {
-                return Ok(true);
-            };
-            if batch.len() >= count {
+        .scan_range_uncached(CfKind::Meta, &start, end, false, &mut |k, v| {
+            if scanned >= step_budget || batch.len() >= count {
                 has_more = true;
                 return Ok(false);
             }
-            last_meta_key = Some(k.to_vec());
-            batch.push(bulk_vec(user_key));
+            scanned += 1;
+            last_seen_key = Some(k.to_vec());
+            if let Some(user_key) =
+                match_live_meta_key(k, v, ctx.now_ms, pattern.as_deref(), type_filter.as_deref())
+            {
+                batch.push(bulk_vec(user_key));
+            }
             Ok(true)
         })?;
 
-    let next_cursor = match (has_more, last_meta_key) {
+    let next_cursor = match (has_more, last_seen_key) {
         (true, Some(mk)) => cursor_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

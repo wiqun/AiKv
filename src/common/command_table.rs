@@ -399,7 +399,7 @@ const COMMAND_TABLE_ARRAY: [CommandMeta; COMMAND_COUNT] = assign_command_ids([
     ),
     cmd("QUIT", CommandCategory::Server, 1, RO_FAST, KeySpec::None),
     cmd("SELECT", CommandCategory::Server, 2, RO_FAST, KeySpec::None),
-    cmd("DBSIZE", CommandCategory::Server, 1, RO, KeySpec::None)
+    cmd("DBSIZE", CommandCategory::Server, -1, RO, KeySpec::None)
         .with_flag(CommandFlags::OFFLOAD_BLOCKING)
         .with_flag(CommandFlags::ENGINE_SERVER),
     cmd("FLUSHDB", CommandCategory::Server, -1, WR, KeySpec::None)

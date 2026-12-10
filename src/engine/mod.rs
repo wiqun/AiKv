@@ -1,6 +1,7 @@
 //! 唯一同步命令引擎组件 (`CommandEngine`), 统一承接普通命令, `Lua` 回调与 `ATOM.EXEC`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use parking_lot::RwLock;
@@ -45,6 +46,22 @@ pub struct CommandEngine {
     clock: Arc<dyn Clock>,
     metrics: Option<Arc<ServerMetrics>>,
     keyspace_cache: RwLock<KeyspaceScanSnapshot>,
+    dbsize_cache_ttl_ms: u64,
+    keyspace_last_completed_ms: AtomicU64,
+    keyspace_refresh_in_flight: AtomicBool,
+}
+
+/// 保证单飞 `DBSIZE` 后台刷新标记在任何退出路径都能释放的 RAII 守卫.
+pub(crate) struct KeyspaceRefreshGuard {
+    engine: Arc<CommandEngine>,
+}
+
+impl Drop for KeyspaceRefreshGuard {
+    fn drop(&mut self) {
+        self.engine
+            .keyspace_refresh_in_flight
+            .store(false, Ordering::Release);
+    }
 }
 
 impl CommandEngine {
@@ -72,15 +89,51 @@ impl CommandEngine {
             clock,
             metrics,
             keyspace_cache: RwLock::new(KeyspaceScanSnapshot::default()),
+            dbsize_cache_ttl_ms: 0,
+            keyspace_last_completed_ms: AtomicU64::new(0),
+            keyspace_refresh_in_flight: AtomicBool::new(false),
         })
+    }
+
+    pub fn with_dbsize_cache_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.dbsize_cache_ttl_ms = ttl_ms;
+        self
+    }
+
+    pub(crate) fn dbsize_cache_ttl_ms(&self) -> u64 {
+        self.dbsize_cache_ttl_ms
+    }
+
+    pub(crate) fn keyspace_last_completed_ms(&self) -> u64 {
+        self.keyspace_last_completed_ms.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_begin_keyspace_refresh(self: &Arc<Self>) -> Option<KeyspaceRefreshGuard> {
+        self.keyspace_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| KeyspaceRefreshGuard {
+                engine: Arc::clone(self),
+            })
     }
 
     pub fn keyspace_scan_snapshot(&self) -> KeyspaceScanSnapshot {
         *self.keyspace_cache.read()
     }
 
-    pub(crate) fn update_keyspace_cache(&self, snap: KeyspaceScanSnapshot) {
+    pub(crate) fn update_keyspace_cache_at(&self, snap: KeyspaceScanSnapshot, completed_ms: u64) {
         *self.keyspace_cache.write() = snap;
+        self.keyspace_last_completed_ms
+            .store(completed_ms, Ordering::Release);
+    }
+
+    pub(crate) fn refresh_keyspace_cache_sync(
+        &self,
+        view: &dyn StoreView,
+    ) -> Result<KeyspaceScanSnapshot> {
+        let snap = key::scan_keyspace_stats(view, self.now_ms())?;
+        self.update_keyspace_cache_at(snap, self.now_ms());
+        Ok(snap)
     }
 
     pub fn versions(&self) -> &VersionGenerator {

@@ -10,7 +10,7 @@ use crate::common::{CommandFlags, CommandMeta, Error, Result, extract_keys, sing
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::{EvalRequest, ScriptOutput, ScriptRuntime};
-use crate::server::backend::{has_single_first_key, submit_script_eval};
+use crate::server::backend::{execute_dbsize, has_single_first_key, submit_script_eval};
 use crate::server::cluster_cmd::dispatch_cluster_cmd;
 use crate::server::locks::LockManager;
 use crate::server::worker::StorageWorkerPool;
@@ -174,6 +174,10 @@ impl ClusterBackend {
             .cluster
             .prepare_slot_access(slot, is_write, asking, readonly_conn)
             .await?;
+        if meta.name == "DBSIZE" {
+            return execute_dbsize(self.cluster.data_db(), &self.io_pool, &self.engine, &args)
+                .await;
+        }
         let (resp, batch) = if meta.is_blocking_offload() {
             let db = Arc::clone(self.cluster.data_db());
             let engine = Arc::clone(&self.engine);

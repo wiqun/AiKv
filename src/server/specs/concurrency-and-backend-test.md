@@ -16,3 +16,4 @@ cargo test --lib server::
 | [W] `StorageWorkerPool` 任务调度与优雅退出 | 多任务并发派发至工作池后触发 `Drop` | 全部任务准确返回结果, `Drop` 时优雅排空待办任务并 `join` 全工作线程 |
 | [W] 单机流水线合批, 同键写合并与无选项 `SET` | 单包混合读写与错包流水线, 16 并发同键写 + 写型 `Lua` 互斥, `SET` 覆写集合与保留 `EX`/`KEEPTTL` | 单条报错不影响同批其余命令, 并发同键写零丢更新且不阻塞/死锁, `SET` 选项语义完整 |
 | [W] `DBSIZE`/`FLUSHDB`/`FLUSHALL` 阻塞线程池卸载 | 经 `StandaloneBackend` 依次执行 `SET`, `GET`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, 观测 `StorageWorkerPool` 派发计数 | `SET`/`GET` 留在 `WorkerRuntime` 原地直通 (`dispatched == 0`), `DBSIZE`/`FLUSH*` 均卸载至 `StorageWorkerPool` 并刷新 `Keyspace` 快照 |
+| [W] `DBSIZE` Stale-While-Revalidate 与 `DBSIZE SCAN` | 注入 `ManualClock` 与 `dbsize_cache_ttl_ms = 10_000`, 并发冷启 `DBSIZE`, 窗口内复查, 过期刷新, `DBSIZE SCAN` 与 `FLUSHDB` 重置 | 并发仅派发 1 次后台扫描, 窗口内 `0` 派发, 过期先返回旧快照并单飞刷新, `DBSIZE SCAN` 返回 `OK`, `FLUSHDB` 立即清零 |

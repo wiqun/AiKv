@@ -70,9 +70,26 @@ pub(super) fn cmd_time(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
     ])))
 }
 
-pub(super) fn cmd_dbsize(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
+pub(super) fn cmd_dbsize(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
+    if args.len() == 1 && args[0].eq_ignore_ascii_case(b"SCAN") {
+        let snap = scan_keyspace_stats(ctx.overlay, ctx.now_ms)?;
+        ctx.engine
+            .update_keyspace_cache_at(snap, ctx.engine.now_ms());
+        return Ok(ok_resp());
+    }
+    if !args.is_empty() {
+        return Err(Error::Syntax("syntax error".into()));
+    }
+    let ttl = ctx.engine.dbsize_cache_ttl_ms();
+    let last = ctx.engine.keyspace_last_completed_ms();
+    if ttl > 0 && last > 0 && ctx.now_ms.saturating_sub(last) < ttl {
+        return Ok(RespValue::Integer(
+            ctx.engine.keyspace_scan_snapshot().keys as i64,
+        ));
+    }
     let snap = scan_keyspace_stats(ctx.overlay, ctx.now_ms)?;
-    ctx.engine.update_keyspace_cache(snap);
+    ctx.engine
+        .update_keyspace_cache_at(snap, ctx.engine.now_ms());
     Ok(RespValue::Integer(snap.keys as i64))
 }
 
@@ -86,6 +103,15 @@ pub(super) fn cmd_flush(ctx: &mut ExecCtx<'_, '_>) -> Result<RespValue> {
     for mk in keys {
         ctx.overlay.delete(CfKind::Meta, mk);
     }
+    ctx.engine.update_keyspace_cache_at(
+        crate::engine::KeyspaceScanSnapshot {
+            keys: 0,
+            expires: 0,
+            avg_ttl_ms: 0,
+            scanned_at_sec: ctx.now_ms / 1000,
+        },
+        ctx.now_ms,
+    );
     Ok(ok_resp())
 }
 

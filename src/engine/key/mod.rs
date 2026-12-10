@@ -11,6 +11,8 @@ mod dump;
 pub(crate) mod scan;
 mod ttl;
 
+pub(crate) use scan::scan_keyspace_stats;
+
 pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
     match cmd {
         "DEL" | "UNLINK" => basic::cmd_del(ctx, args),
@@ -30,7 +32,7 @@ pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> 
         "PING" => basic::cmd_ping(args),
         "ECHO" => Ok(bulk_vec(args[0].to_vec())),
         "TIME" => basic::cmd_time(ctx),
-        "DBSIZE" => basic::cmd_dbsize(ctx),
+        "DBSIZE" => basic::cmd_dbsize(ctx, args),
         "FLUSHDB" | "FLUSHALL" => basic::cmd_flush(ctx),
         "OBJECT" => basic::cmd_object(ctx, args),
         _ => Err(Error::UnknownCommand(cmd.to_string())),
@@ -402,5 +404,182 @@ mod tests {
             engine.execute(&db, "DBSIZE", &[]).expect("dbsize 0").0,
             RespValue::Integer(0)
         );
+    }
+
+    struct CountingView {
+        inner: MemStoreView,
+        scanned: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingView {
+        fn new(inner: MemStoreView) -> Self {
+            Self {
+                inner,
+                scanned: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reset(&self) {
+            self.scanned.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn count(&self) -> usize {
+            self.scanned.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::storage::StoreView for CountingView {
+        fn get_pinned(&self, cf: crate::storage::CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get_pinned(cf, key)
+        }
+
+        fn scan_range(
+            &self,
+            cf: crate::storage::CfKind,
+            start: &[u8],
+            end: Option<&[u8]>,
+            reverse: bool,
+            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        ) -> Result<()> {
+            self.inner.scan_range(cf, start, end, reverse, &mut |k, v| {
+                self.scanned
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                visitor(k, v)
+            })
+        }
+
+        fn scan_range_uncached(
+            &self,
+            cf: crate::storage::CfKind,
+            start: &[u8],
+            end: Option<&[u8]>,
+            reverse: bool,
+            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        ) -> Result<()> {
+            self.inner
+                .scan_range_uncached(cf, start, end, reverse, &mut |k, v| {
+                    self.scanned
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    visitor(k, v)
+                })
+        }
+    }
+
+    #[test]
+    fn eng_key_05_scan_bounded_steps_and_hashtag_prefix_seek() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = CommandEngine::with_clock(1, clock).expect("engine");
+        let base = MemStoreView::default();
+
+        for i in 0..1000u32 {
+            let k = format!("noise:{i:04}");
+            exec(&engine, &base, "SET", &[k.as_bytes(), b"v"]).expect("set noise");
+        }
+        for i in 0..15u32 {
+            let k = format!("{{panel:1:w0}}:cov:k{i:02}");
+            exec(&engine, &base, "SET", &[k.as_bytes(), b"v"]).expect("set target");
+        }
+        exec(&engine, &base, "SET", &[b"{}:a", b"v"]).expect("set empty tag");
+        exec(&engine, &base, "SET", &[b"{}foo{bar}:b", b"v"]).expect("set empty-then-nonempty tag");
+
+        let view = CountingView::new(base);
+        let run_scan = |cur: &[u8], pat: &[u8], cnt: &[u8]| -> (Vec<u8>, Vec<Vec<u8>>) {
+            let RespValue::Array(Some(parts)) = engine
+                .execute(
+                    &view,
+                    "SCAN",
+                    &[
+                        Bytes::copy_from_slice(cur),
+                        Bytes::from_static(b"MATCH"),
+                        Bytes::copy_from_slice(pat),
+                        Bytes::from_static(b"COUNT"),
+                        Bytes::copy_from_slice(cnt),
+                    ],
+                )
+                .expect("scan")
+                .0
+            else {
+                panic!("scan array");
+            };
+            let RespValue::BulkString(Some(next_cur)) = &parts[0] else {
+                panic!("cursor");
+            };
+            let RespValue::Array(Some(items)) = &parts[1] else {
+                panic!("items");
+            };
+            let keys = items
+                .iter()
+                .map(|it| match it {
+                    RespValue::BulkString(Some(b)) => b.to_vec(),
+                    _ => panic!("bulk key"),
+                })
+                .collect();
+            (next_cur.to_vec(), keys)
+        };
+
+        // 1. {hash_tag} 完整前缀直跳: 仅扫描目标前缀区间 (< 30 次)
+        view.reset();
+        let (cur, keys) = run_scan(b"0", b"{panel:1:w0}:cov:*", b"20");
+        assert_eq!(cur, b"0");
+        assert_eq!(keys.len(), 15);
+        assert!(
+            view.count() < 30,
+            "expected <30 scanned, got {}",
+            view.count()
+        );
+
+        // 2. KEYS 同样受益于 {hash_tag} 区间直跳
+        view.reset();
+        let RespValue::Array(Some(k_items)) = engine
+            .execute(&view, "KEYS", &[Bytes::from_static(b"{panel:1:w0}:cov:*")])
+            .expect("keys")
+            .0
+        else {
+            panic!("keys array");
+        };
+        assert_eq!(k_items.len(), 15);
+        assert!(
+            view.count() < 30,
+            "expected <30 scanned, got {}",
+            view.count()
+        );
+
+        // 3. 通配符开头受步进预算限制 (<= 256) 且返回非 0 游标, 有限轮内可扫完
+        view.reset();
+        let (mut cur, first_keys) = run_scan(b"0", b"*no_such_key*", b"10");
+        assert!(first_keys.is_empty());
+        assert_ne!(cur, b"0", "bounded scan must return intermediate cursor");
+        assert!(
+            view.count() <= 257,
+            "expected <=257 scanned, got {}",
+            view.count()
+        );
+        let mut rounds = 1usize;
+        while cur != b"0" {
+            let (next, _) = run_scan(&cur, b"*no_such_key*", b"10");
+            cur = next;
+            rounds += 1;
+            assert!(rounds <= 10, "scan loop exceeded 10 rounds");
+        }
+
+        // 4. 空标签 {} 安全回退全槽扫描, 不漏键
+        let collect_all = |pat: &[u8]| -> Vec<Vec<u8>> {
+            let mut c = b"0".to_vec();
+            let mut out = Vec::new();
+            loop {
+                let (next, mut ks) = run_scan(&c, pat, b"10");
+                out.append(&mut ks);
+                if next == b"0" {
+                    break;
+                }
+                c = next;
+            }
+            out
+        };
+        assert_eq!(
+            collect_all(b"{}*"),
+            vec![b"{}:a".to_vec(), b"{}foo{bar}:b".to_vec()]
+        );
+        assert_eq!(collect_all(b"{}foo{bar}:*"), vec![b"{}foo{bar}:b".to_vec()]);
     }
 }

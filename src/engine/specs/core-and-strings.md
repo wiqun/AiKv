@@ -35,4 +35,4 @@ flowchart LR
 - `DEL`/`UNLINK` 恒为 O(1) 仅删除 `MetaCF` 中的 `MetaKey`;
 - `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` 支持 `NX`/`XX`/`GT`/`LT`, 原地修改 `9 B` 定长头 `expire_ms`; 非正或已过期时间立即删除键;
 - `DUMP` 导出 `RDB` 子集 + `CRC64-Jones` 校验尾; `RESTORE` 遇已存在键且无 `REPLACE` 返回 `Error::BusyKey`, 支持 `ABSTTL` 并对集合恢复强制执行 `0x01`/`65535 B` 守卫;
-- `KEYS` 与 `SCAN` 复用 `pubsub::glob_match`, 跳过已过期键; `SCAN` 维护有界 `MetaKey` 字典序断点游标缓存以防止边扫边删漏键; `TIME` 返回 `[sec_str, usec_str]`, `DBSIZE` 仅解析 `MetaHeader` 校验未过期执行零拷贝计数, `FLUSHDB`/`FLUSHALL` 清理 `MetaCF`.
+- `KEYS` 与 `SCAN` 复用 `pubsub::glob_match`, 跳过已过期键; `MATCH` 字面前缀含完整非空 `{hash_tag}` 时精准直跳目标槽前缀区间, `SCAN` 单次受有界原始步进预算 (`[256, 4096]`) 约束并维护 `MetaKey` 断点游标防边扫边删漏键; `TIME` 返回 `[sec_str, usec_str]`, `DBSIZE` 支持零参缓存/全扫及 `DBSIZE SCAN` 刷新, `FLUSHDB`/`FLUSHALL` 清理 `MetaCF` 并归零键空间缓存.
