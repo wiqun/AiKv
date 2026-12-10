@@ -79,7 +79,7 @@ pub(super) fn cmd_dbsize(ctx: &ExecCtx<'_, '_>) -> Result<RespValue> {
 pub(super) fn cmd_flush(ctx: &mut ExecCtx<'_, '_>) -> Result<RespValue> {
     let mut keys = Vec::new();
     ctx.overlay
-        .scan_range(CfKind::Meta, &[], None, false, &mut |k, _| {
+        .scan_range_uncached(CfKind::Meta, &[], None, false, &mut |k, _| {
             keys.push(k.to_vec());
             Ok(true)
         })?;

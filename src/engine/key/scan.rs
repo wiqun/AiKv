@@ -113,7 +113,7 @@ pub(super) fn scan_keyspace_stats(
     let mut keys = 0u64;
     let mut expires = 0u64;
     let mut ttl_sum_ms = 0u128;
-    view.scan_range(CfKind::Meta, &[], None, false, &mut |_, v| {
+    view.scan_range_uncached(CfKind::Meta, &[], None, false, &mut |_, v| {
         if let Ok(hdr) = decode_meta_header(v)
             && !is_expired(hdr.expire_ms, now_ms)
         {
@@ -145,7 +145,7 @@ pub(super) fn collect_live_keys(
     type_filter: Option<&str>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
-    view.scan_range(CfKind::Meta, &[], None, false, &mut |k, v| {
+    view.scan_range_uncached(CfKind::Meta, &[], None, false, &mut |k, v| {
         if let Some(user_key) = match_live_meta_key(k, v, now_ms, pattern, type_filter) {
             out.push(user_key);
         }
@@ -182,7 +182,7 @@ pub(super) fn cmd_scan(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValu
     let mut last_meta_key: Option<Vec<u8>> = None;
     let mut has_more = false;
     ctx.overlay
-        .scan_range(CfKind::Meta, &start, None, false, &mut |k, v| {
+        .scan_range_uncached(CfKind::Meta, &start, None, false, &mut |k, v| {
             let Some(user_key) =
                 match_live_meta_key(k, v, ctx.now_ms, pattern.as_deref(), type_filter.as_deref())
             else {

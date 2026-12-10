@@ -198,7 +198,7 @@ fn export_cf_sst(
     let fs = PosixFs::new();
     let mut writer: Option<SstFileWriter> = None;
     let mut count = 0usize;
-    view.scan_range(cf, start, Some(end), false, &mut |k, v| {
+    view.scan_range_uncached(cf, start, Some(end), false, &mut |k, v| {
         if writer.is_none() {
             writer = Some(SstFileWriter::open(
                 &fs,
@@ -260,7 +260,7 @@ pub fn scan_live_slot_keys(
     }
     let (start, end) = slot_range_bounds(slot);
     let mut out = Vec::new();
-    view.scan_range(
+    view.scan_range_uncached(
         CfKind::Meta,
         &start,
         end.as_ref().map(|e| e.as_slice()),
@@ -510,5 +510,52 @@ mod tests {
                 .expect("scan")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn slot_snapshot_export_and_scan_skip_block_cache_fill() {
+        let dir = TempDir::new().expect("tempdir");
+        let db = DataDB::open(dir.path(), &crate::common::StorageConfig::default()).expect("open");
+        let slot = key_slot(b"{snap_uc}:k00");
+        let payload = vec![b'z'; 2048];
+        let mut batch = StorageBatch::new();
+        for i in 0..64u32 {
+            let key = format!("{{snap_uc}}:k{i:02}");
+            batch.push(StorageOp::Put {
+                cf: CfKind::Meta,
+                key: encode_meta_key(key.as_bytes()),
+                value: MetaValue::InlineString {
+                    expire_ms: 0,
+                    data: payload.clone(),
+                }
+                .encode(),
+            });
+        }
+        db.apply_batch(&batch, false).expect("apply");
+        db.flush_all().expect("flush");
+
+        assert!(
+            db.get_pinned(CfKind::Meta, &encode_meta_key(b"{snap_uc}:k00"))
+                .expect("warm")
+                .is_some()
+        );
+        let ins_before = db.block_cache_stats().insertions;
+
+        let snap = db.snapshot();
+        let keys = scan_live_slot_keys(&snap, slot, 0, 100).expect("scan slot");
+        assert_eq!(keys.len(), 64);
+        assert_eq!(db.block_cache_stats().insertions, ins_before);
+
+        let staged_dir = dir.path().join("staged_uc");
+        let (files, bytes) =
+            export_slot_ranges_staged(&snap, &[(slot, slot + 1)], &staged_dir).expect("export");
+        assert!(bytes > 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(db.block_cache_stats().insertions, ins_before);
+
+        // 正对照: scan_range (fill_cache=true) 正常填充 BlockCache
+        snap.scan_range(CfKind::Meta, &[], None, false, &mut |_, _| Ok(true))
+            .expect("scan_range");
+        assert!(db.block_cache_stats().insertions >= ins_before + 10);
     }
 }

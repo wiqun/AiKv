@@ -472,3 +472,88 @@ pub(crate) fn run_write_batch(
     }
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::common::{StorageConfig, lookup_bytes};
+
+    #[tokio::test]
+    async fn srv_backend_01_dbsize_and_flush_offload_to_io_pool() {
+        let dir = tempdir().expect("tmp");
+        let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open"));
+        let io_pool = Arc::new(StorageWorkerPool::start(2).expect("pool"));
+        let pubsub = Arc::new(PubSubHub::new());
+        let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+        let locks = Arc::new(LockManager::new_standalone(64));
+        let backend = StandaloneBackend::new(
+            db,
+            Arc::clone(&io_pool),
+            pubsub,
+            Arc::clone(&engine),
+            locks,
+            false,
+        );
+
+        let set_meta = lookup_bytes(b"SET").expect("SET");
+        let get_meta = lookup_bytes(b"GET").expect("GET");
+        let dbsize_meta = lookup_bytes(b"DBSIZE").expect("DBSIZE");
+        let flushdb_meta = lookup_bytes(b"FLUSHDB").expect("FLUSHDB");
+        let flushall_meta = lookup_bytes(b"FLUSHALL").expect("FLUSHALL");
+
+        assert_eq!(
+            backend
+                .execute_data_cmd(set_meta, vec![Bytes::from("k1"), Bytes::from("v1")])
+                .await
+                .expect("set"),
+            RespValue::SimpleString("OK".into())
+        );
+        assert_eq!(
+            backend
+                .execute_data_cmd(get_meta, vec![Bytes::from("k1")])
+                .await
+                .expect("get"),
+            RespValue::BulkString(Some(Bytes::from("v1")))
+        );
+        assert_eq!(io_pool.dispatched_count(), 0);
+
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("dbsize 1"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(engine.keyspace_scan_snapshot().keys, 1);
+        assert_eq!(io_pool.dispatched_count(), 1);
+
+        assert_eq!(
+            backend
+                .execute_data_cmd(flushdb_meta, Vec::new())
+                .await
+                .expect("flushdb"),
+            RespValue::SimpleString("OK".into())
+        );
+        assert_eq!(io_pool.dispatched_count(), 2);
+
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("dbsize 0"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(io_pool.dispatched_count(), 3);
+
+        assert_eq!(
+            backend
+                .execute_data_cmd(flushall_meta, Vec::new())
+                .await
+                .expect("flushall"),
+            RespValue::SimpleString("OK".into())
+        );
+        assert_eq!(io_pool.dispatched_count(), 4);
+    }
+}

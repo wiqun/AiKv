@@ -251,6 +251,18 @@ impl StoreView for ReadLookupView<'_> {
     ) -> Result<()> {
         self.base.scan_range(cf, start, end, reverse, visitor)
     }
+
+    fn scan_range_uncached(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.base
+            .scan_range_uncached(cf, start, end, reverse, visitor)
+    }
 }
 
 #[cfg(test)]
