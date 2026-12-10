@@ -206,10 +206,10 @@ impl AiKvServer {
         let io_pool = Arc::new(StorageWorkerPool::start(cfg.server.storage_worker_threads)?);
         let pubsub = Arc::new(PubSubHub::new());
         let metrics = Arc::new(ServerMetrics::new());
-        let engine = Arc::new(CommandEngine::with_metrics(
-            cfg.cluster.node_id,
-            Arc::clone(&metrics),
-        )?);
+        let engine = Arc::new(
+            CommandEngine::with_metrics(cfg.cluster.node_id, Arc::clone(&metrics))?
+                .with_dbsize_cache_ttl_ms(cfg.server.dbsize_cache_ttl_ms),
+        );
         let locks = Arc::new(if cfg.cluster.enabled {
             LockManager::new_cluster(cfg.server.key_lock_buckets)
         } else {

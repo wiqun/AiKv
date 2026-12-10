@@ -194,6 +194,9 @@ impl StandaloneBackend {
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> Result<RespValue> {
+        if meta.name == "DBSIZE" {
+            return execute_dbsize(&self.db, &self.io_pool, &self.engine, &args).await;
+        }
         let is_ro = meta.flags.contains(CommandFlags::READONLY);
         if has_single_first_key(meta, &args) {
             let slot = key_slot(&args[0]);
@@ -357,6 +360,62 @@ impl StandaloneBackend {
             })
             .await)
     }
+}
+
+fn spawn_dbsize_refresh(
+    db: &Arc<DataDB>,
+    io_pool: &Arc<StorageWorkerPool>,
+    engine: &Arc<CommandEngine>,
+) -> Result<()> {
+    let Some(guard) = engine.try_begin_keyspace_refresh() else {
+        return Ok(());
+    };
+    let db_c = Arc::clone(db);
+    let eng_c = Arc::clone(engine);
+    io_pool.spawn(move || {
+        let _guard = guard;
+        let snap = db_c.snapshot();
+        let _ = eng_c.refresh_keyspace_cache_sync(&snap);
+    })
+}
+
+/// 统一 `DBSIZE` 执行路径: 测试 (`ttl == 0`) 同步刷新, 生产 (`ttl > 0`) Stale-While-Revalidate + Singleflight.
+pub(crate) async fn execute_dbsize(
+    db: &Arc<DataDB>,
+    io_pool: &Arc<StorageWorkerPool>,
+    engine: &Arc<CommandEngine>,
+    args: &[Bytes],
+) -> Result<RespValue> {
+    if args.len() == 1 && args[0].eq_ignore_ascii_case(b"SCAN") {
+        spawn_dbsize_refresh(db, io_pool, engine)?;
+        return Ok(RespValue::SimpleString("OK".into()));
+    }
+    if !args.is_empty() {
+        return Err(Error::Syntax("syntax error".into()));
+    }
+    let ttl_ms = engine.dbsize_cache_ttl_ms();
+    if ttl_ms == 0 {
+        let db_c = Arc::clone(db);
+        let eng_c = Arc::clone(engine);
+        let ks = io_pool
+            .run(move || {
+                let snap = db_c.snapshot();
+                eng_c.refresh_keyspace_cache_sync(&snap)
+            })
+            .await??;
+        return Ok(RespValue::Integer(ks.keys as i64));
+    }
+    let last_done = engine.keyspace_last_completed_ms();
+    let now = engine.now_ms();
+    if last_done == 0 || now.saturating_sub(last_done) >= ttl_ms {
+        let _ = spawn_dbsize_refresh(db, io_pool, engine);
+    }
+    let keys = if last_done > 0 {
+        engine.keyspace_scan_snapshot().keys
+    } else {
+        db.estimate_meta_keys()
+    };
+    Ok(RespValue::Integer(keys as i64))
 }
 
 pub(crate) fn submit_script_eval<F>(
@@ -555,5 +614,162 @@ mod tests {
             RespValue::SimpleString("OK".into())
         );
         assert_eq!(io_pool.dispatched_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn srv_backend_02_dbsize_stale_while_revalidate_and_scan_subcommand() {
+        let dir = tempdir().expect("tmp");
+        let clock = Arc::new(crate::engine::ManualClock::new(10_000));
+        let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open"));
+        let io_pool = Arc::new(StorageWorkerPool::start(2).expect("pool"));
+        let pubsub = Arc::new(PubSubHub::new());
+        let engine = Arc::new(
+            CommandEngine::with_clock_and_metrics(1, clock.clone(), None)
+                .expect("engine")
+                .with_dbsize_cache_ttl_ms(10_000),
+        );
+        let locks = Arc::new(LockManager::new_standalone(64));
+        let backend = StandaloneBackend::new(
+            db,
+            Arc::clone(&io_pool),
+            pubsub,
+            Arc::clone(&engine),
+            locks,
+            false,
+        );
+
+        let set_meta = lookup_bytes(b"SET").expect("SET");
+        let dbsize_meta = lookup_bytes(b"DBSIZE").expect("DBSIZE");
+        let flushdb_meta = lookup_bytes(b"FLUSHDB").expect("FLUSHDB");
+
+        for i in 0..5u32 {
+            backend
+                .execute_data_cmd(
+                    set_meta,
+                    vec![Bytes::from(format!("k{i}")), Bytes::from("v")],
+                )
+                .await
+                .expect("set");
+        }
+
+        // 1. 首次连续 10 次并发/顺序调用 DBSIZE: 立即返回且 Singleflight 仅派发 1 次
+        let mut futs = Vec::new();
+        for _ in 0..10 {
+            futs.push(backend.execute_data_cmd(dbsize_meta, Vec::new()));
+        }
+        for f in futs {
+            let RespValue::Integer(n) = f.await.expect("dbsize") else {
+                panic!("expected integer");
+            };
+            assert!(n >= 5, "expected >= 5, got {n}");
+        }
+        assert_eq!(io_pool.dispatched_count(), 1);
+
+        let wait_completed = |prev: u64| {
+            let eng = Arc::clone(&engine);
+            async move {
+                for _ in 0..200 {
+                    if eng.keyspace_last_completed_ms() > prev {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("timed out waiting for background DBSIZE scan");
+            }
+        };
+        wait_completed(0).await;
+        assert_eq!(engine.keyspace_scan_snapshot().keys, 5);
+
+        // 2. TTL 窗口内 (5s < 10s) 零后台派发, O(1) 返回 5
+        clock.advance_ms(5_000);
+        for _ in 0..5 {
+            assert_eq!(
+                backend
+                    .execute_data_cmd(dbsize_meta, Vec::new())
+                    .await
+                    .expect("cached dbsize"),
+                RespValue::Integer(5)
+            );
+        }
+        assert_eq!(io_pool.dispatched_count(), 1);
+
+        // 3. 写入 2 键并推进过 TTL (累计 11s >= 10s): 立即返回旧快照 5 且仅触发 1 次刷新
+        for i in 5..7u32 {
+            backend
+                .execute_data_cmd(
+                    set_meta,
+                    vec![Bytes::from(format!("k{i}")), Bytes::from("v")],
+                )
+                .await
+                .expect("set more");
+        }
+        let prev_done = engine.keyspace_last_completed_ms();
+        clock.advance_ms(6_000);
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("stale dbsize"),
+            RespValue::Integer(5)
+        );
+        assert_eq!(io_pool.dispatched_count(), 2);
+        wait_completed(prev_done).await;
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("refreshed dbsize"),
+            RespValue::Integer(7)
+        );
+        assert_eq!(io_pool.dispatched_count(), 2);
+
+        // 4. TTL 窗口内 DBSIZE SCAN 强制刷新并返回 OK
+        backend
+            .execute_data_cmd(set_meta, vec![Bytes::from("k7"), Bytes::from("v")])
+            .await
+            .expect("set k7");
+        let prev_done2 = engine.keyspace_last_completed_ms();
+        clock.advance_ms(1_000);
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, vec![Bytes::from("SCAN")])
+                .await
+                .expect("dbsize scan"),
+            RespValue::SimpleString("OK".into())
+        );
+        assert_eq!(io_pool.dispatched_count(), 3);
+        wait_completed(prev_done2).await;
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("dbsize 8"),
+            RespValue::Integer(8)
+        );
+
+        // 5. 非法参数返回 Syntax 错误; FLUSHDB 重置缓存为 0
+        assert!(matches!(
+            backend
+                .execute_data_cmd(dbsize_meta, vec![Bytes::from("BOGUS")])
+                .await,
+            Err(Error::Syntax(_))
+        ));
+        assert!(matches!(
+            backend
+                .execute_data_cmd(dbsize_meta, vec![Bytes::from("SCAN"), Bytes::from("EXTRA")])
+                .await,
+            Err(Error::Syntax(_))
+        ));
+        backend
+            .execute_data_cmd(flushdb_meta, Vec::new())
+            .await
+            .expect("flushdb");
+        assert_eq!(
+            backend
+                .execute_data_cmd(dbsize_meta, Vec::new())
+                .await
+                .expect("dbsize 0"),
+            RespValue::Integer(0)
+        );
     }
 }

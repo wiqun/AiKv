@@ -93,6 +93,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `requirepass` | `Option<String>` | `None` | 若为 `Some("")` 报错 |
 | `slowlog_log_slower_than` | `i64` | `5_000` | 微秒阈值 (`< 0` 禁用, `0` 全量记录; 支持 `CONFIG SET`) |
 | `slowlog_max_len` | `usize` | `2048` | 环形队列最大条数 (`0` 不保留; 支持 `CONFIG SET`) |
+| `dbsize_cache_ttl_ms` | `u64` | `10_000` | `DBSIZE` 缓存冷却毫秒 (`0` 表示每次同步全扫) |
 
 ### `StorageConfig`
 

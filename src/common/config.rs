@@ -69,6 +69,7 @@ pub struct ServerConfig {
     pub slowlog_log_slower_than: i64,
     pub slowlog_max_len: usize,
     pub metrics_bind: Option<String>,
+    pub dbsize_cache_ttl_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +149,7 @@ impl Default for ServerConfig {
             slowlog_log_slower_than: 5_000,
             slowlog_max_len: 2048,
             metrics_bind: None,
+            dbsize_cache_ttl_ms: 10_000,
         }
     }
 }
@@ -213,6 +215,7 @@ impl AiKvConfig {
         let mut cfg = Self::default();
         cfg.server.storage_worker_threads = 2;
         cfg.server.script_worker_threads = 1;
+        cfg.server.dbsize_cache_ttl_ms = 0;
         cfg.storage.block_cache_bytes = 8 * 1024 * 1024;
         cfg.storage.write_buffer_manager_bytes = 8 * 1024 * 1024;
         cfg.storage.table_cache_capacity = 64;

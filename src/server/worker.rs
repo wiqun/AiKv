@@ -80,6 +80,25 @@ impl StorageWorkerPool {
             .map_err(|_| Error::Command("storage worker dropped before completing task".into()))
     }
 
+    /// 异步派发后台任务到工作线程池而不等待返回值.
+    pub fn spawn<F>(&self, job: F) -> Result<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        #[cfg(test)]
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock();
+        if guard.closed {
+            return Err(Error::Command(
+                "storage worker pool is shutting down".into(),
+            ));
+        }
+        guard.tasks.push_back(Box::new(job));
+        cvar.notify_one();
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn worker_count(&self) -> usize {
         self.handles.len()
