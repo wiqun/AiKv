@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use parking_lot::{Condvar, Mutex};
@@ -20,6 +22,8 @@ struct QueueState {
 pub struct StorageWorkerPool {
     state: Arc<(Mutex<QueueState>, Condvar)>,
     handles: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    dispatched: AtomicU64,
 }
 
 impl StorageWorkerPool {
@@ -41,7 +45,12 @@ impl StorageWorkerPool {
                 .map_err(|e| Error::Io(std::io::Error::other(e)))?;
             handles.push(handle);
         }
-        Ok(Self { state, handles })
+        Ok(Self {
+            state,
+            handles,
+            #[cfg(test)]
+            dispatched: AtomicU64::new(0),
+        })
     }
 
     /// 异步派发同步闭包至工作线程并等待结果.
@@ -50,6 +59,8 @@ impl StorageWorkerPool {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
+        #[cfg(test)]
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let wrapped: JobFn = Box::new(move || {
             let _ = tx.send(job());
@@ -72,6 +83,11 @@ impl StorageWorkerPool {
     #[cfg(test)]
     pub fn worker_count(&self) -> usize {
         self.handles.len()
+    }
+
+    #[cfg(test)]
+    pub fn dispatched_count(&self) -> u64 {
+        self.dispatched.load(Ordering::Relaxed)
     }
 }
 

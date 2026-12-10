@@ -362,6 +362,18 @@ mod tests {
         assert!(keys.is_blocking_offload());
         assert!(!keys.is_pipeline_batchable());
 
+        for name in ["DBSIZE", "FLUSHDB", "FLUSHALL"] {
+            let meta = lookup(name).expect(name);
+            assert!(meta.is_blocking_offload(), "{name} should offload");
+            assert!(
+                meta.is_engine_server_cmd(),
+                "{name} should be ENGINE_SERVER"
+            );
+            assert!(!meta.is_pipeline_batchable(), "{name} must not batch");
+        }
+        let dbsize = lookup("DBSIZE").expect("DBSIZE");
+        assert!(!dbsize.flags.contains(CommandFlags::FAST));
+
         let hset = lookup("HSET").expect("HSET");
         assert!(hset.supports_direct_write(3));
         assert!(!hset.supports_direct_write(5));

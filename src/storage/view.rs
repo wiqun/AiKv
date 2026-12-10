@@ -28,6 +28,14 @@ pub trait StoreView: Send + Sync {
         reverse: bool,
         visitor: ScanVisitor<'_>,
     ) -> Result<()>;
+    fn scan_range_uncached(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()>;
 }
 
 impl<T: StoreView + ?Sized> StoreView for std::sync::Arc<T> {
@@ -48,6 +56,17 @@ impl<T: StoreView + ?Sized> StoreView for std::sync::Arc<T> {
         visitor: ScanVisitor<'_>,
     ) -> Result<()> {
         (**self).scan_range(cf, start, end, reverse, visitor)
+    }
+
+    fn scan_range_uncached(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()> {
+        (**self).scan_range_uncached(cf, start, end, reverse, visitor)
     }
 }
 
@@ -187,6 +206,48 @@ impl<'a> TxOverlay<'a> {
             }
         }
     }
+
+    fn scan_with_cache(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        fill_cache: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()> {
+        let base = self.base.as_view();
+        let OverlayStorage::Map(cfs) = &self.storage else {
+            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+        };
+        let map = &cfs[cf as usize];
+        if map.is_empty() {
+            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+        }
+        let ov_items: Vec<(&[u8], &OverlayEntry)> = collect_overlay_range(map, start, end, reverse);
+        if ov_items.is_empty() {
+            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+        }
+        merge_scan_with_overlay(
+            base, cf, start, end, reverse, fill_cache, &ov_items, visitor,
+        )
+    }
+}
+
+fn scan_base(
+    base: &dyn StoreView,
+    cf: CfKind,
+    start: &[u8],
+    end: Option<&[u8]>,
+    reverse: bool,
+    fill_cache: bool,
+    visitor: ScanVisitor<'_>,
+) -> Result<()> {
+    if fill_cache {
+        base.scan_range(cf, start, end, reverse, visitor)
+    } else {
+        base.scan_range_uncached(cf, start, end, reverse, visitor)
+    }
 }
 
 impl TxOverlay<'static> {
@@ -232,35 +293,18 @@ impl StoreView for TxOverlay<'_> {
         reverse: bool,
         visitor: ScanVisitor<'_>,
     ) -> Result<()> {
-        let OverlayStorage::Map(cfs) = &self.storage else {
-            return self
-                .base
-                .as_view()
-                .scan_range(cf, start, end, reverse, visitor);
-        };
-        let map = &cfs[cf as usize];
-        if map.is_empty() {
-            return self
-                .base
-                .as_view()
-                .scan_range(cf, start, end, reverse, visitor);
-        }
-        let ov_items: Vec<(&[u8], &OverlayEntry)> = collect_overlay_range(map, start, end, reverse);
-        if ov_items.is_empty() {
-            return self
-                .base
-                .as_view()
-                .scan_range(cf, start, end, reverse, visitor);
-        }
-        merge_scan_with_overlay(
-            self.base.as_view(),
-            cf,
-            start,
-            end,
-            reverse,
-            &ov_items,
-            visitor,
-        )
+        self.scan_with_cache(cf, start, end, reverse, true, visitor)
+    }
+
+    fn scan_range_uncached(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: ScanVisitor<'_>,
+    ) -> Result<()> {
+        self.scan_with_cache(cf, start, end, reverse, false, visitor)
     }
 }
 
@@ -281,18 +325,20 @@ fn collect_overlay_range<'m>(
     items
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_scan_with_overlay(
     base: &dyn StoreView,
     cf: CfKind,
     start: &[u8],
     end: Option<&[u8]>,
     reverse: bool,
+    fill_cache: bool,
     ov_items: &[(&[u8], &OverlayEntry)],
     visitor: ScanVisitor<'_>,
 ) -> Result<()> {
     let mut ov_idx = 0usize;
     let mut stopped = false;
-    base.scan_range(cf, start, end, reverse, &mut |bk, bv| {
+    scan_base(base, cf, start, end, reverse, fill_cache, &mut |bk, bv| {
         if let Some(cont) = step_overlay(ov_items, &mut ov_idx, bk, reverse, visitor, &mut stopped)?
         {
             return Ok(cont);
@@ -421,6 +467,17 @@ pub(crate) mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn scan_range_uncached(
+            &self,
+            cf: CfKind,
+            start: &[u8],
+            end: Option<&[u8]>,
+            reverse: bool,
+            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        ) -> Result<()> {
+            self.scan_range(cf, start, end, reverse, visitor)
         }
     }
 

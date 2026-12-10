@@ -22,3 +22,4 @@ cargo test --lib storage::slot_snapshot
 | `[W] `DataDB` 三 CF 原子批写, 重开持久化与压实 GC` | 写入 `MetaCF`/`SubkeyCF`/`RaftMetaCF`, 验证 `DataSnapshot` 隔离与关闭重开保留; 写入过期及重建孤儿后推进注入时钟执行 `compact_all()` | 跨 CF 写入原子可见且 `BlockCache` 产生命中; 压实后活键保留, 过期元键与三类孤儿 `Subkey` 物理清除 |
 | `[W] `DataDB` 共享 `Statistics` 与 `TableCache` 统计` | 写入数据刷盘后对同一键连续点查两次并读取引擎统计与表缓存快照 | `logical_write_bytes`, `wal_written_bytes`, `flush_written_bytes`, `BlockCache` 数据块统计与 `TableCache` 命中/未命中均大于 0 |
 | `[W] `Slot` 区间 SST 导出与在线安全替换` | 源 `DataDB` 写入两槽数据后导出 `slot A` SST; 目标 `DataDB` 预置 `slot A` 旧数据与 `slot B` 独立数据并执行 `install_slot_range_from_ssts` | 目标 `slot A` 完整替换为源端新数据 (含集合子键), `slot B` 无损, 且过滤器持续有效 |
+| `[W] `scan_range_uncached` 与 `slot_snapshot` 零缓存填充` | 冷 SST 刷盘预热后分别对 `DataDB`, `DataSnapshot`, `OwnedDataSnapshot`, `TxOverlay`, `scan_live_slot_keys` 与 `export_slot_ranges_staged` 执行非缓存扫描, 并以 `scan_range` 作正对照 | 非缓存路径 `BlockCache` 插入增量为 `0` 且覆盖层结果完整; 正对照 `scan_range` 正常填充 `BlockCache` |

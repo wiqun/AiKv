@@ -20,3 +20,4 @@ cargo test --lib --all-features engine::
 | [W] `BITFIELD` 溢出策略与 `BITFIELD_RO` 只读约束 | 构造 `WRAP`, `SAT`, `FAIL` 溢出边界以及含写子命令的 `BITFIELD_RO` | 溢出语义对齐 Redis, `BITFIELD_RO` 拒绝写子命令, 写操作保留既有 TTL |
 | [W] `ManualClock` 惰性过期与 `EXPIRE` 条件标志 | 写入带 TTL 键后推进 `ManualClock`, 并组合测试 `NX`/`XX`/`GT`/`LT` | 到期后读返空且不写入脏墓碑, 条件标志按目标状态准确生效 |
 | [W] `DUMP`/`RESTORE` 全类型往返与守卫拦截 | 导出并恢复 `7` 种数据类型, 并注入无 `REPLACE` 冲突, 超长元素与含 `0x01` 集合键 | 全类型往返一致, 冲突返回 `BUSYKEY`, 越界或含 `0x01` 的集合恢复被拒绝 |
+| [W] `DBSIZE`/`KEYS`/`SCAN`/`FLUSHDB` 全库扫描绕过缓存填充 | 冷 SST 刷盘预热后执行 `DBSIZE`, `KEYS`, `SCAN`, `FLUSHDB`, 并以 `GET`/`HGETALL` 作正对照 | 全库扫描返回准确结果且 `BlockCache` 插入增量为 `0`, `GET`/`HGETALL` 正常填充缓存 |

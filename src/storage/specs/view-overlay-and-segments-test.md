@@ -18,5 +18,5 @@ cargo test --lib storage::segment_cache
 | 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
 | `[W] `StorageBatch` 混合操作二进制编解码往返` | 构造含跨 `CfKind` `Put`, `Delete`, `DeleteRange` 的批量执行 `encode` -> `decode`, 并注入截断与非法标签 | 合法批量完整往返还原, 损坏或截断载荷返回 `Err(Error::Codec(_))` |
-| `[W] `TxOverlay` 读穿, 覆盖, 抑制与正反向归并扫描` | 在内存 `StoreView` 上交替执行 `put`/`delete`, 执行正反向 `scan_range` 与提前终止 `visitor`, 并测试丢弃 `TxOverlay` 回滚 | 读与扫描精确反映覆盖与删除语义, `into_batch()` 合并同键最后一次写入, 丢弃不留任何基底副作用 |
+| `[W] `TxOverlay` 读穿, 覆盖, 抑制与正反向归并扫描` | 在内存 `StoreView` 上交替执行 `put`/`delete`, 执行正反向 `scan_range`/`scan_range_uncached` 与提前终止 `visitor`, 并测试丢弃 `TxOverlay` 回滚 | 读与扫描精确反映覆盖与删除语义, `into_batch()` 合并同键最后一次写入, 丢弃不留任何基底副作用 |
 | `[W] `SegmentCache` 稀疏空洞读取, 局部修改与全零块清理` | 在 `1.5 MiB` 偏移写入 `12 B` 数据, 跨分块 `read_range`/`write_range`, 并将脏块全部归零后 `flush_into` | 未写入空洞零写盘返回全 `0`, 局部写仅产生受影响 `4 KiB` 脏块 `Put`, 全零脏块刷回产出 `Delete` |

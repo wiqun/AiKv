@@ -290,4 +290,117 @@ mod tests {
         assert_eq!(snap2.keyspace_hits, 2);
         assert_eq!(snap2.keyspace_misses, 2);
     }
+
+    fn seed_cold_engine(db: &crate::storage::DataDB, engine: &CommandEngine) {
+        let val = vec![b's'; 2048];
+        for i in 0..64u32 {
+            let k = format!("{{scan}}:k{i:02}");
+            let (_, batch) = engine
+                .execute(db, "SET", &[Bytes::from(k), Bytes::from(val.clone())])
+                .expect("set");
+            db.apply_batch(&batch, false).expect("apply");
+        }
+        let hval = vec![b'h'; 1024];
+        for i in 0..32u32 {
+            let f = format!("f{i:02}");
+            let (_, batch) = engine
+                .execute(
+                    db,
+                    "HSET",
+                    &[
+                        Bytes::from("{scan}:h"),
+                        Bytes::from(f),
+                        Bytes::from(hval.clone()),
+                    ],
+                )
+                .expect("hset");
+            db.apply_batch(&batch, false).expect("apply h");
+        }
+        db.flush_all().expect("flush");
+    }
+
+    #[test]
+    fn eng_key_04_full_scans_bypass_block_cache_fill() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = crate::storage::DataDB::open(dir.path(), &crate::common::StorageConfig::default())
+            .expect("open");
+        let engine = CommandEngine::new(1).expect("engine");
+        seed_cold_engine(&db, &engine);
+
+        // 预热 MetaCF / SubkeyCF SST 打开与 Index/Filter HighPri 块
+        let snap_warm = db.snapshot();
+        engine
+            .execute_readonly_meta(
+                &snap_warm,
+                crate::common::lookup_bytes(b"GET").unwrap(),
+                &[Bytes::from("{scan}:k00")],
+            )
+            .expect("warm get");
+        engine
+            .execute_readonly_meta(
+                &snap_warm,
+                crate::common::lookup_bytes(b"HGET").unwrap(),
+                &[Bytes::from("{scan}:h"), Bytes::from("f00")],
+            )
+            .expect("warm hget");
+        let ins_before = db.block_cache_stats().insertions;
+
+        let snap = db.snapshot();
+        assert_eq!(
+            engine
+                .execute_readonly_meta(&snap, crate::common::lookup_bytes(b"DBSIZE").unwrap(), &[])
+                .expect("dbsize"),
+            RespValue::Integer(65)
+        );
+        let RespValue::Array(Some(keys_arr)) = engine
+            .execute_readonly_meta(
+                &snap,
+                crate::common::lookup_bytes(b"KEYS").unwrap(),
+                &[Bytes::from("*")],
+            )
+            .expect("keys")
+        else {
+            panic!("keys array");
+        };
+        assert_eq!(keys_arr.len(), 65);
+        let RespValue::Array(Some(scan_arr)) = engine
+            .execute_readonly_meta(
+                &snap,
+                crate::common::lookup_bytes(b"SCAN").unwrap(),
+                &[Bytes::from("0"), Bytes::from("COUNT"), Bytes::from("100")],
+            )
+            .expect("scan")
+        else {
+            panic!("scan array");
+        };
+        assert_eq!(scan_arr.len(), 2);
+        assert_eq!(db.block_cache_stats().insertions, ins_before);
+
+        // 正对照: 单键点查与 HGETALL 正常填充 BlockCache
+        engine
+            .execute_readonly_meta(
+                &snap,
+                crate::common::lookup_bytes(b"GET").unwrap(),
+                &[Bytes::from("{scan}:k30")],
+            )
+            .expect("hot get");
+        engine
+            .execute_readonly_meta(
+                &snap,
+                crate::common::lookup_bytes(b"HGETALL").unwrap(),
+                &[Bytes::from("{scan}:h")],
+            )
+            .expect("hot hgetall");
+        assert!(db.block_cache_stats().insertions > ins_before);
+
+        let ins_before_flush = db.block_cache_stats().insertions;
+        let (resp, batch) = engine.execute(&snap, "FLUSHDB", &[]).expect("flushdb");
+        assert_eq!(resp, RespValue::SimpleString("OK".into()));
+        assert_eq!(db.block_cache_stats().insertions, ins_before_flush);
+        db.apply_batch(&batch, false).expect("apply flush");
+        assert_eq!(
+            engine.execute(&db, "DBSIZE", &[]).expect("dbsize 0").0,
+            RespValue::Integer(0)
+        );
+    }
 }

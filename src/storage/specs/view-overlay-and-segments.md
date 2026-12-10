@@ -14,7 +14,7 @@ flowchart LR
     Overlay -->|"失败 -> drop"| Rollback["零拷贝丢弃回滚"]
 ```
 
-- **极简 `StoreView` 接口**: 仅暴露 `get_pinned(cf, key)` 与 `scan_range(cf, start, end, reverse, visitor)`, 对外隐藏底层 `AiDb` 迭代器生命周期与前缀边界细节.
+- **极简 `StoreView` 接口**: 仅暴露 `get_pinned(cf, key)`, `scan_range(cf, start, end, reverse, visitor)` 与 `scan_range_uncached(...)` (绕过 `BlockCache` 填充的全库/批量扫描通道), 对外隐藏底层 `AiDb` 迭代器生命周期与前缀边界细节.
 - **零拷贝原子回滚**: `TxOverlay` 在内存暂存本事务写删操作, 命令或 `ATOM.EXEC` 失败时直接 `drop(overlay)` 即可无副作用回滚, 不污染底层存储.
 - **稀疏零块不落盘**: `SegmentCache` 仅按需读取并缓存触及的 `4 KiB` 分块; 刷回 `TxOverlay` 时若整块全为 `0x00`, 主动发射 `Delete` 维持底层稀疏性.
 
@@ -47,8 +47,16 @@ pub trait StoreView: Send + Sync {
         reverse: bool,
         visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()>;
+    fn scan_range_uncached(
+        &self,
+        cf: CfKind,
+        start: &[u8],
+        end: Option<&[u8]>,
+        reverse: bool,
+        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()>;
 }
 ```
 
-- **`TxOverlay<'a>`**: 实现 `StoreView`, 提供 `new`, `from_arc`, `put`, `delete`, `is_empty`, `into_delta`, `merge_delta`, `into_batch() -> StorageBatch`. 正反向 `scan_range` 在内存变更非空时与基底 `StoreView` 流式双路归并, 精确处理覆盖写, 删除抑制, `[start, end)` 半开边界与 `visitor` 返回 `Ok(false)` 提前中止.
+- **`TxOverlay<'a>`**: 实现 `StoreView`, 提供 `new`, `from_arc`, `put`, `delete`, `is_empty`, `into_delta`, `merge_delta`, `into_batch() -> StorageBatch`. 正反向 `scan_range` 与 `scan_range_uncached` 在内存变更非空时与基底 `StoreView` 流式双路归并并透传 `fill_cache`, 精确处理覆盖写, 删除抑制, `[start, end)` 半开边界与 `visitor` 返回 `Ok(false)` 提前中止.
 - **`SegmentCache`**: 围绕单个 `ChunkedString`/`ChunkedJson` 逻辑键提供 `read_range(view, offset, len)`, `write_range(view, offset, data)`, `get_byte(view, offset)`, `set_byte(view, offset, bit_or_byte)`, `byte_len()`, `flush_into(overlay)`.

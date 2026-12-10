@@ -15,3 +15,4 @@ cargo test --lib server::
 | [W] 并发多键写与 AB-BA 零死锁 | `8` 并发任务高频 `INCR`/`HINCRBY`, 反向键序 `MSET`/`ATOM.EXEC`, 并发写型 `Lua` 与 `EVAL_RO` | 计数值零丢失, 反向多键无死锁, 写型 `Lua` 与同槽写严格串行且不阻塞只读 `EVAL_RO` |
 | [W] `StorageWorkerPool` 任务调度与优雅退出 | 多任务并发派发至工作池后触发 `Drop` | 全部任务准确返回结果, `Drop` 时优雅排空待办任务并 `join` 全工作线程 |
 | [W] 单机流水线合批, 同键写合并与无选项 `SET` | 单包混合读写与错包流水线, 16 并发同键写 + 写型 `Lua` 互斥, `SET` 覆写集合与保留 `EX`/`KEEPTTL` | 单条报错不影响同批其余命令, 并发同键写零丢更新且不阻塞/死锁, `SET` 选项语义完整 |
+| [W] `DBSIZE`/`FLUSHDB`/`FLUSHALL` 阻塞线程池卸载 | 经 `StandaloneBackend` 依次执行 `SET`, `GET`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, 观测 `StorageWorkerPool` 派发计数 | `SET`/`GET` 留在 `WorkerRuntime` 原地直通 (`dispatched == 0`), `DBSIZE`/`FLUSH*` 均卸载至 `StorageWorkerPool` 并刷新 `Keyspace` 快照 |
