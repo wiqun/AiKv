@@ -14,6 +14,8 @@ cargo test --lib cluster::
 | :--- | :--- | :--- |
 | [W] `RaftLogDB` 攒批刷盘与恢复 | 并发执行 `append`, `save_vote`, `truncate_after` 与 `purge` 后关库重开 | `append` 正常触发 `IOFlushed`, 日志索引连续无空洞, 重开恢复状态完全一致 |
 | [W] `RaftLogDB` 跨组合批写与热缓存读 | 多组并发 `append` 合并写盘后分别执行热缓存读与关库冷读 | 热缓存命中数据与冷读恢复结果完全一致 |
+| [W] `RaftLogDB` 合批窗口内追加一起确认 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条日志后在 `20 ms` 时再追加下一条 | 首条在窗口结束前尚未 `IOFlushed`, 两条在窗口结束后一起可读 |
+| [W] `RaftLogDB` 屏障不等待合批窗口结束 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条后在窗口内执行 `truncate_after` | 屏障在窗口结束前完成, 且已追加的日志仍可读 |
 | [W] 三节点 MultiRaft 复制, `LeaseRead` 与故障切主 | 3 节点启动并选举 `MetaRaft` 与 `DataGroup` Leader, 校验写复制, 副本拒绝线性读与停主重选 | 并发写入全节点落盘, Leader 线性读成功而 Follower 拒绝, 切主后剩余节点重选主并继续可写 |
 | [W] 切主新 Leader 租约缺失自动回退 `ReadIndex` [Regression] | 主动切主后在新 Leader 尚未建立本地租约窗口时立即发起线性读 | 自动通过心跳确认并回退 `ReadIndex` 正常完成, 不返回 `not enough for a quorum` |
 | [W] 安全 `Slot` 区间 SST `Snapshot` 安装 | 构造含 `String` 与 `Hash` 数据的节点快照导出并在目标节点执行在线安装 | `MetaCF`/`SubkeyCF` 完整恢复且 `DataDB` 全程保持打开, 不干扰同库其他 `DataGroup` 数据 |

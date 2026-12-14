@@ -7,6 +7,7 @@ use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use aidb::{
     BlockCache, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
@@ -28,97 +29,12 @@ const TAG_VOTE: u8 = 0x01;
 const TAG_PURGED: u8 = 0x02;
 const TAG_COMMITTED: u8 = 0x03;
 const TAG_ENTRY: u8 = 0x10;
-const HOT_CACHE_CAP: usize = 256;
 const MAX_COALESCE_CMDS: usize = 256;
 const LOG_IO_QUEUE_CAP: usize = 4096;
 
-#[derive(Default)]
-struct GroupCache {
-    entries: BTreeMap<u64, ClusterEntry>,
-    persisted_upto: u64,
-    contiguous_from: Option<u64>,
-}
-
-impl GroupCache {
-    fn insert_batch(&mut self, items: &[ClusterEntry]) {
-        let Some(first) = items.first() else {
-            return;
-        };
-        let first_idx = first.index();
-        let prev_last = self.entries.last_key_value().map(|(&k, _)| k);
-        if let Some(prev) = prev_last
-            && first_idx > prev.saturating_add(1)
-        {
-            self.entries.clear();
-            self.contiguous_from = Some(first_idx);
-        } else {
-            let _ = self.entries.split_off(&first_idx);
-            if self.contiguous_from.is_none() {
-                self.contiguous_from = Some(first_idx);
-            }
-        }
-        for entry in items {
-            self.entries.insert(entry.index(), entry.clone());
-        }
-    }
-
-    fn on_persisted(&mut self, max_idx: u64) {
-        self.persisted_upto = self.persisted_upto.max(max_idx);
-        self.evict_old();
-    }
-
-    fn evict_old(&mut self) {
-        while self.entries.len() > HOT_CACHE_CAP {
-            let Some(&first_k) = self.entries.keys().next() else {
-                break;
-            };
-            if first_k > self.persisted_upto {
-                break;
-            }
-            self.entries.remove(&first_k);
-        }
-        self.contiguous_from = self.entries.keys().next().copied();
-    }
-
-    fn on_truncate_after(&mut self, start_idx: u64) {
-        let _ = self.entries.split_off(&start_idx);
-        if self.persisted_upto >= start_idx {
-            self.persisted_upto = start_idx.saturating_sub(1);
-        }
-        self.contiguous_from = self.entries.keys().next().copied();
-    }
-
-    fn on_purge(&mut self, upto_idx: u64) {
-        let kept = self.entries.split_off(&(upto_idx.saturating_add(1)));
-        self.entries = kept;
-        self.persisted_upto = self.persisted_upto.max(upto_idx);
-        self.contiguous_from = self.entries.keys().next().copied();
-    }
-
-    fn try_get_range(&self, start_idx: u64, end_idx: u64) -> Option<Vec<ClusterEntry>> {
-        if start_idx > end_idx {
-            return Some(Vec::new());
-        }
-        let c_from = self.contiguous_from?;
-        if c_from > start_idx
-            || !self.entries.contains_key(&start_idx)
-            || !self.entries.contains_key(&end_idx)
-        {
-            return None;
-        }
-        let expected = usize::try_from(end_idx - start_idx + 1).ok()?;
-        let out: Vec<ClusterEntry> = self
-            .entries
-            .range(start_idx..=end_idx)
-            .map(|(_, e)| e.clone())
-            .collect();
-        if out.len() == expected {
-            Some(out)
-        } else {
-            None
-        }
-    }
-}
+#[path = "raft_log_cache.rs"]
+mod cache;
+use cache::GroupCache;
 
 type CacheMap = Arc<RwLock<FxHashMap<GroupId, GroupCache>>>;
 
@@ -174,13 +90,18 @@ struct LogIoWorker {
 }
 
 impl LogIoWorker {
-    fn start(db: Arc<DB>, cf: ColumnFamilyHandle, caches: CacheMap) -> Result<Self> {
+    fn start(
+        db: Arc<DB>,
+        cf: ColumnFamilyHandle,
+        caches: CacheMap,
+        coalesce: Duration,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel(LOG_IO_QUEUE_CAP);
         let committed_slots: CommittedSlots = Arc::new(Mutex::new(FxHashMap::default()));
         let slots_c = Arc::clone(&committed_slots);
         let handle = thread::Builder::new()
             .name("aikv-raft-log".into())
-            .spawn(move || io_worker_loop(db, cf, caches, slots_c, rx))
+            .spawn(move || io_worker_loop(db, cf, caches, slots_c, rx, coalesce))
             .map_err(|e| crate::common::Error::Io(io::Error::other(e)))?;
         Ok(Self {
             tx: Some(tx),
@@ -224,6 +145,7 @@ fn io_worker_loop(
     caches: CacheMap,
     committed_slots: CommittedSlots,
     mut rx: mpsc::Receiver<LogIoCmd>,
+    coalesce: Duration,
 ) {
     let mut pending_barrier: Option<LogIoCmd> = None;
     loop {
@@ -240,17 +162,41 @@ fn io_worker_loop(
         }
         let mut cmds = Vec::with_capacity(16);
         cmds.push(first);
-        while cmds.len() < MAX_COALESCE_CMDS {
-            match rx.try_recv() {
-                Ok(cmd) if cmd.is_barrier() => {
-                    pending_barrier = Some(cmd);
-                    break;
+        collect_pending(
+            &mut rx,
+            &mut cmds,
+            &mut pending_barrier,
+            Instant::now() + coalesce,
+        );
+        exec_coalesced_writes(&db, &cf, &caches, &committed_slots, cmds);
+    }
+}
+
+fn collect_pending(
+    rx: &mut mpsc::Receiver<LogIoCmd>,
+    cmds: &mut Vec<LogIoCmd>,
+    pending_barrier: &mut Option<LogIoCmd>,
+    deadline: Instant,
+) {
+    loop {
+        if cmds.len() >= MAX_COALESCE_CMDS {
+            return;
+        }
+        match rx.try_recv() {
+            Ok(cmd) if cmd.is_barrier() => {
+                *pending_barrier = Some(cmd);
+                return;
+            }
+            Ok(cmd) => cmds.push(cmd),
+            Err(mpsc::error::TryRecvError::Disconnected) => return,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
                 }
-                Ok(cmd) => cmds.push(cmd),
-                Err(_) => break,
+                thread::sleep(left.min(Duration::from_micros(200)));
             }
         }
-        exec_coalesced_writes(&db, &cf, &caches, &committed_slots, cmds);
     }
 }
 
@@ -496,7 +442,9 @@ impl RaftLogDB {
         )?);
         let cf = db.default_cf_handle();
         let caches: CacheMap = Arc::new(RwLock::new(FxHashMap::default()));
-        let worker = LogIoWorker::start(Arc::clone(&db), cf.clone(), Arc::clone(&caches))?;
+        let coalesce = Duration::from_millis(cfg.raft_log_coalesce_ms);
+        let worker =
+            LogIoWorker::start(Arc::clone(&db), cf.clone(), Arc::clone(&caches), coalesce)?;
         Ok(Self {
             db,
             cf,
