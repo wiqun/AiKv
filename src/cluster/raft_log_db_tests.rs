@@ -1,4 +1,4 @@
-//! `RaftLogDB` 单元测试 (`CLU-LOG-01` ~ `CLU-LOG-02`).
+//! `RaftLogDB` 单元测试 (`CLU-LOG-01` ~ `CLU-LOG-06`).
 
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
@@ -202,6 +202,97 @@ fn clu_log_04_bounded_async_backpressure_does_not_deadlock_two_thread_runtime() 
             Some(512)
         );
     });
+}
+
+#[tokio::test]
+async fn clu_log_05_appends_inside_coalesce_window_confirm_together() {
+    let dir = tempdir().expect("tmp5");
+    let mut cfg = AiKvConfig::for_testing().cluster;
+    cfg.raft_log_coalesce_ms = 80;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut store = log_db.group_log_store(1);
+
+    let (tx1, mut rx1) = ClusterTypeConfig::oneshot();
+    let started = std::time::Instant::now();
+    store
+        .append(
+            std::iter::once(ClusterEntry::new_blank(ClusterLogId::new(
+                ClusterLeaderId::new(1, 1),
+                1,
+            ))),
+            IOFlushed::signal(tx1),
+        )
+        .await
+        .expect("append 1");
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        rx1.try_recv().is_err(),
+        "首条追加在合批窗口结束前不能单独确认"
+    );
+
+    let (tx2, rx2) = ClusterTypeConfig::oneshot();
+    store
+        .append(
+            std::iter::once(ClusterEntry::new_blank(ClusterLogId::new(
+                ClusterLeaderId::new(1, 1),
+                2,
+            ))),
+            IOFlushed::signal(tx2),
+        )
+        .await
+        .expect("append 2");
+
+    rx1.await.expect("cb1").expect("io1");
+    rx2.await.expect("cb2").expect("io2");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(80),
+        "合批窗口应保持到 {elapsed:?}"
+    );
+
+    let got = store.try_get_log_entries(1..=2).await.expect("read");
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].index(), 1);
+    assert_eq!(got[1].index(), 2);
+}
+
+#[tokio::test]
+async fn clu_log_06_barrier_does_not_wait_out_coalesce_window() {
+    let dir = tempdir().expect("tmp6");
+    let mut cfg = AiKvConfig::for_testing().cluster;
+    cfg.raft_log_coalesce_ms = 80;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut store = log_db.group_log_store(1);
+
+    let (tx1, rx1) = ClusterTypeConfig::oneshot();
+    let started = std::time::Instant::now();
+    store
+        .append(
+            std::iter::once(ClusterEntry::new_blank(ClusterLogId::new(
+                ClusterLeaderId::new(1, 1),
+                1,
+            ))),
+            IOFlushed::signal(tx1),
+        )
+        .await
+        .expect("append 1");
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    store
+        .truncate_after(Some(ClusterLogId::new(ClusterLeaderId::new(1, 1), 1)))
+        .await
+        .expect("truncate");
+    rx1.await.expect("cb1").expect("io1");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(60),
+        "屏障不应等到合批窗口结束, 实际 {elapsed:?}"
+    );
+
+    let got = store.try_get_log_entries(1..=1).await.expect("read");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].index(), 1);
 }
 
 #[test]

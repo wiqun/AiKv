@@ -121,6 +121,8 @@ pub struct ClusterConfig {
     pub advertise_client_addr: Option<String>,
     pub advertise_raft_addr: Option<String>,
     pub snapshot_logs_threshold: u64,
+    /// `RaftLogDB` 刷盘线程收到首条追加后继续收集同伴的上限, 单位毫秒. `0` 表示不等待.
+    pub raft_log_coalesce_ms: u64,
     pub auto_balance_leaders: bool,
     pub bootstrap: bool,
     pub join: bool,
@@ -199,6 +201,7 @@ impl Default for ClusterConfig {
             advertise_client_addr: None,
             advertise_raft_addr: None,
             snapshot_logs_threshold: 10_000,
+            raft_log_coalesce_ms: 1,
             auto_balance_leaders: true,
             bootstrap: false,
             join: false,
@@ -336,6 +339,9 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     if cl.snapshot_logs_threshold == 0 {
         return Err(cfg_err("cluster.snapshot_logs_threshold must be >= 1"));
     }
+    if cl.raft_log_coalesce_ms > 100 {
+        return Err(cfg_err("cluster.raft_log_coalesce_ms must be <= 100"));
+    }
     if cl.replication_factor == 0 || cl.meta_voter_cap == 0 {
         return Err(cfg_err(
             "cluster.replication_factor and cluster.meta_voter_cap must be >= 1",
@@ -444,6 +450,14 @@ mod tests {
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.raft_bind = String::new();
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_log_coalesce_ms = 101;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_log_coalesce_ms = 0;
+        assert!(cfg.validate().is_ok());
 
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.enabled = true;
