@@ -22,9 +22,9 @@ flowchart LR
 - **禁用危险全局符号**: 初始化时移除 `os`, `io`, `package`, `debug`, `require`, `module`, `dofile`, `loadfile`, `load`, `loadstring`, `getfenv`, `setfenv`, `collectgarbage`, `newproxy`, `gcinfo`, `rawget`, `rawset`, `getmetatable`, `setmetatable`, `print` 及 `string.dump`.
 - **冻结只读全局基表**: 为 `_G`, `string`, `table`, `math`, `cjson`, `cjson.safe`, `bit` 统一挂接只读元表 (`__metatable = false`, `__newindex` 抛出只读错误).
 - **单次调用独立环境**:
-  - 每次执行创建全新空表 `env`, 仅绑定 `KEYS` 与 `ARGV`;
-  - `env` 元表继承预建的只读全局基表 (含只读冻结 `_G` 与 `redis` 表), `__metatable = false` 禁止读取或篡改元表;
-  - 通过 `func.set_environment(env)` 注入隔离环境, 调用结束无论成功或失败均立即复位环境并清空线程本地执行上下文以释放临时表与覆写层引用.
+  - 每 `LuaSandbox` 预建可复用的执行环境表 `exec_env` 与 `KEYS`/`ARGV` 表, 编译脚本时一次性通过 `func.set_environment` 绑定 `exec_env`;
+  - `exec_env` 元表继承预建只读全局基表 (含只读冻结 `_G` 与 `redis` 表), `__metatable = false` 禁止读取或篡改元表;
+  - 每次执行前写入本次 `KEYS` 与 `ARGV`, 调用结束无论成功或失败均立即清空 `exec_env`, `KEYS`, `ARGV` 与线程本地执行上下文 (释放覆写层引用并防止全局变量或参数跨调用泄漏).
 - **线程本地字节码复用与 `cache_epoch`**:
   - 每线程维护以 `sha1` 为键的已编译函数本地缓存 (按 FIFO 上限 `ScriptConfig::cache_max_scripts` 淘汰);
   - 每次执行前检查共享 `cache_epoch`, 若落后于最新值则立即清理全部线程本地缓存, 释放已编译字节码并触发 `gc_collect`.
