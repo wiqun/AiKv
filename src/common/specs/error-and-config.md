@@ -101,7 +101,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | :--- | :--- | :--- | :--- |
 | `data_dir` | `String` | `"./data"` | 非空字符串 |
 | `sync_wal` | `bool` | `false` | 单机默认异步 WAL, 集群 `RaftLogDB` 独立强刷 |
-| `block_cache_bytes` | `usize` | `256 MiB` | `>= 1 MiB` |
+| `block_cache_bytes` | `usize` | `384 MiB` | `>= 1 MiB` |
 | `write_buffer_manager_bytes` | `usize` | `128 MiB` | `>= 1 MiB` |
 | `table_cache_capacity` | `usize` | `256` | `>= 16` |
 | `meta_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |

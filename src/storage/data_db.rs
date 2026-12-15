@@ -299,7 +299,7 @@ fn build_cf_descriptors(
     let mut sub_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.subkey_cf_write_buffer_bytes,
         max_write_buffer_number: 6,
-        block_size: 16 * 1024,
+        block_size: 4 * 1024,
         level0_slowdown_writes_trigger: 20,
         level0_stop_writes_trigger: 36,
         compression: cfg.compression,

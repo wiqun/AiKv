@@ -161,7 +161,7 @@ impl Default for StorageConfig {
         Self {
             data_dir: "./data".into(),
             sync_wal: false,
-            block_cache_bytes: 256 * 1024 * 1024,
+            block_cache_bytes: 384 * 1024 * 1024,
             write_buffer_manager_bytes: 128 * 1024 * 1024,
             table_cache_capacity: 256,
             meta_cf_write_buffer_bytes: 32 * 1024 * 1024,

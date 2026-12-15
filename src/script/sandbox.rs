@@ -79,8 +79,9 @@ impl Drop for ActiveGuardReset<'_> {
 /// 线程独占 `!Send` `Lua 5.1` 沙箱实例.
 pub(crate) struct LuaSandbox {
     lua: Lua,
-    frozen_globals: Table,
-    env_mt: Table,
+    exec_env: Table,
+    keys_tbl: Table,
+    argv_tbl: Table,
     active: Rc<RefCell<Option<ActiveExec>>>,
     compiled: FxHashMap<String, mlua::Function>,
     compiled_order: VecDeque<String>,
@@ -143,6 +144,18 @@ impl LuaSandbox {
             .raw_set("redis", frozen_redis)
             .map_err(|e| map_lua_err("install redis", e))?;
         let env_mt = build_env_mt(&lua, &globals)?;
+        let exec_env = lua
+            .create_table_with_capacity(0, 4)
+            .map_err(|e| map_lua_err("create exec_env", e))?;
+        exec_env
+            .set_metatable(Some(env_mt))
+            .map_err(|e| map_lua_err("set exec_env metatable", e))?;
+        let keys_tbl = lua
+            .create_table_with_capacity(8, 0)
+            .map_err(|e| map_lua_err("create keys_tbl", e))?;
+        let argv_tbl = lua
+            .create_table_with_capacity(8, 0)
+            .map_err(|e| map_lua_err("create argv_tbl", e))?;
 
         lua.set_memory_limit(cfg.memory_limit_bytes)
             .map_err(|e| map_lua_err("failed to set memory limit", e))?;
@@ -151,8 +164,9 @@ impl LuaSandbox {
 
         Ok(Self {
             lua,
-            frozen_globals,
-            env_mt,
+            exec_env,
+            keys_tbl,
+            argv_tbl,
             active,
             compiled: FxHashMap::default(),
             compiled_order: VecDeque::new(),
@@ -190,17 +204,14 @@ impl LuaSandbox {
         });
         let _reset = ActiveGuardReset(&self.active);
 
-        let env = self
-            .build_invocation_env(&req.keys, &req.argv)
+        self.prepare_invocation_env(&req.keys, &req.argv)
             .map_err(|e| map_lua_err("build script env", e))?;
         let func = self
             .compiled
             .get(req.entry.sha1.as_str())
             .ok_or_else(|| Error::Script("compiled script missing".into()))?;
-        func.set_environment(env)
-            .map_err(|e| map_lua_err("set script env", e))?;
         let call_res = func.call::<Value>(());
-        let _ = func.set_environment(self.frozen_globals.clone());
+        self.clear_invocation_env();
         let exec_state = self.active.borrow_mut().take();
 
         let lua_val = match call_res {
@@ -220,20 +231,22 @@ impl LuaSandbox {
         Ok(ScriptOutput { value: resp, batch })
     }
 
-    fn build_invocation_env(&self, keys: &[Bytes], argv: &[Bytes]) -> mlua::Result<Table> {
-        let env = self.lua.create_table_with_capacity(0, 2)?;
-        let keys_tbl = self.lua.create_table_with_capacity(keys.len(), 0)?;
+    fn prepare_invocation_env(&self, keys: &[Bytes], argv: &[Bytes]) -> mlua::Result<()> {
         for (i, k) in keys.iter().enumerate() {
-            keys_tbl.raw_set(i + 1, self.lua.create_string(k)?)?;
+            self.keys_tbl.raw_set(i + 1, self.lua.create_string(k)?)?;
         }
-        let argv_tbl = self.lua.create_table_with_capacity(argv.len(), 0)?;
         for (i, a) in argv.iter().enumerate() {
-            argv_tbl.raw_set(i + 1, self.lua.create_string(a)?)?;
+            self.argv_tbl.raw_set(i + 1, self.lua.create_string(a)?)?;
         }
-        env.raw_set("KEYS", keys_tbl)?;
-        env.raw_set("ARGV", argv_tbl)?;
-        env.set_metatable(Some(self.env_mt.clone()))?;
-        Ok(env)
+        self.exec_env.raw_set("KEYS", self.keys_tbl.clone())?;
+        self.exec_env.raw_set("ARGV", self.argv_tbl.clone())?;
+        Ok(())
+    }
+
+    fn clear_invocation_env(&self) {
+        let _ = self.exec_env.clear();
+        let _ = self.keys_tbl.clear();
+        let _ = self.argv_tbl.clear();
     }
 
     fn sync_epoch(&mut self, current_epoch: u64) {
@@ -257,6 +270,8 @@ impl LuaSandbox {
             .set_name(format!("@user_script:{sha1}"))
             .into_function()
             .map_err(|e| map_lua_err("Error compiling script", e))?;
+        func.set_environment(self.exec_env.clone())
+            .map_err(|e| map_lua_err("set script env", e))?;
         if self.compiled.len() >= self.max_compiled
             && let Some(old) = self.compiled_order.pop_front()
         {
