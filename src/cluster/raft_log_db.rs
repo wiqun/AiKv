@@ -16,7 +16,7 @@ use aidb::{
 };
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use tokio::sync::{mpsc, oneshot};
 
@@ -82,11 +82,19 @@ impl LogIoCmd {
 }
 
 type CommittedSlots = Arc<Mutex<FxHashMap<GroupId, (Vec<u8>, Vec<u8>)>>>;
+type WorkerWake = Arc<(Mutex<u64>, Condvar)>;
 
 struct LogIoWorker {
     tx: Option<mpsc::Sender<LogIoCmd>>,
     committed_slots: CommittedSlots,
+    wake: WorkerWake,
     handle: Option<JoinHandle<()>>,
+}
+
+fn notify_worker(wake: &(Mutex<u64>, Condvar)) {
+    let mut seq = wake.0.lock();
+    *seq = seq.wrapping_add(1);
+    wake.1.notify_one();
 }
 
 impl LogIoWorker {
@@ -98,14 +106,17 @@ impl LogIoWorker {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel(LOG_IO_QUEUE_CAP);
         let committed_slots: CommittedSlots = Arc::new(Mutex::new(FxHashMap::default()));
+        let wake: WorkerWake = Arc::new((Mutex::new(0), Condvar::new()));
         let slots_c = Arc::clone(&committed_slots);
+        let wake_c = Arc::clone(&wake);
         let handle = thread::Builder::new()
             .name("aikv-raft-log".into())
-            .spawn(move || io_worker_loop(db, cf, caches, slots_c, rx, coalesce))
+            .spawn(move || io_worker_loop(db, cf, caches, slots_c, rx, wake_c, coalesce))
             .map_err(|e| crate::common::Error::Io(io::Error::other(e)))?;
         Ok(Self {
             tx: Some(tx),
             committed_slots,
+            wake,
             handle: Some(handle),
         })
     }
@@ -119,13 +130,16 @@ impl LogIoWorker {
         };
         tx.send(cmd)
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "LogIoWorker closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "LogIoWorker closed"))?;
+        notify_worker(&self.wake);
+        Ok(())
     }
 
     fn save_committed(&self, group_id: GroupId, key: Vec<u8>, val: Vec<u8>) {
         self.committed_slots.lock().insert(group_id, (key, val));
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(LogIoCmd::FlushCommitted);
+            notify_worker(&self.wake);
         }
     }
 }
@@ -133,6 +147,7 @@ impl LogIoWorker {
 impl Drop for LogIoWorker {
     fn drop(&mut self) {
         self.tx.take();
+        notify_worker(&self.wake);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -145,6 +160,7 @@ fn io_worker_loop(
     caches: CacheMap,
     committed_slots: CommittedSlots,
     mut rx: mpsc::Receiver<LogIoCmd>,
+    wake: WorkerWake,
     coalesce: Duration,
 ) {
     let mut pending_barrier: Option<LogIoCmd> = None;
@@ -162,12 +178,7 @@ fn io_worker_loop(
         }
         let mut cmds = Vec::with_capacity(16);
         cmds.push(first);
-        collect_pending(
-            &mut rx,
-            &mut cmds,
-            &mut pending_barrier,
-            Instant::now() + coalesce,
-        );
+        collect_pending(&mut rx, &mut cmds, &mut pending_barrier, &wake, coalesce);
         exec_coalesced_writes(&db, &cf, &caches, &committed_slots, cmds);
     }
 }
@@ -176,8 +187,10 @@ fn collect_pending(
     rx: &mut mpsc::Receiver<LogIoCmd>,
     cmds: &mut Vec<LogIoCmd>,
     pending_barrier: &mut Option<LogIoCmd>,
-    deadline: Instant,
+    wake: &(Mutex<u64>, Condvar),
+    coalesce: Duration,
 ) {
+    let deadline = (!coalesce.is_zero()).then(|| Instant::now() + coalesce);
     loop {
         if cmds.len() >= MAX_COALESCE_CMDS {
             return;
@@ -190,11 +203,26 @@ fn collect_pending(
             Ok(cmd) => cmds.push(cmd),
             Err(mpsc::error::TryRecvError::Disconnected) => return,
             Err(mpsc::error::TryRecvError::Empty) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                let Some(dl) = deadline else {
+                    return;
+                };
+                if Instant::now() >= dl {
                     return;
                 }
-                thread::sleep(left.min(Duration::from_micros(200)));
+                let mut seq = wake.0.lock();
+                match rx.try_recv() {
+                    Ok(cmd) if cmd.is_barrier() => {
+                        *pending_barrier = Some(cmd);
+                        return;
+                    }
+                    Ok(cmd) => {
+                        cmds.push(cmd);
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => return,
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+                let _ = wake.1.wait_until(&mut seq, dl);
             }
         }
     }

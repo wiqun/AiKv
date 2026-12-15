@@ -265,9 +265,9 @@ impl DataStateMachine {
             EntryPayload::Blank | EntryPayload::Normal(RaftPayload::Meta(_)) => Ok(false),
             EntryPayload::Normal(RaftPayload::DataBatch(raw)) => {
                 let sub = StorageBatch::decode(&raw).map_err(io_err)?;
-                for op in sub.ops() {
-                    if self.slot_fence.should_apply_op(self.group_id, op) {
-                        combined.push(op.clone());
+                for op in sub.into_ops() {
+                    if self.slot_fence.should_apply_op(self.group_id, &op) {
+                        combined.push(op);
                     }
                 }
                 Ok(false)
@@ -391,7 +391,7 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
         });
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
-            db.apply_batch(&combined, need_sync)?;
+            db.apply_batch_owned(combined, need_sync)?;
             unload_slot_ranges_ssts(&db, &purge_unload_ranges);
             crate::common::Result::Ok(())
         })

@@ -79,16 +79,20 @@ impl ClusterBackend {
             &multi_keys
         };
         let slot = single_slot(keys.iter().copied())?;
-        if !is_ro && let Some(s) = slot {
-            self.cluster
-                .authorize_slot(s, true, asking, readonly_conn)?;
-        }
+        let pre_gid = if !is_ro && let Some(s) = slot {
+            Some(
+                self.cluster
+                    .authorize_slot(s, true, asking, readonly_conn)?,
+            )
+        } else {
+            None
+        };
         let _guard = if is_ro {
             None
         } else {
             Some(self.locks.lock_keys_write(keys).await)
         };
-        self.execute_and_commit(slot, !is_ro, asking, readonly_conn, meta, args)
+        self.execute_and_commit(slot, pre_gid, !is_ro, asking, readonly_conn, meta, args)
             .await
     }
 
@@ -102,12 +106,15 @@ impl ClusterBackend {
     ) -> Result<RespValue> {
         let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         let slot = single_slot(key_refs.iter().copied())?;
-        if let Some(s) = slot {
-            self.cluster
-                .authorize_slot(s, true, asking, readonly_conn)?;
-        }
+        let pre_gid = match slot {
+            Some(s) => Some(
+                self.cluster
+                    .authorize_slot(s, true, asking, readonly_conn)?,
+            ),
+            None => None,
+        };
         let _guard = self.locks.lock_keys_write(&key_refs).await;
-        self.execute_and_commit(slot, true, asking, readonly_conn, meta, args)
+        self.execute_and_commit(slot, pre_gid, true, asking, readonly_conn, meta, args)
             .await
     }
 
@@ -161,34 +168,54 @@ impl ClusterBackend {
         Ok(out.value)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_and_commit(
         &self,
         slot: Option<u16>,
+        pre_authorized_gid: Option<crate::cluster::GroupId>,
         is_write: bool,
         asking: bool,
         readonly_conn: bool,
         meta: &'static CommandMeta,
         args: Vec<Bytes>,
     ) -> Result<RespValue> {
-        let prepared: Option<PreparedSlot> = self
-            .cluster
-            .prepare_slot_access(slot, is_write, asking, readonly_conn)
-            .await?;
+        let prepared: Option<PreparedSlot> = match (slot, pre_authorized_gid) {
+            (Some(s), Some(gid)) if is_write => {
+                Some(self.cluster.prepare_authorized_write(s, gid).await?)
+            }
+            _ => {
+                self.cluster
+                    .prepare_slot_access(slot, is_write, asking, readonly_conn)
+                    .await?
+            }
+        };
         if meta.name == "DBSIZE" {
             return execute_dbsize(self.cluster.data_db(), &self.io_pool, &self.engine, &args)
                 .await;
         }
+        let db = self.cluster.data_db();
         let (resp, batch) = if meta.is_blocking_offload() {
-            let db = Arc::clone(self.cluster.data_db());
+            let db_c = Arc::clone(db);
             let engine = Arc::clone(&self.engine);
             self.io_pool
                 .run(move || {
-                    let snap = db.snapshot();
+                    let snap = db_c.snapshot();
                     engine.execute_meta(&snap, meta, &args)
                 })
                 .await??
+        } else if !is_write {
+            let resp = if meta.needs_read_snapshot() {
+                let snap = db.snapshot();
+                self.engine.execute_readonly_meta(&snap, meta, &args)?
+            } else {
+                self.engine
+                    .execute_readonly_meta(db.as_ref(), meta, &args)?
+            };
+            return Ok(resp);
+        } else if slot.is_some() {
+            self.engine.execute_meta(db.as_ref(), meta, &args)?
         } else {
-            let snap = self.cluster.data_db().snapshot();
+            let snap = db.snapshot();
             self.engine.execute_meta(&snap, meta, &args)?
         };
         if !batch.is_empty() {

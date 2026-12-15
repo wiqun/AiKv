@@ -16,11 +16,11 @@ use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::network::GroupNetworkFactory;
 use crate::cluster::node::ClusterRaft;
 use crate::cluster::raft_log_db::RaftLogDB;
-use crate::cluster::route::{RouteSnapshot, RouteStore};
+use crate::cluster::route::{RouteSnapshot, RouteStore, plan_initial_group_members};
 use crate::cluster::rpc::RpcClientPool;
 use crate::cluster::snapshot_transfer::SnapshotReceiver;
-use crate::cluster::types::{GroupId, META_GROUP_ID, NodeId, data_group_id};
-use crate::common::{ClusterConfig, Error, Result};
+use crate::cluster::types::{GroupId, META_GROUP_ID, NodeId};
+use crate::common::{ClusterConfig, ClusterPeerConfig, Error, Result};
 use crate::storage::{
     CfKind, DataDB, StorageBatch, StorageOp, append_slot_range_deletes, unload_slot_ranges_ssts,
 };
@@ -223,15 +223,24 @@ pub(crate) async fn mount_initial_groups(
     route_store: &RouteStore,
     node_id: NodeId,
     data_group_count: u16,
+    replication_factor: u16,
+    peers: &[ClusterPeerConfig],
     join: bool,
 ) -> Result<()> {
     let snap = route_store.load();
     if snap.version == 0 {
-        if join {
+        if join || peers.is_empty() {
             return Ok(());
         }
-        for idx in 0..data_group_count {
-            registry.ensure_group(data_group_id(idx)).await?;
+        let mut sorted_ids: Vec<NodeId> = peers.iter().map(|p| u64::from(p.node_id)).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let placement =
+            plan_initial_group_members(&sorted_ids, data_group_count, replication_factor);
+        for (gid, members) in placement {
+            if members.contains(&node_id) {
+                registry.ensure_group(gid).await?;
+            }
         }
         return Ok(());
     }

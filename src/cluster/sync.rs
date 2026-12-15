@@ -55,6 +55,7 @@ impl BalanceState {
 pub(crate) struct SyncCtx {
     pub(crate) control: ClusterControl,
     pub(crate) data_group_count: u16,
+    pub(crate) replication_factor: u16,
     pub(crate) auto_balance_leaders: bool,
     pub(crate) initial_peers: Arc<RwLock<Vec<NodeEndpoint>>>,
 }
@@ -63,12 +64,14 @@ impl SyncCtx {
     pub(crate) fn new(
         control: ClusterControl,
         data_group_count: u16,
+        replication_factor: u16,
         auto_balance_leaders: bool,
         initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
     ) -> Self {
         Self {
             control,
             data_group_count,
+            replication_factor,
             auto_balance_leaders,
             initial_peers: Arc::clone(initial_peers),
         }
@@ -112,7 +115,12 @@ async fn maybe_init_topology(ctx: &SyncCtx) {
     if peers.is_empty() {
         return;
     }
-    let init = RouteSnapshot::from_peers_uniform(&peers, ctx.data_group_count, true);
+    let init = RouteSnapshot::from_peers_uniform_with_rf(
+        &peers,
+        ctx.data_group_count,
+        ctx.replication_factor,
+        true,
+    );
     let _ = ctx
         .control
         .propose_meta(MetaCommand::InitTopology(init))
@@ -298,6 +306,7 @@ pub(crate) async fn start_node_services(
     let sync_ctx = SyncCtx::new(
         control.clone(),
         cfg.data_group_count,
+        cfg.replication_factor,
         cfg.auto_balance_leaders,
         initial_peers,
     );

@@ -1,6 +1,6 @@
 //! 集群节点编排器 (`ClusterNode`): 管理 `MetaRaft`, `DataGroup`, 心跳聚合与跨节点 `Pub/Sub`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,6 +154,8 @@ impl ClusterNode {
             &route_store,
             node_id,
             cfg.data_group_count,
+            cfg.replication_factor,
+            &cfg.peers,
             cfg.join,
         )
         .await?;
@@ -203,37 +205,33 @@ impl ClusterNode {
         *self.initial_peers.write() = peers.to_vec();
     }
 
-    /// 仅注册成员并发起非阻塞 Raft 初始化 (供多进程集群并发启动后由 `leader_sync_loop` 收敛).
+    /// 仅注册成员并发起 `MetaRaft` 非阻塞初始化 (`DataGroup` 由 `InitTopology` 后按 `RF` 挂载并初始化).
     pub async fn bootstrap_members(&self, peers: Vec<NodeEndpoint>) -> Result<()> {
         self.register_peers(&peers);
-        let raft_nodes: BTreeMap<NodeId, BasicNode> = peers
-            .into_iter()
-            .map(|ep| (ep.node_id, BasicNode::new(ep.raft_addr)))
-            .collect();
-        for raft in self.registry.snapshot().values() {
-            if !raft.is_initialized().await.map_err(raft_err)? {
-                let _ = raft.initialize(raft_nodes.clone()).await;
-            }
+        if let Some(meta_raft) = self.registry.get(META_GROUP_ID)
+            && !meta_raft.is_initialized().await.map_err(raft_err)?
+        {
+            let membership = build_meta_membership(&peers, self.meta_voter_cap)?;
+            let _ = meta_raft.initialize(membership).await;
         }
         Ok(())
     }
 
-    /// 引导全部共识组 (`MetaRaft` + `DataGroup`) 成员并由 Leader 发布初始均匀路由快照.
+    /// 引导 `MetaRaft` (`meta_voter_cap`), 发布初始 `RF` 均匀路由快照并挂载本地所属 `DataGroup`.
     pub async fn bootstrap(&self, peers: Vec<NodeEndpoint>) -> Result<()> {
         self.register_peers(&peers);
-        let mut raft_nodes = BTreeMap::new();
-        for ep in &peers {
-            raft_nodes.insert(ep.node_id, BasicNode::new(ep.raft_addr.clone()));
+        if let Some(meta_raft) = self.registry.get(META_GROUP_ID)
+            && !meta_raft.is_initialized().await.map_err(raft_err)?
+        {
+            let membership = build_meta_membership(&peers, self.meta_voter_cap)?;
+            meta_raft.initialize(membership).await.map_err(raft_err)?;
         }
-        for (&gid, raft) in self.registry.snapshot().iter() {
-            if !raft.is_initialized().await.map_err(raft_err)? {
-                raft.initialize(raft_nodes.clone())
-                    .await
-                    .map_err(raft_err)?;
-            }
-            let _ = gid;
-        }
-        let initial_route = RouteSnapshot::from_peers_uniform(&peers, self.data_group_count, false);
+        let initial_route = RouteSnapshot::from_peers_uniform_with_rf(
+            &peers,
+            self.data_group_count,
+            self.replication_factor,
+            true,
+        );
         let meta_leader = self
             .wait_group_leader(META_GROUP_ID, Duration::from_secs(5))
             .await
@@ -243,6 +241,9 @@ impl ClusterNode {
                 .propose_meta_retry(MetaCommand::InitTopology(initial_route))
                 .await?;
         }
+        self.wait_route_version(1).await?;
+        crate::cluster::reconciler::reconcile_local_groups(&self.control, &self.route_snapshot())
+            .await;
         Ok(())
     }
 
@@ -287,6 +288,19 @@ impl ClusterNode {
             |gid| self.group_live_leader(gid),
             |gid| self.group_role(gid) == GroupRole::Leader,
         )
+    }
+
+    /// 已通过 `authorize_slot` 校验后的写路径快速就绪检查, 避免获锁后二次路由校验.
+    pub(crate) async fn prepare_authorized_write(
+        &self,
+        slot: u16,
+        group_id: GroupId,
+    ) -> Result<PreparedSlot> {
+        if !self.ensure_write_leader_ready(slot, group_id)? {
+            self.ensure_linearizable_read_for_slot(slot, group_id)
+                .await?;
+        }
+        Ok(PreparedSlot { slot, group_id })
     }
 
     /// 统一槽位准入与一致性就绪校验: 收口 `authorize_slot`, 写 Leader 快速就绪检查与 `LeaseRead` 线性读.
@@ -420,13 +434,17 @@ impl ClusterNode {
             .registry
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
-        let m = raft.metrics().borrow_watched().clone();
-        if m.state != RaftServerState::Leader || m.current_leader != Some(self.node_id) {
-            return Err(self.not_leader_err_for_slot(slot, m.current_leader));
+        let (state, current_leader, term_applied) = {
+            let metrics_rx = raft.metrics();
+            let m = metrics_rx.borrow_watched();
+            let applied = m.vote.is_committed()
+                && m.last_applied
+                    .is_some_and(|id| id.leader_id.term() == m.current_term);
+            (m.state, m.current_leader, applied)
+        };
+        if state != RaftServerState::Leader || current_leader != Some(self.node_id) {
+            return Err(self.not_leader_err_for_slot(slot, current_leader));
         }
-        let term_applied = m.vote.is_committed()
-            && m.last_applied
-                .is_some_and(|id| id.leader_id.term() == m.current_term);
         Ok(term_applied)
     }
 
@@ -613,8 +631,7 @@ impl ClusterNode {
         let Some(raft) = self.registry.get(group_id) else {
             return GroupRole::Stopped;
         };
-        let m = raft.metrics().borrow_watched().clone();
-        match m.state {
+        match raft.metrics().borrow_watched().state {
             RaftServerState::Leader => GroupRole::Leader,
             RaftServerState::Candidate => GroupRole::Candidate,
             RaftServerState::Follower | RaftServerState::Learner => GroupRole::Follower,
@@ -695,6 +712,7 @@ impl ClusterNode {
         let ctx = crate::cluster::sync::SyncCtx::new(
             self.control.clone(),
             self.data_group_count,
+            self.replication_factor,
             true,
             &self.initial_peers,
         );
@@ -726,6 +744,19 @@ impl ClusterNode {
 
 pub(crate) fn lease_or_read_index_option() -> LinearizerOption {
     LinearizerOption::new(None, true).with_wait_timeout(Duration::from_secs(2))
+}
+
+fn build_meta_membership(
+    peers: &[NodeEndpoint],
+    meta_voter_cap: u16,
+) -> Result<openraft::Membership<NodeId, BasicNode>> {
+    let all_nodes: BTreeMap<NodeId, BasicNode> = peers
+        .iter()
+        .map(|ep| (ep.node_id, BasicNode::new(ep.raft_addr.clone())))
+        .collect();
+    let voter_cap = usize::from(meta_voter_cap).clamp(1, all_nodes.len().max(1));
+    let voters: BTreeSet<NodeId> = all_nodes.keys().copied().take(voter_cap).collect();
+    openraft::Membership::new(vec![voters], all_nodes).map_err(raft_err)
 }
 
 fn raft_err(err: impl std::fmt::Display) -> Error {
