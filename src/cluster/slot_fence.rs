@@ -108,10 +108,18 @@ impl SlotWriteGate {
         }
     }
 
-    pub(crate) async fn enter_write(&self, slot: u16) -> RwLockReadGuard<'_, ()> {
-        self.stripes[(slot as usize) % WRITE_GATE_STRIPES]
-            .read()
-            .await
+    pub(crate) async fn enter_writes(&self, slots: &[u16]) -> Vec<RwLockReadGuard<'_, ()>> {
+        let mut indices: Vec<usize> = slots
+            .iter()
+            .map(|&s| (s as usize) % WRITE_GATE_STRIPES)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut guards = Vec::with_capacity(indices.len());
+        for idx in indices {
+            guards.push(self.stripes[idx].read().await);
+        }
+        guards
     }
 
     pub(crate) async fn drain_range(&self, slot_start: u16, slot_end: u16) {

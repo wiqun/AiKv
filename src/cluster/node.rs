@@ -379,25 +379,43 @@ impl ClusterNode {
         group_id: GroupId,
         batch: StorageBatch,
     ) -> Result<()> {
-        let _gate = self.migration.enter_slot_write(slot).await;
-        let snap = self.route_store.load();
-        if let Some(entry) = snap.slot_entry(slot) {
-            if let SlotState::CuttingOver { target_group } = entry.state {
-                return Err(self.ask_or_tryagain_for_slot(slot, target_group));
-            }
-            if entry.group_id != group_id {
-                let lid = self.resolved_group_leader(&snap, entry.group_id);
-                return Err(self.not_leader_err_for_slot(slot, lid));
+        self.commit_group_batch(group_id, &[slot], batch).await
+    }
+
+    /// 面向同 `DataGroup` 多槽写合批的共识提交: 统一加迁槽门禁, 校验全部 `Slot` 归属并原子落盘.
+    pub(crate) async fn commit_group_batch(
+        &self,
+        group_id: GroupId,
+        slots: &[u16],
+        batch: StorageBatch,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let _gates = self.migration.enter_slots_write(slots).await;
+        {
+            let snap = self.route_store.load();
+            for &slot in slots {
+                if let Some(entry) = snap.slot_entry(slot) {
+                    if let SlotState::CuttingOver { target_group } = entry.state {
+                        return Err(self.ask_or_tryagain_for_slot(slot, target_group));
+                    }
+                    if entry.group_id != group_id {
+                        let lid = self.resolved_group_leader(&snap, entry.group_id);
+                        return Err(self.not_leader_err_for_slot(slot, lid));
+                    }
+                }
             }
         }
         let raft = self
             .registry
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
+        let first_slot = slots.first().copied().unwrap_or(0);
         raft.client_write(RaftPayload::DataBatch(batch.encode()))
             .await
             .map_err(|err| {
-                map_raft_write_err_for_slot(&self.route_store, self.node_id, slot, err)
+                map_raft_write_err_for_slot(&self.route_store, self.node_id, first_slot, err)
             })?;
         Ok(())
     }
@@ -476,8 +494,7 @@ impl ClusterNode {
     }
 
     /// 面向客户端 `Slot` 的线性一致读校验, 自动映射 `ForwardToLeader` 与 `QuorumNotEnough` 为 `MOVED`/`TRYAGAIN`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) async fn ensure_linearizable_read_for_slot(
+    pub(crate) async fn ensure_linearizable_read_for_slot(
         &self,
         slot: u16,
         group_id: GroupId,

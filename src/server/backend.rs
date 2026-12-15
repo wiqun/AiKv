@@ -38,7 +38,7 @@ impl ExecutionBackend {
     }
 
     pub(crate) fn supports_pipeline_batch(&self) -> bool {
-        matches!(self, Self::Standalone(_))
+        true
     }
 
     pub(crate) fn data_db(&self) -> &Arc<DataDB> {
@@ -142,12 +142,14 @@ impl ExecutionBackend {
         &self,
         items: Vec<BatchItem>,
         has_write: bool,
+        readonly_conn: bool,
     ) -> Result<Vec<Result<RespValue>>> {
         match self {
             Self::Standalone(s) => s.execute_pipeline_batch(items, has_write).await,
-            Self::Cluster(_) => Err(Error::Command(
-                "pipeline batch not supported in cluster mode".into(),
-            )),
+            Self::Cluster(c) => {
+                c.execute_pipeline_batch(items, has_write, readonly_conn)
+                    .await
+            }
         }
     }
 }

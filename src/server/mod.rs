@@ -25,6 +25,7 @@ mod admin;
 mod backend;
 mod cluster_backend;
 mod cluster_cmd;
+mod cluster_coalescer;
 mod coalescer;
 mod connection;
 mod dispatcher;

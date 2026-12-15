@@ -401,8 +401,9 @@ impl Dispatcher {
         let mut pending: Vec<BatchItem> = Vec::with_capacity(frames.len());
         let mut has_write = false;
         for (cmd, args) in frames {
-            if let Some((meta, is_write)) = try_batch_meta(&cmd, &args) {
-                conn.asking = false;
+            if !conn.asking
+                && let Some((meta, is_write)) = try_batch_meta(&cmd, &args)
+            {
                 has_write |= is_write;
                 pending.push((meta, args));
                 continue;
@@ -469,7 +470,7 @@ impl Dispatcher {
         let batch_res = self
             .ctx
             .backend
-            .execute_pipeline_batch(items, was_write)
+            .execute_pipeline_batch(items, was_write, conn.readonly)
             .await;
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.encode_batch_results(batch_res, &cmd_ids, elapsed_us, conn.protocol, write_buf);
