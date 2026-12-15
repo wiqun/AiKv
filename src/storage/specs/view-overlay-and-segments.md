@@ -14,7 +14,7 @@ flowchart LR
     Overlay -->|"失败 -> drop"| Rollback["零拷贝丢弃回滚"]
 ```
 
-- **极简 `StoreView` 接口**: 仅暴露 `get_pinned(cf, key)`, `scan_range(cf, start, end, reverse, visitor)` 与 `scan_range_uncached(...)` (绕过 `BlockCache` 填充的全库/批量扫描通道), 对外隐藏底层 `AiDb` 迭代器生命周期与前缀边界细节.
+- **极简 `StoreView` 接口**: 仅暴露 `get_pinned(cf, key)`, `multi_get_pinned(cf, keys)`, `scan_range(cf, start, end, reverse, visitor)` 与 `scan_range_uncached(...)` (绕过 `BlockCache` 填充的全库/批量扫描通道), 对外隐藏底层 `AiDb` 迭代器生命周期与前缀边界细节.
 - **零拷贝原子回滚**: `TxOverlay` 在内存暂存本事务写删操作, 命令或 `ATOM.EXEC` 失败时直接 `drop(overlay)` 即可无副作用回滚, 不污染底层存储.
 - **稀疏零块不落盘**: `SegmentCache` 仅按需读取并缓存触及的 `4 KiB` 分块; 刷回 `TxOverlay` 时若整块全为 `0x00`, 主动发射 `Delete` 维持底层稀疏性.
 
@@ -39,6 +39,7 @@ pub struct StorageBatch { /* 有序 StorageOp 集合, 支持 encode / decode */ 
 
 pub trait StoreView: Send + Sync {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>>;
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>>;
     fn scan_range(
         &self,
         cf: CfKind,

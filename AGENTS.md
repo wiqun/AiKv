@@ -16,7 +16,7 @@ uv run --project .agents/tests pytest .agents/tests/functional/ -m business    #
 uv run --project .agents/tests pytest .agents/tests/resilience/              # 黑盒: 容错稳定性黑盒 (隔离环境)
 uv run --project .agents/tests python .agents/tests/benchmark/cli.py run --profile smoke # 黑盒: 协议性能压测
 cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
-docker build -t aikv:dev .                                                   # 单仓拉取 AiDb@main 构建镜像 (联调未推送本地 ../aidb 经 lab --local-aidb)
+docker build -t aikv:dev .                                                   # 单仓拉取 AiDb@main 构建镜像 (联调未推送本地 ../aidb 经 ../aiops/debug/build.sh, 远端基准经 ../aiops/debug/bench.sh)
 ```
 
 黑盒环境变量 (`BLACKBOX_HOST`, `BLACKBOX_PORT` 等) 与前置检查规则见 [.agents/tests/README.md](./.agents/tests/README.md).
