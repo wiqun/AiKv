@@ -78,19 +78,29 @@ impl RouteSnapshot {
         }
     }
 
-    /// 将 `0..16384` `Slot` 均匀分配给 `1..=group_count` `DataGroup`.
+    /// 将 `0..16384` `Slot` 均匀分配给 `1..=group_count` `DataGroup`, 成员覆盖全部节点.
     pub fn new_uniform(nodes: BTreeMap<NodeId, NodeEndpoint>, group_count: u16) -> Self {
+        let rf = nodes.len().clamp(1, u16::MAX as usize) as u16;
+        Self::new_uniform_with_rf(nodes, group_count, rf)
+    }
+
+    /// 将 `0..16384` `Slot` 均匀分配给 `1..=group_count` `DataGroup`, 并按 `replication_factor` 均衡分配副本.
+    pub fn new_uniform_with_rf(
+        nodes: BTreeMap<NodeId, NodeEndpoint>,
+        group_count: u16,
+        replication_factor: u16,
+    ) -> Self {
         let count = group_count.max(1);
-        let members: BTreeSet<NodeId> = nodes.keys().copied().collect();
-        let leader = members.iter().next().copied();
+        let sorted_ids: Vec<NodeId> = nodes.keys().copied().collect();
+        let placement = plan_initial_group_members(&sorted_ids, count, replication_factor);
         let mut groups = BTreeMap::new();
-        for idx in 0..count {
-            let gid = data_group_id(idx);
+        for (gid, members) in placement {
+            let leader = members.iter().next().copied();
             groups.insert(
                 gid,
                 GroupTopology {
                     group_id: gid,
-                    members: members.clone(),
+                    members,
                     leader,
                     pending_change: None,
                 },
@@ -112,14 +122,25 @@ impl RouteSnapshot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_peers_uniform(
         peers: &[NodeEndpoint],
         data_group_count: u16,
         clear_leaders: bool,
     ) -> Self {
+        let rf = peers.len().clamp(1, u16::MAX as usize) as u16;
+        Self::from_peers_uniform_with_rf(peers, data_group_count, rf, clear_leaders)
+    }
+
+    pub(crate) fn from_peers_uniform_with_rf(
+        peers: &[NodeEndpoint],
+        data_group_count: u16,
+        replication_factor: u16,
+        clear_leaders: bool,
+    ) -> Self {
         let nodes: BTreeMap<NodeId, NodeEndpoint> =
             peers.iter().cloned().map(|ep| (ep.node_id, ep)).collect();
-        let mut snap = Self::new_uniform(nodes, data_group_count);
+        let mut snap = Self::new_uniform_with_rf(nodes, data_group_count, replication_factor);
         if clear_leaders {
             for g in snap.groups.values_mut() {
                 g.leader = None;
@@ -516,6 +537,10 @@ impl RouteStore {
         self.version_tx.send_replace(ver);
     }
 
+    pub(crate) fn subscribe_version(&self) -> watch::Receiver<u64> {
+        self.version_tx.subscribe()
+    }
+
     /// 事件驱动等待本地 `RouteSnapshot::version >= target_ver`, 超时返回 `Error::TryAgain`.
     pub(crate) async fn wait_version(&self, target_ver: u64, timeout: Duration) -> Result<()> {
         if self.inner.load().version >= target_ver {
@@ -597,6 +622,46 @@ fn forward_to_slot_err(
             "group leader election in progress",
         ),
     }
+}
+
+/// 确定性均衡初始副本放置: 为每个 `DataGroup` 分配精确 `min(N, rf)` 个节点, 保证各节点承载数极差 `<= 1`.
+pub(crate) fn plan_initial_group_members(
+    sorted_nodes: &[NodeId],
+    group_count: u16,
+    replication_factor: u16,
+) -> BTreeMap<GroupId, BTreeSet<NodeId>> {
+    let mut out = BTreeMap::new();
+    if sorted_nodes.is_empty() {
+        return out;
+    }
+    let count = group_count.max(1);
+    let n = sorted_nodes.len();
+    let rf = usize::from(replication_factor).clamp(1, n);
+    let mut counts = vec![0usize; n];
+    for idx in 0..count {
+        let gid = data_group_id(idx);
+        let start = (idx as usize) % n;
+        let mut members = BTreeSet::new();
+        for _ in 0..rf {
+            let mut best_pos = None;
+            for offset in 0..n {
+                let pos = (start + offset) % n;
+                if members.contains(&sorted_nodes[pos]) {
+                    continue;
+                }
+                let key = (counts[pos], offset);
+                if best_pos.is_none_or(|(_, best_key)| key < best_key) {
+                    best_pos = Some((pos, key));
+                }
+            }
+            if let Some((pos, _)) = best_pos {
+                members.insert(sorted_nodes[pos]);
+                counts[pos] += 1;
+            }
+        }
+        out.insert(gid, members);
+    }
+    out
 }
 
 #[cfg(test)]

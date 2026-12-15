@@ -232,3 +232,30 @@ fn map_raft_forward_reason_distinguishes_transfer_and_not_leader() {
         Error::Moved { slot: 42, ref addr } if addr == "127.0.0.1:7002"
     ));
 }
+
+#[test]
+fn clu_route_02_initial_rf_placement_balances_six_nodes() {
+    let nodes6: Vec<NodeId> = (1..=6).collect();
+    let p6 = plan_initial_group_members(&nodes6, 16, 3);
+    assert_eq!(p6.len(), 16);
+    let mut counts6 = BTreeMap::new();
+    for members in p6.values() {
+        assert_eq!(members.len(), 3);
+        for &nid in members {
+            *counts6.entry(nid).or_insert(0usize) += 1;
+        }
+    }
+    assert_eq!(counts6.len(), 6);
+    assert!(counts6.values().all(|&c| c == 8));
+
+    let p6_rf1 = plan_initial_group_members(&nodes6, 16, 1);
+    assert!(p6_rf1.values().all(|m| m.len() == 1));
+
+    let nodes3: Vec<NodeId> = (1..=3).collect();
+    let p3 = plan_initial_group_members(&nodes3, 16, 3);
+    assert!(p3.values().all(|m| m.len() == 3));
+
+    let nodes1 = vec![1];
+    let p1 = plan_initial_group_members(&nodes1, 4, 3);
+    assert!(p1.values().all(|m| m.len() == 1 && m.contains(&1)));
+}

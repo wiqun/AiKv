@@ -389,3 +389,89 @@ async fn srv_clu_02_failover_restart_and_cross_node_pubsub() {
         s.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srv_clu_04_six_node_bootstrap_enforces_rf3_and_meta_voter_cap() {
+    let mut peers = Vec::new();
+    let mut dirs = Vec::new();
+    for nid in 1..=6u16 {
+        peers.push(ClusterPeerConfig {
+            node_id: nid,
+            client_addr: alloc_addr(),
+            raft_addr: alloc_addr(),
+        });
+        dirs.push(TempDir::new().expect("tempdir"));
+    }
+    let specs: Vec<NodeSpec> = peers
+        .iter()
+        .zip(dirs)
+        .map(|(p, dir)| {
+            let mut cfg = AiKvConfig::for_testing();
+            cfg.server.bind = p.client_addr.clone();
+            cfg.server.storage_worker_threads = 2;
+            cfg.server.script_worker_threads = 2;
+            cfg.storage.data_dir = dir.path().join("data").to_string_lossy().into_owned();
+            cfg.cluster.enabled = true;
+            cfg.cluster.node_id = p.node_id;
+            cfg.cluster.data_group_count = 6;
+            cfg.cluster.replication_factor = 3;
+            cfg.cluster.meta_voter_cap = 3;
+            cfg.cluster.raft_bind = p.raft_addr.clone();
+            cfg.cluster.raft_log_dir = dir.path().join("raft").to_string_lossy().into_owned();
+            cfg.cluster.bootstrap = p.node_id == 1;
+            cfg.cluster.peers = peers.clone();
+            NodeSpec {
+                node_id: p.node_id,
+                _dir: dir,
+                cfg,
+            }
+        })
+        .collect();
+
+    let nodes = start_cluster(&specs).await;
+
+    let cn0 = nodes[0].cluster_node().expect("cluster");
+    assert_eq!(cn0.meta_voter_ids().len(), 3);
+    assert_eq!(cn0.meta_learner_ids().len(), 3);
+
+    let snap = cn0.route_snapshot();
+    assert_eq!(snap.groups.len(), 6);
+    assert!(snap.groups.values().all(|g| g.members.len() == 3));
+    for srv in &nodes {
+        let cn = srv.cluster_node().expect("cluster");
+        // MetaRaft + 恰好 3 个 DataGroup = 4 个本地挂载组
+        assert_eq!(cn.mounted_group_ids().len(), 4);
+    }
+
+    // 覆盖全部分组 (含 node 1 未承载的组), 验证写入与 HMGET 可跨路由正常读写
+    for idx in 0..6u16 {
+        let range = snap.group_slot_ranges(crate::cluster::data_group_id(idx))[0].0;
+        let mut key_str = String::new();
+        for n in 0..50_000u32 {
+            let cand = format!("{{rf3_{idx}_{n}}}:k");
+            if key_slot(cand.as_bytes()) == range {
+                key_str = cand;
+                break;
+            }
+        }
+        assert!(!key_str.is_empty());
+        let l_idx = find_slot_leader_idx(&nodes, range);
+        let mut lc = RespClient::connect(nodes[l_idx].local_addr()).await;
+        assert_eq!(
+            lc.cmd(&[b"HSET", key_str.as_bytes(), b"f1", b"v1", b"f2", b"v2"])
+                .await,
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            lc.cmd(&[b"HMGET", key_str.as_bytes(), b"f1", b"f2"]).await,
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(Bytes::from_static(b"v1"))),
+                RespValue::BulkString(Some(Bytes::from_static(b"v2"))),
+            ]))
+        );
+    }
+
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}

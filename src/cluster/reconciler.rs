@@ -97,6 +97,14 @@ pub(crate) fn plan_replica_rebalance(
         &mut scheduled,
         &mut plan,
     );
+    plan_over_replicated_pass(
+        &schedulable,
+        effective_rf,
+        &mut sim_members,
+        &mut counts,
+        &mut scheduled,
+        &mut plan,
+    );
     if drain_node.is_none() {
         plan_balance_pass(
             &schedulable,
@@ -255,6 +263,48 @@ fn plan_under_replicated_pass(
     }
 }
 
+fn plan_over_replicated_pass(
+    schedulable: &[GroupId],
+    effective_rf: usize,
+    sim_members: &mut BTreeMap<GroupId, BTreeSet<NodeId>>,
+    counts: &mut BTreeMap<NodeId, usize>,
+    scheduled: &mut BTreeSet<GroupId>,
+    plan: &mut Vec<(GroupId, MembershipChange)>,
+) {
+    for &gid in schedulable {
+        if scheduled.contains(&gid) {
+            continue;
+        }
+        let Some(m) = sim_members.get(&gid) else {
+            continue;
+        };
+        if m.len() <= effective_rf {
+            continue;
+        }
+        let Some(&rem_id) = m
+            .iter()
+            .max_by_key(|&&nid| (counts.get(&nid).copied().unwrap_or(0), nid))
+        else {
+            continue;
+        };
+        if let Some(m_mut) = sim_members.get_mut(&gid) {
+            m_mut.remove(&rem_id);
+        }
+        if let Some(c) = counts.get_mut(&rem_id) {
+            *c = c.saturating_sub(1);
+        }
+        scheduled.insert(gid);
+        plan.push((
+            gid,
+            MembershipChange {
+                phase: MembershipChangePhase::RemovingOld,
+                add_node: None,
+                remove_node: Some(rem_id),
+            },
+        ));
+    }
+}
+
 fn plan_balance_pass(
     schedulable: &[GroupId],
     sim_members: &mut BTreeMap<GroupId, BTreeSet<NodeId>>,
@@ -305,9 +355,18 @@ pub(crate) async fn reconcile_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
+    let mut route_rx = control.route_store().subscribe_version();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
+            changed = route_rx.changed() => {
+                if changed.is_ok() {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = reconcile_once(&control) => {}
+                    }
+                }
+            }
             _ = ticker.tick() => {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -327,7 +386,7 @@ async fn reconcile_once(control: &ClusterControl) {
     reconcile_pending_changes(control, &snap).await;
 }
 
-async fn reconcile_local_groups(control: &ClusterControl, snap: &RouteSnapshot) {
+pub(crate) async fn reconcile_local_groups(control: &ClusterControl, snap: &RouteSnapshot) {
     let node_id = control.node_id();
     let registry = control.registry();
     for (&gid, topo) in &snap.groups {
@@ -341,6 +400,25 @@ async fn reconcile_local_groups(control: &ClusterControl, snap: &RouteSnapshot) 
         } else if !should_mount && topo.pending_change.is_none() && registry.get(gid).is_some() {
             let ranges = snap.group_slot_ranges(gid);
             let _ = registry.remove_group(gid, &ranges).await;
+        }
+        if topo.pending_change.is_none()
+            && topo.leader.is_none()
+            && topo.members.iter().next() == Some(&node_id)
+            && let Some(raft) = registry.get(gid)
+            && !raft.is_initialized().await.unwrap_or(true)
+        {
+            let member_nodes: BTreeMap<NodeId, BasicNode> = topo
+                .members
+                .iter()
+                .filter_map(|nid| {
+                    snap.nodes
+                        .get(nid)
+                        .map(|ep| (*nid, BasicNode::new(ep.raft_addr.clone())))
+                })
+                .collect();
+            if member_nodes.len() == topo.members.len() && !member_nodes.is_empty() {
+                let _ = raft.initialize(member_nodes).await;
+            }
         }
     }
 }

@@ -393,3 +393,32 @@ async fn clu_rec_02_online_scale_out_3_to_4_and_drain_back_to_3() {
         h.node.shutdown().await.expect("shutdown");
     }
 }
+
+#[test]
+fn clu_rec_03_plan_shrinks_over_replicated_groups() {
+    let mut nodes = BTreeMap::new();
+    for id in 1..=6u64 {
+        nodes.insert(
+            id,
+            NodeEndpoint {
+                node_id: id,
+                client_addr: format!("127.0.0.1:637{id}"),
+                raft_addr: format!("127.0.0.1:1637{id}"),
+            },
+        );
+    }
+    // 构造全员 6 副本初始快照, 验证缩容计划将其收敛为 RF=3 (每节点 8 组)
+    let mut snap = RouteSnapshot::new_uniform(nodes, 16);
+    assert!(snap.groups.values().all(|g| g.members.len() == 6));
+    for _ in 0..3 {
+        let plan = plan_replica_rebalance(&snap, 3, None);
+        if plan.is_empty() {
+            break;
+        }
+        apply_plan_for_test(&mut snap, &plan);
+    }
+    assert!(snap.groups.values().all(|g| g.members.len() == 3));
+    let counts = replica_counts(&snap);
+    assert_eq!(counts.len(), 6);
+    assert!(counts.values().all(|&c| c == 8));
+}
