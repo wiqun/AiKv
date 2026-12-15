@@ -1,5 +1,7 @@
 //! Redis `cjson` 与 `cjson.safe`: 原生 UTF-8 直出, 数字字符串键保对象, 深度限制 `128` 与 UTF-16 代理对.
 
+use std::borrow::Cow;
+
 use mlua::{LightUserData, Lua, MultiValue, Table, Value};
 
 use crate::common::{Error, Result};
@@ -293,7 +295,7 @@ impl<'a> JsonParser<'a> {
             b'f' => self.consume_lit("false", Value::Boolean(false)),
             b'"' => {
                 let s = self.parse_string()?;
-                Ok(Value::String(lua.create_string(&s)?))
+                Ok(Value::String(lua.create_string(s.as_bytes())?))
             }
             b'[' => self.parse_array(lua, depth),
             b'{' => self.parse_object(lua, depth),
@@ -360,7 +362,7 @@ impl<'a> JsonParser<'a> {
             if self.peek() != Some(b'"') {
                 return Err(mlua::Error::runtime("Expected string object key"));
             }
-            let key = self.parse_string()?;
+            let key = lua.create_string(self.parse_string()?.as_bytes())?;
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(mlua::Error::runtime("Expected ':' after object key"));
@@ -368,7 +370,7 @@ impl<'a> JsonParser<'a> {
             self.idx += 1;
             let val = self.parse_value(lua, depth + 1)?;
             // 字符串键始终以 Lua String 存入, 绝不转整数索引.
-            table.raw_set(lua.create_string(&key)?, val)?;
+            table.raw_set(key, val)?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.idx += 1,
@@ -382,9 +384,35 @@ impl<'a> JsonParser<'a> {
         Ok(Value::Table(table))
     }
 
-    fn parse_string(&mut self) -> mlua::Result<String> {
+    fn parse_string(&mut self) -> mlua::Result<Cow<'_, str>> {
         self.idx += 1;
-        let mut out = String::new();
+        let start = self.idx;
+        let bytes = self.text.as_bytes();
+        while self.idx < bytes.len() {
+            let b = bytes[self.idx];
+            if b == b'"' {
+                let borrowed = &self.text[start..self.idx];
+                self.idx += 1;
+                return Ok(Cow::Borrowed(borrowed));
+            }
+            if b < 0x20 {
+                return Err(mlua::Error::runtime(
+                    "Unescaped control character in string",
+                ));
+            }
+            if b == b'\\' {
+                let mut out = String::with_capacity(self.idx - start + 16);
+                out.push_str(&self.text[start..self.idx]);
+                self.idx += 1;
+                self.parse_escape(&mut out)?;
+                return self.parse_string_tail(out).map(Cow::Owned);
+            }
+            self.idx += 1;
+        }
+        Err(mlua::Error::runtime("Unterminated JSON string"))
+    }
+
+    fn parse_string_tail(&mut self, mut out: String) -> mlua::Result<String> {
         while let Some(ch) = self.text[self.idx..].chars().next() {
             self.idx += ch.len_utf8();
             if ch == '"' {

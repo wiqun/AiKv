@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -314,9 +315,12 @@ fn collect_overlay_range<'m>(
     end: Option<&[u8]>,
     reverse: bool,
 ) -> Vec<(&'m [u8], &'m OverlayEntry)> {
+    if end.is_some_and(|e| e <= start) {
+        return Vec::new();
+    }
+    let end_bound = end.map_or(Bound::Unbounded, Bound::Excluded);
     let mut items: Vec<(&[u8], &OverlayEntry)> = map
-        .iter()
-        .filter(|(k, _)| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
+        .range::<[u8], _>((Bound::Included(start), end_bound))
         .map(|(k, v)| (k.as_slice(), v))
         .collect();
     if reverse {
