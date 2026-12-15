@@ -94,8 +94,8 @@ impl MigrationManager {
         self.status.read().clone()
     }
 
-    pub(crate) async fn enter_slot_write(&self, slot: u16) -> RwLockReadGuard<'_, ()> {
-        self.write_gate.enter_write(slot).await
+    pub(crate) async fn enter_slots_write(&self, slots: &[u16]) -> Vec<RwLockReadGuard<'_, ()>> {
+        self.write_gate.enter_writes(slots).await
     }
 
     pub(crate) async fn migrate_slot_range(

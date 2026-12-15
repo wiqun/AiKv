@@ -11,6 +11,7 @@
 | [W] 跨节点 `PubSub`, 故障切主与重启追平 | 节点间 `PUBLISH`/`SUBSCRIBE`, 强停 Leader 后写入新数据再重启原节点 | 跨节点订阅实时投递, 剩余 2 节点自动重选主并刷新 `CLUSTER SLOTS`, 切主/选主窗口防乒乓返回 `TRYAGAIN`, 原节点重启追平全部增量 |
 | [W] 并发写入期在线迁槽与状态持久化 | 并发写入下执行 `CLUSTER MIGRATE` 迁移含 `ChunkedString`/`Hash`/`ZSet`/`EVAL` 的槽区间并重启节点 | 全程零丢写, 迁移期间准确返回 `ASK`/`MOVED`, `CLUSTER SETSLOT`/`MIGRATION STATUS` 符合预期且重启后归属保持 |
 | [W] 在线扩缩容管理命令契约 | 执行 `CLUSTER ADDNODE`, `CLUSTER REBALANCE [DRAIN]` 与 `CLUSTER DELNODE` 参数与状态校验 | 非法参数与非空节点摘除明确报错, 合法流程依次返回 `OK` 或调度任务数 |
+| [W] 集群流水线合批与热键组级写合批线性一致性 | `P=16` 混合读写流水线含报错隔离与跨槽命令, 以及 `32` 并发热键 `HINCRBY`/`ATOM.EXEC` 压测 | 每条命令返回准确结果且错误互不污染, 并发热键计数器零丢失严格线性一致 |
 
 ## 运行命令
 

@@ -162,6 +162,32 @@ impl LockManager {
         f()
     }
 
+    /// 按预计算条带集合去重升序获取异步 `KeyLock`, 供集群组级合批跨多命令一次性加锁.
+    pub(crate) async fn lock_stripes_write(&self, mut stripes: Vec<usize>) -> WriteLockGuard {
+        if stripes.is_empty() {
+            return empty_guard();
+        }
+        stripes.sort_unstable();
+        stripes.dedup();
+        if stripes.len() == 1 {
+            let key_guard = Arc::clone(&self.key_locks[stripes[0]]).lock_owned().await;
+            return WriteLockGuard {
+                _key_guards: KeyGuards::One(key_guard),
+                _slot_read_guards: SlotReadGuards::None,
+                _slot_write_guards: SlotWriteGuards::None,
+            };
+        }
+        let mut key_guards = Vec::with_capacity(stripes.len());
+        for idx in stripes {
+            key_guards.push(Arc::clone(&self.key_locks[idx]).lock_owned().await);
+        }
+        WriteLockGuard {
+            _key_guards: KeyGuards::Many(key_guards),
+            _slot_read_guards: SlotReadGuards::None,
+            _slot_write_guards: SlotWriteGuards::None,
+        }
+    }
+
     /// 显式目标键异步写锁: 集群模式仅加去重升序 `KeyLock`; 若分配了 `SlotLock` 则先加 `SlotLock::read`.
     pub async fn lock_keys_write(&self, keys: &[&[u8]]) -> WriteLockGuard {
         if keys.is_empty() {

@@ -201,7 +201,7 @@ impl Default for ClusterConfig {
             advertise_client_addr: None,
             advertise_raft_addr: None,
             snapshot_logs_threshold: 10_000,
-            raft_log_coalesce_ms: 1,
+            raft_log_coalesce_ms: 0,
             auto_balance_leaders: true,
             bootstrap: false,
             join: false,

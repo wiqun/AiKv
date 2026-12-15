@@ -21,7 +21,7 @@ flowchart LR
   - `SlotState::Migrating` / `CuttingOver` / `Importing` 结合连接 `ASKING` 标志遵循 `ASK` 重定向语义; 当目标 `DataGroup` Leader 在 `Migrating` 或 `CuttingOver` 期间收到带 `ASKING` 的请求时返回 `TRYAGAIN`, 防止自环 `ASK`; 脚本提交路径透传连接 `ASKING` 标志.
 - **线性一致读与持锁写提交 (`ADR-0005`)**:
   - 由 `ClusterNode::prepare_slot_access(slot, is_write, asking, readonly_conn)` 统一收口路由裁决 (`authorize_slot`) 与一致性就绪校验: Leader 读请求执行基于 `LeaseRead` (租约失效自动回退 `ReadIndex`) 的线性一致读, 防止切主后读取陈旧本地快照; 写命令与写型脚本先执行本地当前任期已应用状态快速校验, 仅在刚切主尚未应用当前任期日志时回退线性读;
-  - 写命令与 `EVAL`/`EVALSHA` 在 `SlotLock` / `KeyLock` 保护下生成 `StorageBatch` 并通过 `ClusterNode::commit_slot_batch(prepared, asking, batch)` 提交至所属 `DataGroup` (无槽跨组批由 `ClusterNode` 内部按 `RouteSnapshot` 拆组提交), 共识落盘返回后才释放写锁;
+  - 常规写命令与 `ATOM.EXEC` 支持按锁条带撞键合批 + 异键并发流水线提交与网络流水线合批: 在全部目标 `KeyLock` 持有期间于隔离覆盖层按顺序执行 (单条报错仅丢弃该条增量, 不污染同伴), 合并为单次跨槽门禁的 `StorageBatch` 并提交单条 Raft 共识日志, 共识落盘返回后才释放锁 (严格保持零未提交脏读与线性一致性); 纯只读流水线按 `DataGroup` 去重仅执行一次线性化检查; `EVAL`/`EVALSHA` 仍持 `KeyLock` 独立提交并透传 `ASKING` 标志;
   - 若 `openraft` 在极短切主瞬间返回 `ForwardToLeader`, 按 `ForwardReason` 映射: `LeadershipTransfer` 或 `LeaseExpired` 返回 `Error::TryAgain(...)` 防跨节点 `MOVED` 乒乓, 其余明确新主返回 `Error::Moved { slot, addr }` 供客户端刷新路由重试;
   - `Dispatcher` 每次返回 `Error::Moved` 或 `Error::Ask` 时自动递增 `ServerMetrics` 对应重定向计数器.
 - **后台 Leader 同步与全节点 `Pub/Sub`**:

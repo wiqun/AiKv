@@ -475,3 +475,118 @@ async fn srv_clu_04_six_node_bootstrap_enforces_rf3_and_meta_voter_cap() {
         s.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srv_clu_05_cluster_pipeline_and_hot_key_coalescer_linearizability() {
+    let specs = make_3node_specs(4);
+    let nodes = start_cluster(&specs).await;
+
+    let hot_key = b"{hot_p2}:k";
+    let slot = key_slot(hot_key);
+    let l_idx = find_slot_leader_idx(&nodes, slot);
+    let f_idx = (l_idx + 1) % nodes.len();
+    let leader_addr = nodes[l_idx].local_addr();
+
+    // 1. P=16 混合读写流水线 + 错型隔离 + 跨槽/非Leader精准报错
+    {
+        let mut lc = RespClient::connect(leader_addr).await;
+        let mut frames: Vec<RespValue> = Vec::new();
+        for i in 0..16 {
+            let arg = format!("v{i}");
+            frames.push(RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(Bytes::from_static(b"HSET"))),
+                RespValue::BulkString(Some(Bytes::from_static(hot_key))),
+                RespValue::BulkString(Some(Bytes::from(format!("f{i}")))),
+                RespValue::BulkString(Some(Bytes::from(arg))),
+            ])));
+        }
+        // 紧跟一条同键读取与一条错误命令 (INCR Hash 应报错而不污染前序 HSET)
+        frames.push(RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"HGET"))),
+            RespValue::BulkString(Some(Bytes::from_static(hot_key))),
+            RespValue::BulkString(Some(Bytes::from_static(b"f15"))),
+        ])));
+        frames.push(RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"INCR"))),
+            RespValue::BulkString(Some(Bytes::from_static(hot_key))),
+        ])));
+        frames.push(RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"MSET"))),
+            RespValue::BulkString(Some(Bytes::from_static(hot_key))),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{other_slot_p2}:k"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"2"))),
+        ])));
+
+        let mut wire = Vec::new();
+        for f in &frames {
+            wire.extend_from_slice(&encode_bytes(f, ProtocolVersion::Resp2));
+        }
+        lc.stream.write_all(&wire).await.expect("write pipeline");
+        for _ in 0..16 {
+            assert_eq!(lc.read_reply().await, RespValue::Integer(1));
+        }
+        assert_eq!(
+            lc.read_reply().await,
+            RespValue::BulkString(Some(Bytes::from_static(b"v15")))
+        );
+        assert!(matches!(lc.read_reply().await, RespValue::Error(_)));
+        assert!(matches!(
+            lc.read_reply().await,
+            RespValue::Error(ref msg) if msg.contains("CROSSSLOT")
+        ));
+    }
+
+    // 2. 32 并发任务同时对同一热键执行 HINCRBY 与 ATOM.EXEC, 验证零丢失严格线性一致
+    let cnt_key = b"{hot_p2}:cnt";
+    let atom_key = b"{hot_p2}:atom";
+    let atom_payload = format!(
+        r#"[["INCR","{}"],["HSET","{}","last","ok"]]"#,
+        std::str::from_utf8(atom_key).expect("utf8"),
+        std::str::from_utf8(hot_key).expect("utf8"),
+    );
+    let mut tasks = Vec::new();
+    for t in 0..32usize {
+        let ap = atom_payload.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut c = RespClient::connect(leader_addr).await;
+            for _ in 0..10 {
+                if t % 2 == 0 {
+                    assert!(matches!(
+                        c.cmd(&[b"HINCRBY", cnt_key, b"c", b"1"]).await,
+                        RespValue::Integer(v) if v > 0
+                    ));
+                } else {
+                    assert!(matches!(
+                        c.cmd(&[b"ATOM.EXEC", ap.as_bytes()]).await,
+                        RespValue::Array(Some(ref arr)) if arr.len() == 2
+                    ));
+                }
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("join hot task");
+    }
+
+    let mut lc = RespClient::connect(leader_addr).await;
+    assert_eq!(
+        lc.cmd(&[b"HGET", cnt_key, b"c"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"160")))
+    );
+    assert_eq!(
+        lc.cmd(&[b"GET", atom_key]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"160")))
+    );
+
+    // 3. Follower 上发写请求仍精确返回 MOVED
+    let mut fc = RespClient::connect(nodes[f_idx].local_addr()).await;
+    assert!(matches!(
+        fc.cmd(&[b"SET", cnt_key, b"x"]).await,
+        RespValue::Error(ref msg) if msg.starts_with(&format!("MOVED {slot} "))
+    ));
+
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}

@@ -134,7 +134,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::bootstrap` | `bool` | `false` | 为 `true` 时负责初始化 `MetaRaft` 与全部 `DataGroup` 成员 |
 | `ClusterConfig::peers` | `Vec<ClusterPeerConfig>` | `[]` | 集群启用时校验无重复 `node_id` 且各 `client_addr`/`raft_addr` 非空 |
 | `ClusterConfig::snapshot_logs_threshold` | `u64` | `10_000` | `>= 1` (触发 Raft 日志快照阈值) |
-| `ClusterConfig::raft_log_coalesce_ms` | `u64` | `1` | `<= 100` (`RaftLogDB` 追加合批窗口毫秒, `0` 表示不等待) |
+| `ClusterConfig::raft_log_coalesce_ms` | `u64` | `0` | `<= 100` (`RaftLogDB` 追加合批窗口毫秒, `0` 表示不等待, 收到即刻排空队列已有跨组条目并刷盘) |
 | `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |
 | `ClusterConfig::replication_factor` | `u16` | `3` | `>= 1` (每个 `DataGroup` 目标副本数) |
 | `ClusterConfig::meta_voter_cap` | `u16` | `3` | `>= 1` (`MetaRaft` 最大 Voter 数量, 超出节点以 Learner 加入) |
