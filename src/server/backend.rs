@@ -56,6 +56,15 @@ impl ExecutionBackend {
         }
     }
 
+    pub(crate) fn cluster_write_queue_stats(
+        &self,
+    ) -> Option<crate::server::cluster_coalescer::ClusterWriteQueueStats> {
+        match self {
+            Self::Standalone(_) => None,
+            Self::Cluster(c) => Some(c.write_queue_stats()),
+        }
+    }
+
     pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
         match self {
             Self::Standalone(s) => s.pubsub.publish(channel, payload),
