@@ -1,6 +1,6 @@
 //! 线程独占 `!Send` `Lua 5.1` 沙箱 (`LuaSandbox`), 隔离环境与 `CommandEngine` 委托.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,8 +14,11 @@ use crate::common::{CommandFlags, CommandMeta, Error, Result, ScriptConfig, look
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::cache::{CachedScript, sha1_hex};
-use crate::script::convert::{lua_arg_to_bytes, lua_to_resp, make_kv_table, resp_to_lua};
-use crate::script::pool::ActiveFlags;
+use crate::script::convert::{
+    InternedStrings, lua_arg_to_bytes, lua_to_resp_interned, make_kv_table_interned,
+    resp_to_lua_interned,
+};
+use crate::script::pool::{SlotActiveGuard, WorkerActiveSlot};
 use crate::script::{bit, cjson};
 use crate::storage::{StorageBatch, StoreView, TxOverlay};
 
@@ -49,21 +52,44 @@ pub struct ScriptOutput {
     pub batch: StorageBatch,
 }
 
+/// 流水线合批单条脚本执行输入.
+pub(crate) struct BatchEvalItem {
+    pub(crate) entry: Arc<CachedScript>,
+    pub(crate) keys: Vec<Bytes>,
+    pub(crate) argv: Vec<Bytes>,
+    pub(crate) read_only: bool,
+}
+
+/// 流水线合批脚本工作线程输入.
+pub(crate) struct WorkerBatchInput {
+    pub(crate) view: Arc<dyn StoreView>,
+    pub(crate) items: Vec<BatchEvalItem>,
+}
+
+/// 流水线合批脚本执行结果.
+#[derive(Debug)]
+pub(crate) struct ScriptBatchOutput {
+    pub(crate) results: Vec<Result<RespValue>>,
+    pub(crate) batch: StorageBatch,
+}
+
 pub(crate) struct WorkerExecInput {
     pub(crate) entry: Arc<CachedScript>,
     pub(crate) view: Arc<dyn StoreView>,
     pub(crate) keys: Vec<Bytes>,
     pub(crate) argv: Vec<Bytes>,
     pub(crate) read_only: bool,
-    pub(crate) flags: Arc<ActiveFlags>,
 }
 
 struct ActiveExec {
     overlay: TxOverlay<'static>,
     read_only: bool,
     resp3: bool,
-    flags: Arc<ActiveFlags>,
+    dirty: bool,
+    req_id: u64,
+    slot: Arc<WorkerActiveSlot>,
     started: Instant,
+    args_buf: Vec<Bytes>,
 }
 
 struct ActiveGuardReset<'a>(&'a Rc<RefCell<Option<ActiveExec>>>);
@@ -79,12 +105,15 @@ impl Drop for ActiveGuardReset<'_> {
 /// 线程独占 `!Send` `Lua 5.1` 沙箱实例.
 pub(crate) struct LuaSandbox {
     lua: Lua,
+    interned: InternedStrings,
     exec_env: Table,
+    env_dirty: Rc<Cell<bool>>,
     keys_tbl: Table,
     argv_tbl: Table,
     active: Rc<RefCell<Option<ActiveExec>>>,
-    compiled: FxHashMap<String, mlua::Function>,
-    compiled_order: VecDeque<String>,
+    compiled: FxHashMap<u64, mlua::Function>,
+    compiled_order: VecDeque<u64>,
+    scratch_args: Vec<Bytes>,
     local_epoch: u64,
     timeout: Duration,
     max_compiled: usize,
@@ -133,8 +162,10 @@ impl LuaSandbox {
         cjson::install(&lua)?;
         bit::install(&lua)?;
 
+        let interned =
+            InternedStrings::new(&lua).map_err(|e| map_lua_err("intern lua strings", e))?;
         let active: Rc<RefCell<Option<ActiveExec>>> = Rc::new(RefCell::new(None));
-        let frozen_redis = build_frozen_redis(&lua, engine, Rc::clone(&active))?;
+        let frozen_redis = build_frozen_redis(&lua, engine, Rc::clone(&active), &interned)?;
         let globals = lua.globals();
         let frozen_globals = freeze_table(&lua, globals.clone())?;
         globals
@@ -143,19 +174,34 @@ impl LuaSandbox {
         globals
             .raw_set("redis", frozen_redis)
             .map_err(|e| map_lua_err("install redis", e))?;
-        let env_mt = build_env_mt(&lua, &globals)?;
-        let exec_env = lua
-            .create_table_with_capacity(0, 4)
-            .map_err(|e| map_lua_err("create exec_env", e))?;
-        exec_env
-            .set_metatable(Some(env_mt))
-            .map_err(|e| map_lua_err("set exec_env metatable", e))?;
         let keys_tbl = lua
             .create_table_with_capacity(8, 0)
             .map_err(|e| map_lua_err("create keys_tbl", e))?;
         let argv_tbl = lua
             .create_table_with_capacity(8, 0)
             .map_err(|e| map_lua_err("create argv_tbl", e))?;
+        // 将 KEYS/ARGV 固定挂在只读中间层 env_base, exec_env 仅在脚本写裸全局变量时标脏并在退出时清理
+        let env_base = lua
+            .create_table_with_capacity(0, 2)
+            .map_err(|e| map_lua_err("create env_base", e))?;
+        env_base
+            .raw_set(interned.keys.clone(), keys_tbl.clone())
+            .map_err(|e| map_lua_err("set env_base KEYS", e))?;
+        env_base
+            .raw_set(interned.argv.clone(), argv_tbl.clone())
+            .map_err(|e| map_lua_err("set env_base ARGV", e))?;
+        let base_mt = build_env_mt(&lua, &globals)?;
+        env_base
+            .set_metatable(Some(base_mt))
+            .map_err(|e| map_lua_err("set env_base metatable", e))?;
+        let env_dirty = Rc::new(Cell::new(false));
+        let env_mt = build_tracked_env_mt(&lua, &env_base, &env_dirty)?;
+        let exec_env = lua
+            .create_table_with_capacity(0, 4)
+            .map_err(|e| map_lua_err("create exec_env", e))?;
+        exec_env
+            .set_metatable(Some(env_mt))
+            .map_err(|e| map_lua_err("set exec_env metatable", e))?;
 
         lua.set_memory_limit(cfg.memory_limit_bytes)
             .map_err(|e| map_lua_err("failed to set memory limit", e))?;
@@ -164,12 +210,15 @@ impl LuaSandbox {
 
         Ok(Self {
             lua,
+            interned,
             exec_env,
+            env_dirty,
             keys_tbl,
             argv_tbl,
             active,
             compiled: FxHashMap::default(),
             compiled_order: VecDeque::new(),
+            scratch_args: Vec::with_capacity(8),
             local_epoch: 0,
             timeout,
             max_compiled: cfg.cache_max_scripts.max(1),
@@ -191,28 +240,52 @@ impl LuaSandbox {
     pub(crate) fn execute(
         &mut self,
         current_epoch: u64,
+        req_id: u64,
+        slot: &Arc<WorkerActiveSlot>,
         req: &WorkerExecInput,
     ) -> Result<ScriptOutput> {
+        slot.begin(req_id);
+        let _slot_guard = SlotActiveGuard::new(slot);
         self.sync_epoch(current_epoch);
-        self.ensure_compiled(&req.entry.sha1, &req.entry.source)?;
+        self.ensure_compiled(&req.entry)?;
         *self.active.borrow_mut() = Some(ActiveExec {
             overlay: TxOverlay::from_arc(Arc::clone(&req.view)),
             read_only: req.read_only,
             resp3: false,
-            flags: Arc::clone(&req.flags),
+            dirty: false,
+            req_id,
+            slot: Arc::clone(slot),
             started: Instant::now(),
+            args_buf: std::mem::take(&mut self.scratch_args),
         });
         let _reset = ActiveGuardReset(&self.active);
 
-        self.prepare_invocation_env(&req.keys, &req.argv)
-            .map_err(|e| map_lua_err("build script env", e))?;
+        if let Err(e) = self.prepare_invocation_env(&req.keys, &req.argv) {
+            self.clear_invocation_env();
+            if let Some(mut st) = self.active.borrow_mut().take() {
+                st.args_buf.clear();
+                self.scratch_args = st.args_buf;
+            }
+            if matches!(e, mlua::Error::MemoryError(_)) {
+                let _ = self.lua.gc_collect();
+            }
+            return Err(map_lua_err("build script env", e));
+        }
         let func = self
             .compiled
-            .get(req.entry.sha1.as_str())
+            .get(&req.entry.id)
             .ok_or_else(|| Error::Script("compiled script missing".into()))?;
         let call_res = func.call::<Value>(());
         self.clear_invocation_env();
         let exec_state = self.active.borrow_mut().take();
+        let mut batch = StorageBatch::new();
+        if let Some(mut st) = exec_state {
+            st.args_buf.clear();
+            self.scratch_args = st.args_buf;
+            if call_res.is_ok() {
+                batch = st.overlay.into_batch();
+            }
+        }
 
         let lua_val = match call_res {
             Ok(v) => v,
@@ -224,11 +297,122 @@ impl LuaSandbox {
                 return Err(translate_runtime_error(err));
             }
         };
-        let resp = lua_to_resp(lua_val)?;
-        let batch = exec_state
-            .map(|s| s.overlay.into_batch())
-            .unwrap_or_default();
+        let resp = lua_to_resp_interned(&self.interned, lua_val)?;
         Ok(ScriptOutput { value: resp, batch })
+    }
+
+    pub(crate) fn execute_batch(
+        &mut self,
+        current_epoch: u64,
+        req_id: u64,
+        slot: &Arc<WorkerActiveSlot>,
+        input: &WorkerBatchInput,
+    ) -> Result<ScriptBatchOutput> {
+        slot.begin(req_id);
+        let _slot_guard = SlotActiveGuard::new(slot);
+        self.sync_epoch(current_epoch);
+        *self.active.borrow_mut() = Some(ActiveExec {
+            overlay: TxOverlay::from_arc(Arc::clone(&input.view)),
+            read_only: true,
+            resp3: false,
+            dirty: false,
+            req_id,
+            slot: Arc::clone(slot),
+            started: Instant::now(),
+            args_buf: std::mem::take(&mut self.scratch_args),
+        });
+        let _reset = ActiveGuardReset(&self.active);
+
+        let mut results = Vec::with_capacity(input.items.len());
+        for item in &input.items {
+            if slot.is_cancelled(req_id) {
+                results.push(Err(Error::Script(
+                    "Error running script: Script killed by user with SCRIPT KILL.".into(),
+                )));
+                continue;
+            }
+            if let Err(err) = self.ensure_compiled(&item.entry) {
+                results.push(Err(err));
+                continue;
+            }
+            {
+                let mut guard = self.active.borrow_mut();
+                if let Some(st) = guard.as_mut() {
+                    st.read_only = item.read_only;
+                    st.resp3 = false;
+                    st.started = Instant::now();
+                    if !item.read_only {
+                        st.overlay.begin_savepoint();
+                    }
+                }
+            }
+            if let Err(e) = self.prepare_invocation_env(&item.keys, &item.argv) {
+                self.clear_invocation_env();
+                if !item.read_only
+                    && let Some(st) = self.active.borrow_mut().as_mut()
+                {
+                    st.overlay.rollback_savepoint();
+                }
+                results.push(Err(map_lua_err("build script env", e)));
+                continue;
+            }
+            let call_res = match self.compiled.get(&item.entry.id) {
+                Some(func) => func.call::<Value>(()),
+                None => {
+                    self.clear_invocation_env();
+                    if !item.read_only
+                        && let Some(st) = self.active.borrow_mut().as_mut()
+                    {
+                        st.overlay.rollback_savepoint();
+                    }
+                    results.push(Err(Error::Script("compiled script missing".into())));
+                    continue;
+                }
+            };
+            self.clear_invocation_env();
+            match call_res {
+                Ok(lua_val) => match lua_to_resp_interned(&self.interned, lua_val) {
+                    Ok(resp) => {
+                        if !item.read_only
+                            && let Some(st) = self.active.borrow_mut().as_mut()
+                        {
+                            st.overlay.commit_savepoint();
+                        }
+                        results.push(Ok(resp));
+                    }
+                    Err(err) => {
+                        if !item.read_only
+                            && let Some(st) = self.active.borrow_mut().as_mut()
+                        {
+                            st.overlay.rollback_savepoint();
+                        }
+                        results.push(Err(err));
+                    }
+                },
+                Err(err) => {
+                    if !item.read_only
+                        && let Some(st) = self.active.borrow_mut().as_mut()
+                    {
+                        st.overlay.rollback_savepoint();
+                    }
+                    if matches!(err, mlua::Error::MemoryError(_)) {
+                        let _ = self.lua.gc_collect();
+                    }
+                    install_exec_hook(&self.lua, &self.active, self.timeout);
+                    results.push(Err(translate_runtime_error(err)));
+                }
+            }
+        }
+
+        let exec_state = self.active.borrow_mut().take();
+        let batch = if let Some(mut st) = exec_state {
+            st.args_buf.clear();
+            self.scratch_args = st.args_buf;
+            st.overlay.into_batch()
+        } else {
+            StorageBatch::new()
+        };
+        Ok(ScriptBatchOutput { results, batch })
     }
 
     fn prepare_invocation_env(&self, keys: &[Bytes], argv: &[Bytes]) -> mlua::Result<()> {
@@ -238,13 +422,14 @@ impl LuaSandbox {
         for (i, a) in argv.iter().enumerate() {
             self.argv_tbl.raw_set(i + 1, self.lua.create_string(a)?)?;
         }
-        self.exec_env.raw_set("KEYS", self.keys_tbl.clone())?;
-        self.exec_env.raw_set("ARGV", self.argv_tbl.clone())?;
         Ok(())
     }
 
     fn clear_invocation_env(&self) {
-        let _ = self.exec_env.clear();
+        if self.env_dirty.get() {
+            let _ = self.exec_env.clear();
+            self.env_dirty.set(false);
+        }
         let _ = self.keys_tbl.clear();
         let _ = self.argv_tbl.clear();
     }
@@ -260,14 +445,14 @@ impl LuaSandbox {
         self.local_epoch = current_epoch;
     }
 
-    fn ensure_compiled(&mut self, sha1: &str, source: &[u8]) -> Result<()> {
-        if self.compiled.contains_key(sha1) {
+    fn ensure_compiled(&mut self, entry: &CachedScript) -> Result<()> {
+        if self.compiled.contains_key(&entry.id) {
             return Ok(());
         }
         let func = self
             .lua
-            .load(source)
-            .set_name(format!("@user_script:{sha1}"))
+            .load(entry.source.as_ref())
+            .set_name(format!("@user_script:{}", entry.sha1))
             .into_function()
             .map_err(|e| map_lua_err("Error compiling script", e))?;
         func.set_environment(self.exec_env.clone())
@@ -277,8 +462,8 @@ impl LuaSandbox {
         {
             self.compiled.remove(&old);
         }
-        self.compiled.insert(sha1.to_string(), func);
-        self.compiled_order.push_back(sha1.to_string());
+        self.compiled.insert(entry.id, func);
+        self.compiled_order.push_back(entry.id);
         Ok(())
     }
 }
@@ -294,25 +479,48 @@ fn build_env_mt(lua: &Lua, globals: &Table) -> Result<Table> {
     Ok(mt)
 }
 
+fn build_tracked_env_mt(lua: &Lua, env_base: &Table, dirty: &Rc<Cell<bool>>) -> Result<Table> {
+    let mt = lua
+        .create_table_with_capacity(0, 3)
+        .map_err(|e| map_lua_err("tracked env metatable", e))?;
+    let dirty_flag = Rc::clone(dirty);
+    let newindex = lua
+        .create_function(move |_, (tbl, k, v): (Table, Value, Value)| {
+            dirty_flag.set(true);
+            tbl.raw_set(k, v)
+        })
+        .map_err(|e| map_lua_err("tracked env __newindex", e))?;
+    mt.raw_set("__index", env_base.clone())
+        .map_err(|e| map_lua_err("tracked env __index", e))?;
+    mt.raw_set("__newindex", newindex)
+        .map_err(|e| map_lua_err("tracked env __newindex set", e))?;
+    mt.raw_set("__metatable", false)
+        .map_err(|e| map_lua_err("tracked env __metatable", e))?;
+    Ok(mt)
+}
+
 fn build_frozen_redis(
     lua: &Lua,
     engine: Arc<CommandEngine>,
     active: Rc<RefCell<Option<ActiveExec>>>,
+    interned: &InternedStrings,
 ) -> Result<Table> {
     let redis = lua
         .create_table_with_capacity(0, 11)
         .map_err(|e| map_lua_err("redis table", e))?;
     let call_eng = Arc::clone(&engine);
     let call_st = Rc::clone(&active);
+    let call_int = interned.clone();
     let call_fn = lua
         .create_function(move |lua, args: MultiValue| {
-            redis_dispatch(lua, &call_eng, &call_st, args, false)
+            redis_dispatch(lua, &call_eng, &call_st, &call_int, args, false)
         })
         .map_err(|e| map_lua_err("redis.call", e))?;
     let pcall_st = Rc::clone(&active);
+    let pcall_int = interned.clone();
     let pcall_fn = lua
         .create_function(move |lua, args: MultiValue| {
-            redis_dispatch(lua, &engine, &pcall_st, args, true)
+            redis_dispatch(lua, &engine, &pcall_st, &pcall_int, args, true)
         })
         .map_err(|e| map_lua_err("redis.pcall", e))?;
     let setresp_fn = lua
@@ -338,7 +546,7 @@ fn build_frozen_redis(
     redis
         .raw_set("setresp", setresp_fn)
         .map_err(|e| map_lua_err("set redis.setresp", e))?;
-    install_redis_helpers(lua, &redis).map_err(|e| map_lua_err("redis helpers", e))?;
+    install_redis_helpers(lua, &redis, interned).map_err(|e| map_lua_err("redis helpers", e))?;
     freeze_table(lua, redis)
 }
 
@@ -353,7 +561,7 @@ fn install_exec_hook(lua: &Lua, active: &Rc<RefCell<Option<ActiveExec>>>, timeou
             let Some(st) = guard.as_ref() else {
                 return Ok(VmState::Continue);
             };
-            if st.flags.is_cancelled() {
+            if st.slot.is_cancelled(st.req_id) {
                 return Err(mlua::Error::RuntimeError(
                     "Script killed by user with SCRIPT KILL.".into(),
                 ));
@@ -389,17 +597,19 @@ fn harden_stdlib(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
-fn install_redis_helpers(lua: &Lua, redis: &Table) -> mlua::Result<()> {
+fn install_redis_helpers(lua: &Lua, redis: &Table, interned: &InternedStrings) -> mlua::Result<()> {
+    let ok_key = interned.ok.clone();
     redis.set(
         "status_reply",
-        lua.create_function(|lua, msg: mlua::LuaString| {
-            make_kv_table(lua, "ok", &String::from_utf8_lossy(&msg.as_bytes()))
+        lua.create_function(move |lua, msg: mlua::LuaString| {
+            make_kv_table_interned(lua, &ok_key, &String::from_utf8_lossy(&msg.as_bytes()))
         })?,
     )?;
+    let err_key = interned.err.clone();
     redis.set(
         "error_reply",
-        lua.create_function(|lua, msg: mlua::LuaString| {
-            make_kv_table(lua, "err", &String::from_utf8_lossy(&msg.as_bytes()))
+        lua.create_function(move |lua, msg: mlua::LuaString| {
+            make_kv_table_interned(lua, &err_key, &String::from_utf8_lossy(&msg.as_bytes()))
         })?,
     )?;
     redis.set(
@@ -439,47 +649,68 @@ fn redis_dispatch(
     lua: &Lua,
     engine: &CommandEngine,
     active: &Rc<RefCell<Option<ActiveExec>>>,
+    interned: &InternedStrings,
     args: MultiValue,
     is_pcall: bool,
 ) -> mlua::Result<Value> {
-    let mut cmd_args = Vec::with_capacity(args.len().saturating_sub(1));
     let mut iter = args.into_iter();
     let Some(cmd_val) = iter.next() else {
         return handle_cmd_err(
             lua,
+            interned,
             Error::Script("Please specify at least one argument for redis.call()".into()),
             is_pcall,
         );
     };
-    let cmd_bytes = lua_arg_to_bytes(&cmd_val)?;
-    for v in iter {
-        cmd_args.push(lua_arg_to_bytes(&v)?);
-    }
 
     let mut guard = active.borrow_mut();
     let Some(st) = guard.as_mut() else {
         return Err(mlua::Error::runtime("No active script execution"));
     };
-    let meta = match resolve_script_cmd(&cmd_bytes, st.read_only) {
-        Ok(m) => m,
-        Err(err) => return handle_cmd_err(lua, err, is_pcall),
+    let meta = match &cmd_val {
+        Value::String(s) => match resolve_script_cmd(&s.as_bytes(), st.read_only) {
+            Ok(m) => m,
+            Err(err) => return handle_cmd_err(lua, interned, err, is_pcall),
+        },
+        _ => {
+            let cmd_bytes = lua_arg_to_bytes(&cmd_val)?;
+            match resolve_script_cmd(&cmd_bytes, st.read_only) {
+                Ok(m) => m,
+                Err(err) => return handle_cmd_err(lua, interned, err, is_pcall),
+            }
+        }
     };
+    st.args_buf.clear();
+    for v in iter {
+        st.args_buf.push(lua_arg_to_bytes(&v)?);
+    }
     let resp3 = st.resp3;
-    let res = engine.execute_meta_in_overlay(&mut st.overlay, meta, &cmd_args);
-    if !st.overlay.is_empty() || meta.flags.contains(CommandFlags::WRITE) {
-        st.flags.mark_dirty();
+    let res = engine.execute_meta_in_overlay(&mut st.overlay, meta, &st.args_buf);
+    st.args_buf.clear();
+    if !st.dirty && (meta.flags.contains(CommandFlags::WRITE) || !st.overlay.is_empty()) {
+        st.dirty = true;
+        st.slot.mark_dirty(st.req_id);
     }
     drop(guard);
     match res {
-        Ok(resp) => resp_to_lua(lua, resp, resp3),
-        Err(err) => handle_cmd_err(lua, err, is_pcall),
+        Ok(resp) => resp_to_lua_interned(lua, interned, resp, resp3),
+        Err(err) => handle_cmd_err(lua, interned, err, is_pcall),
     }
 }
 
-fn handle_cmd_err(lua: &Lua, err: Error, is_pcall: bool) -> mlua::Result<Value> {
+fn handle_cmd_err(
+    lua: &Lua,
+    interned: &InternedStrings,
+    err: Error,
+    is_pcall: bool,
+) -> mlua::Result<Value> {
     let text = err.to_resp_error();
     if is_pcall {
-        Ok(Value::Table(make_kv_table(lua, "err", &text)?))
+        Ok(Value::Table(make_kv_table_interned(
+            lua,
+            &interned.err,
+            &text,
+        )?))
     } else {
         Err(mlua::Error::RuntimeError(text))
     }

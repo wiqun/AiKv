@@ -105,6 +105,7 @@ enum OverlayStorage {
 pub struct TxOverlay<'a> {
     base: OverlayBase<'a>,
     storage: OverlayStorage,
+    undo: Option<Vec<(CfKind, Vec<u8>, Option<OverlayEntry>)>>,
 }
 
 impl<'a> TxOverlay<'a> {
@@ -112,6 +113,7 @@ impl<'a> TxOverlay<'a> {
         Self {
             base: OverlayBase::Borrowed(base),
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
+            undo: None,
         }
     }
 
@@ -120,13 +122,45 @@ impl<'a> TxOverlay<'a> {
         Self {
             base: OverlayBase::Borrowed(base),
             storage: OverlayStorage::Direct(StorageBatch::new()),
+            undo: None,
+        }
+    }
+
+    /// 开启批内单条脚本保存点: 记录后续覆盖层变更前镜像, 支持单条报错精确回滚.
+    pub fn begin_savepoint(&mut self) {
+        self.undo = Some(Vec::new());
+    }
+
+    /// 提交当前保存点并丢弃回滚日志.
+    pub fn commit_savepoint(&mut self) {
+        self.undo = None;
+    }
+
+    /// 逆序回滚当前保存点期间对覆盖层的全部写入与删除.
+    pub fn rollback_savepoint(&mut self) {
+        if let (OverlayStorage::Map(cfs), Some(log)) = (&mut self.storage, self.undo.take()) {
+            for (cf, key, prev) in log.into_iter().rev() {
+                match prev {
+                    Some(entry) => {
+                        cfs[cf as usize].insert(key, entry);
+                    }
+                    None => {
+                        cfs[cf as usize].remove(&key);
+                    }
+                }
+            }
         }
     }
 
     pub fn put(&mut self, cf: CfKind, key: Vec<u8>, value: Vec<u8>) {
         match &mut self.storage {
             OverlayStorage::Map(cfs) => {
-                cfs[cf as usize].insert(key, OverlayEntry::Put(value));
+                if let Some(log) = &mut self.undo {
+                    let prev = cfs[cf as usize].insert(key.clone(), OverlayEntry::Put(value));
+                    log.push((cf, key, prev));
+                } else {
+                    cfs[cf as usize].insert(key, OverlayEntry::Put(value));
+                }
             }
             OverlayStorage::Direct(batch) => {
                 batch.push(StorageOp::Put { cf, key, value });
@@ -137,7 +171,12 @@ impl<'a> TxOverlay<'a> {
     pub fn delete(&mut self, cf: CfKind, key: Vec<u8>) {
         match &mut self.storage {
             OverlayStorage::Map(cfs) => {
-                cfs[cf as usize].insert(key, OverlayEntry::Delete);
+                if let Some(log) = &mut self.undo {
+                    let prev = cfs[cf as usize].insert(key.clone(), OverlayEntry::Delete);
+                    log.push((cf, key, prev));
+                } else {
+                    cfs[cf as usize].insert(key, OverlayEntry::Delete);
+                }
             }
             OverlayStorage::Direct(batch) => {
                 batch.push(StorageOp::Delete { cf, key });
@@ -256,6 +295,7 @@ impl TxOverlay<'static> {
         Self {
             base: OverlayBase::Owned(base),
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
+            undo: None,
         }
     }
 }
@@ -577,5 +617,41 @@ pub(crate) mod tests {
         );
         let batch = batch_ov.into_batch();
         assert_eq!(batch.len(), 2);
+    }
+
+    #[test]
+    fn tx_overlay_savepoint_commit_and_rollback() {
+        let base = MemStoreView::default();
+        base.insert(CfKind::Meta, b"k3", b"v3_base");
+        let mut ov = TxOverlay::new(&base);
+
+        // 先写入 k1 并提交保存点
+        ov.begin_savepoint();
+        ov.put(CfKind::Meta, b"k1".to_vec(), b"v1".to_vec());
+        ov.commit_savepoint();
+
+        // 开启新保存点: 覆写 k1, 新增 k2, 删除 k3, 再整组回滚
+        ov.begin_savepoint();
+        ov.put(CfKind::Meta, b"k1".to_vec(), b"v1_bad".to_vec());
+        ov.put(CfKind::Meta, b"k2".to_vec(), b"v2_bad".to_vec());
+        ov.delete(CfKind::Meta, b"k3".to_vec());
+        assert_eq!(
+            ov.get_pinned(CfKind::Meta, b"k1").expect("in-sp k1"),
+            Some(Bytes::from_static(b"v1_bad"))
+        );
+        assert_eq!(ov.get_pinned(CfKind::Meta, b"k3").expect("in-sp k3"), None);
+
+        ov.rollback_savepoint();
+        assert_eq!(
+            ov.get_pinned(CfKind::Meta, b"k1").expect("after k1"),
+            Some(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(ov.get_pinned(CfKind::Meta, b"k2").expect("after k2"), None);
+        assert_eq!(
+            ov.get_pinned(CfKind::Meta, b"k3").expect("after k3"),
+            Some(Bytes::from_static(b"v3_base"))
+        );
+        let batch = ov.into_batch();
+        assert_eq!(batch.len(), 1);
     }
 }

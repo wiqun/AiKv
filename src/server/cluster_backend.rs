@@ -14,6 +14,7 @@ use crate::server::backend::{BatchItem, execute_dbsize, has_single_first_key, su
 use crate::server::cluster_cmd::dispatch_cluster_cmd;
 use crate::server::cluster_coalescer::ClusterWriteCoalescer;
 use crate::server::locks::LockManager;
+use crate::server::script_batch::{ScriptPipelineItem, execute_cluster_script_pipeline};
 use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, DataSnapshot, StoreView};
 
@@ -404,20 +405,29 @@ impl ClusterBackend {
     ) -> Result<RespValue> {
         let key_refs: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
         let slot = single_slot(key_refs.iter().copied())?;
-        if !read_only && let Some(s) = slot {
-            self.cluster
-                .authorize_slot(s, true, asking, readonly_conn)?;
-        }
+        let pre_gid = if !read_only && let Some(s) = slot {
+            Some(
+                self.cluster
+                    .authorize_slot(s, true, asking, readonly_conn)?,
+            )
+        } else {
+            None
+        };
         // 集群脚本按 Redis Cluster 规范仅访问 KEYS 声明的键, 用 Key 级写锁代替整 Slot 排他锁以释放并发度
         let _guard = if read_only {
             None
         } else {
             Some(self.locks.lock_keys_write(&key_refs).await)
         };
-        let prepared = self
-            .cluster
-            .prepare_slot_access(slot, !read_only, asking, readonly_conn)
-            .await?;
+        let prepared = if let Some(s) = slot
+            && let Some(gid) = pre_gid
+        {
+            Some(self.cluster.prepare_authorized_write(s, gid).await?)
+        } else {
+            self.cluster
+                .prepare_slot_access(slot, !read_only, asking, readonly_conn)
+                .await?
+        };
         let view: Arc<dyn StoreView> = if !read_only && !keys.is_empty() {
             Arc::clone(self.cluster.data_db()) as Arc<dyn StoreView>
         } else {
@@ -442,6 +452,16 @@ impl ClusterBackend {
                 .await?;
         }
         Ok(out.value)
+    }
+
+    pub(crate) async fn execute_script_pipeline(
+        &self,
+        scripts: &ScriptRuntime,
+        items: Vec<ScriptPipelineItem>,
+        readonly_conn: bool,
+    ) -> Result<Vec<Result<RespValue>>> {
+        execute_cluster_script_pipeline(&self.cluster, &self.locks, scripts, items, readonly_conn)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,7 +556,7 @@ fn extract_item_slot(meta: &'static CommandMeta, args: &[Bytes]) -> Result<Optio
     single_slot(keys.iter().copied())
 }
 
-fn clone_batch_err(err: &Error) -> Error {
+pub(super) fn clone_batch_err(err: &Error) -> Error {
     match err {
         Error::Moved { slot, addr } => Error::Moved {
             slot: *slot,

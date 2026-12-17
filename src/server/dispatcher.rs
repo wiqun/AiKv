@@ -17,6 +17,7 @@ use crate::script::ScriptRuntime;
 use crate::server::ServerRuntimeInfo;
 use crate::server::admin::{ConnMeta, dispatch_admin};
 use crate::server::backend::{BatchItem, ExecutionBackend, has_single_first_key};
+use crate::server::script_batch::ScriptPipelineItem;
 use crate::server::slowlog::SlowLog;
 use crate::server::worker::StorageWorkerPool;
 
@@ -76,12 +77,7 @@ impl Dispatcher {
                     started.elapsed().as_micros() as u64,
                     conn.peer_addr.as_deref().unwrap_or(""),
                 );
-                match err {
-                    Error::CrossSlot => self.ctx.metrics.record_cross_slot_reject(),
-                    Error::Moved { .. } => self.ctx.metrics.record_redirect_moved(),
-                    Error::Ask { .. } => self.ctx.metrics.record_redirect_ask(),
-                    _ => {}
-                }
+                self.record_route_err_metrics(&err);
                 DispatchOutcome::Reply(RespValue::Error(msg))
             }
         }
@@ -253,7 +249,6 @@ impl Dispatcher {
             self.record_outcome(conn, meta, None, &resp, started);
             return Ok(DispatchOutcome::Reply(resp));
         }
-        let slow_args = self.ctx.slowlog.is_enabled().then(|| args.clone());
         let (keys, argv) = crate::script::parse_eval_args(&args)?;
         let ro = meta.name.ends_with("_RO");
         let resp = self
@@ -270,7 +265,8 @@ impl Dispatcher {
                 conn.readonly,
             )
             .await?;
-        self.record_outcome(conn, meta, slow_args.as_deref(), &resp, started);
+        let slow_args = self.ctx.slowlog.is_enabled().then_some(args.as_slice());
+        self.record_outcome(conn, meta, slow_args, &resp, started);
         Ok(DispatchOutcome::Reply(resp))
     }
 
@@ -313,6 +309,15 @@ impl Dispatcher {
 
     pub(crate) fn unregister_pubsub(&self, id: SubscriberId) {
         self.ctx.pubsub.unregister_subscriber(id);
+    }
+
+    fn record_route_err_metrics(&self, err: &Error) {
+        match err {
+            Error::CrossSlot => self.ctx.metrics.record_cross_slot_reject(),
+            Error::Moved { .. } => self.ctx.metrics.record_redirect_moved(),
+            Error::Ask { .. } => self.ctx.metrics.record_redirect_ask(),
+            _ => {}
+        }
     }
 
     fn record_err_metrics(
@@ -398,22 +403,37 @@ impl Dispatcher {
             return true;
         }
         let mut pending: Vec<BatchItem> = Vec::with_capacity(frames.len());
+        let mut pending_scripts: Vec<ScriptPipelineItem> = Vec::new();
         let mut has_write = false;
         for (cmd, args) in frames {
             if !conn.asking
                 && let Some((meta, is_write)) = try_batch_meta(&cmd, &args)
             {
+                self.flush_script_pipeline_run(conn, &mut pending_scripts, write_buf)
+                    .await;
                 has_write |= is_write;
                 pending.push((meta, args));
                 continue;
             }
+            if !conn.asking
+                && let Some(meta) = try_script_batch_meta(&cmd, &args)
+            {
+                self.flush_pipeline_run(conn, &mut pending, &mut has_write, write_buf)
+                    .await;
+                pending_scripts.push(ScriptPipelineItem { meta, args });
+                continue;
+            }
             self.flush_pipeline_run(conn, &mut pending, &mut has_write, write_buf)
+                .await;
+            self.flush_script_pipeline_run(conn, &mut pending_scripts, write_buf)
                 .await;
             if !self.dispatch_and_encode(conn, cmd, args, write_buf).await {
                 return false;
             }
         }
         self.flush_pipeline_run(conn, &mut pending, &mut has_write, write_buf)
+            .await;
+        self.flush_script_pipeline_run(conn, &mut pending_scripts, write_buf)
             .await;
         true
     }
@@ -475,6 +495,38 @@ impl Dispatcher {
         self.encode_batch_results(batch_res, &cmd_ids, elapsed_us, conn.protocol, write_buf);
     }
 
+    async fn flush_script_pipeline_run(
+        &self,
+        conn: &ConnMeta,
+        pending: &mut Vec<ScriptPipelineItem>,
+        write_buf: &mut BytesMut,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        if pending.len() == 1
+            && let Some(item) = pending.pop()
+        {
+            let started = Instant::now();
+            let cmd_id = item.meta.id;
+            let outcome = self
+                .exec_script_cmd(conn, item.meta, item.args, false, started)
+                .await;
+            self.encode_single_result(outcome, cmd_id, started, conn.protocol, write_buf);
+            return;
+        }
+        let items = std::mem::take(pending);
+        let cmd_ids: Vec<u16> = items.iter().map(|i| i.meta.id).collect();
+        let started = Instant::now();
+        let batch_res = self
+            .ctx
+            .backend
+            .execute_script_pipeline(&self.ctx.scripts, items, conn.readonly)
+            .await;
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        self.encode_batch_results(batch_res, &cmd_ids, elapsed_us, conn.protocol, write_buf);
+    }
+
     fn encode_single_result(
         &self,
         res: Result<DispatchOutcome>,
@@ -499,6 +551,7 @@ impl Dispatcher {
                     started.elapsed().as_micros() as u64,
                     "",
                 );
+                self.record_route_err_metrics(&err);
                 encode(&RespValue::Error(msg), ver, write_buf);
             }
         }
@@ -524,6 +577,7 @@ impl Dispatcher {
                         Err(err) => {
                             let msg = err.to_resp_error();
                             self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us, "");
+                            self.record_route_err_metrics(&err);
                             encode(&RespValue::Error(msg), ver, write_buf);
                         }
                     }
@@ -534,11 +588,23 @@ impl Dispatcher {
                 let resp = RespValue::Error(msg.clone());
                 for &cmd_id in cmd_ids {
                     self.record_err_metrics(Some(cmd_id), &msg, per_cmd_us, "");
+                    self.record_route_err_metrics(&err);
                     encode(&resp, ver, write_buf);
                 }
             }
         }
     }
+}
+
+fn try_script_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<&'static CommandMeta> {
+    let meta = lookup_bytes(raw_cmd)?;
+    if !matches!(meta.name, "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO") {
+        return None;
+    }
+    if check_arity(meta, args.len() + 1).is_err() {
+        return None;
+    }
+    Some(meta)
 }
 
 fn try_batch_meta(raw_cmd: &Bytes, args: &[Bytes]) -> Option<(&'static CommandMeta, bool)> {

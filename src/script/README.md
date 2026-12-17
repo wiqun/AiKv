@@ -24,6 +24,6 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0006](../../.agents/adr/0006-lua-sandbox-isolation-and-scope-boundaries.md).
+- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0006](../../.agents/adr/0006-lua-sandbox-isolation-and-scope-boundaries.md), [ADR-0018](../../.agents/adr/0018-lua-zero-alloc-cjson-lockfree-cache-and-script-pipeline.md).
 - 沙箱隔离, 运行时与并发控制规约: [specs/sandbox-and-runtime.md](./specs/sandbox-and-runtime.md) | 对应组件白盒: [specs/sandbox-and-runtime-test.md](./specs/sandbox-and-runtime-test.md)
 - 内置库, 类型转换与脚本缓存规约: [specs/builtins-and-cache.md](./specs/builtins-and-cache.md) | 对应组件白盒: [specs/builtins-and-cache-test.md](./specs/builtins-and-cache-test.md)

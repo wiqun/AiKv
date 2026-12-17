@@ -716,3 +716,154 @@ async fn srv_clu_06_cross_group_pipeline_parallel_execution_and_order() {
         s.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srv_clu_07_pipelined_evalsha_batch_and_error_isolation() {
+    let specs = make_3node_specs(4);
+    let nodes = start_cluster(&specs).await;
+    let snap = nodes[0].cluster_node().expect("cluster").route_snapshot();
+
+    let mut leader_keys: Vec<(usize, u16, String)> = Vec::new();
+    for idx in 0..4u16 {
+        let gid = crate::cluster::data_group_id(idx);
+        let target_slot = snap.group_slot_ranges(gid)[0].0;
+        let mut key_str = String::new();
+        for n in 0..50_000u32 {
+            let cand = format!("{{lpipe_g{idx}_{n}}}:k");
+            if key_slot(cand.as_bytes()) == target_slot {
+                key_str = cand;
+                break;
+            }
+        }
+        assert!(!key_str.is_empty());
+        let l_idx = find_slot_leader_idx(&nodes, target_slot);
+        leader_keys.push((l_idx, target_slot, key_str));
+    }
+
+    let mut pair: Option<(usize, u16, String, u16, String)> = None;
+    'outer: for (i, a) in leader_keys.iter().enumerate() {
+        for b in &leader_keys[i + 1..] {
+            if a.0 == b.0 {
+                pair = Some((a.0, a.1, a.2.clone(), b.1, b.2.clone()));
+                break 'outer;
+            }
+        }
+    }
+    let (leader_idx, _slot_a, key_a, slot_b, key_b) =
+        pair.expect("pigeonhole two groups share a leader");
+    let mut client = RespClient::connect(nodes[leader_idx].local_addr()).await;
+
+    let RespValue::BulkString(Some(sha_incr)) = client
+        .cmd(&[b"SCRIPT", b"LOAD", b"return redis.call('INCR', KEYS[1])"])
+        .await
+    else {
+        panic!("expected sha_incr");
+    };
+    let RespValue::BulkString(Some(sha_fail)) = client
+        .cmd(&[
+            b"SCRIPT",
+            b"LOAD",
+            b"redis.call('SET', KEYS[1], 'bad'); error('boom')",
+        ])
+        .await
+    else {
+        panic!("expected sha_fail");
+    };
+    let RespValue::BulkString(Some(sha_ro)) = client
+        .cmd(&[b"SCRIPT", b"LOAD", b"return redis.call('GET', KEYS[1])"])
+        .await
+    else {
+        panic!("expected sha_ro");
+    };
+
+    let frames = vec![
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_incr.clone())),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_incr.clone())),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_fail)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVAL"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"return 0"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"2"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_incr)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA_RO"))),
+            RespValue::BulkString(Some(sha_ro)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+        ])),
+    ];
+    let mut wire = Vec::new();
+    for f in &frames {
+        wire.extend_from_slice(&encode_bytes(f, ProtocolVersion::Resp2));
+    }
+    client
+        .stream
+        .write_all(&wire)
+        .await
+        .expect("write lua cluster pipeline");
+
+    assert_eq!(client.read_reply().await, RespValue::Integer(1));
+    assert_eq!(client.read_reply().await, RespValue::Integer(1));
+    assert!(matches!(client.read_reply().await, RespValue::Error(_)));
+    assert!(matches!(
+        client.read_reply().await,
+        RespValue::Error(ref msg) if msg.starts_with("CROSSSLOT ")
+    ));
+    assert_eq!(client.read_reply().await, RespValue::Integer(2));
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"1")))
+    );
+
+    assert_eq!(
+        client.cmd(&[b"GET", key_a.as_bytes()]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+
+    let f_idx = (0..nodes.len())
+        .find(|&i| i != find_slot_leader_idx(&nodes, slot_b))
+        .expect("follower");
+    let mut fc = RespClient::connect(nodes[f_idx].local_addr()).await;
+    assert_eq!(
+        fc.cmd(&[b"READONLY"]).await,
+        RespValue::SimpleString("OK".into())
+    );
+    let mut replicated = false;
+    for _ in 0..40 {
+        if fc.cmd(&[b"GET", key_b.as_bytes()]).await
+            == RespValue::BulkString(Some(Bytes::from_static(b"1")))
+        {
+            replicated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(replicated, "follower replicated pipelined lua commit");
+
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}

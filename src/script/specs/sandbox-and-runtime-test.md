@@ -20,3 +20,4 @@ cargo test --lib script::
 | [W] 超时, 内存上限与并发 `SCRIPT KILL` | 触发死循环超时, 并发只读/写脏脚本执行 `SCRIPT KILL`, 以及触发内存上限后继续复用 VM | 仅取消最早只读脚本而不误杀并发请求; 写脏返回 `UNKILLABLE`; 空闲返回 `NOTBUSY`; 超内存后 GC 恢复可用 |
 | [W] 高保真业务 Lua 剧本与事务状态机 | 执行 `BIZ-LUA-01..06`, `BIZ-TS-03`, `BIZ-CHAT-01/02`, `BIZ-BIT-02/03`, `BIZ-EXT-03` 剧本 | 全部业务脚本执行结果与生成 `StorageBatch` 符合预期 |
 | [W] `DataDB` 与 `OwnedDataSnapshot` 端到端持久化 | 多工作线程并发执行 Lua 状态机并通过 `DataDB::apply_batch` 持久化后重读 | 重读数据与原子指标计数准确一致 |
+| [W] 批执行保存点隔离, 写脏拦截与 `exec_env` 按需清理 | 单批混合读写, 中途异常回滚, `EVAL_RO` 读穿透, 覆写全局/遮蔽 `KEYS` 后继脚本及写脏死循环 `SCRIPT KILL` | 报错脚本写操作精准回滚而不污染同批同伴, 裸全局变量与 `KEYS` 遮蔽零泄漏, 写脏死循环返回 `UNKILLABLE` 且超时退出后恢复 `NOTBUSY` |

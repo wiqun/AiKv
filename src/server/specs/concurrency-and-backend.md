@@ -24,8 +24,8 @@ flowchart LR
 
 - **专用阻塞工作池**: `StorageWorkerPool` 启动 `ServerConfig::storage_worker_threads` 条专用 OS 线程 (`aikv-io-{idx}`), 通过并发安全任务队列调度阻塞 I/O 并异步唤醒 `tokio` 协程, 同时提供 `spawn` 后台异步无等待派发供 `DBSIZE` Stale-While-Revalidate + Singleflight 刷新 (`dbsize_cache_ttl_ms > 0` 时冷却期内 `O(1)` 返回快照, 过期后仅单飞后台刷新并立即返回旧快照/估算值, `DBSIZE SCAN` 强制后台刷新并返回 `OK`).
 - **统一后端契约 (`ExecutionBackend`)**: 收敛为闭合 2 变体枚举 (`Standalone` / `Cluster`), 将路由, 锁策略, 合批与提交收口至模式后端内部:
-  - `StandaloneBackend`: 内部持有 `LockManager`, `StandaloneCoalescer` 与 `DataDB`, 承接单键同步直通, 热点键合批, 流水线连段批执行及写型 `Lua` 脚本在脚本工作线程原地单跳提交;
-  - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager` 与 `StorageWorkerPool`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, 去重升序 `KeyLock`, `prepare_slot_access` 准入与 `commit_slot_batch` 共识提交;
-  - 统一对外暴露 `execute_data_cmd`, `execute_atom_cmd`, `execute_script_eval`, `execute_pipeline_batch`, `handle_cluster_command`, `publish_message` 与 `data_db` 接口.
+  - `StandaloneBackend`: 内部持有 `LockManager`, `StandaloneCoalescer` 与 `DataDB`, 承接单键同步直通, 热点键合批, 流水线连段批执行及写型 `Lua` 脚本在脚本工作线程原地经 `apply_batch_owned` 零拷贝提交; 连续 `EVAL*` 流水线聚合为单次 `SlotLock::write` 加锁, 单次工作线程批执行 (支持单条保存点报错隔离) 与单次批量提交;
+  - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager` 与 `StorageWorkerPool`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, 去重升序 `KeyLock`, 写路径单次 `authorize_slot` -> `prepare_authorized_write` 准入与 `commit_slot_batch` / `commit_group_batch` 共识提交, 以及集群 `EVAL*` 流水线按 `DataGroup` 分桶并发合批;
+  - 统一对外暴露 `execute_data_cmd`, `execute_atom_cmd`, `execute_script_eval`, `execute_script_pipeline`, `execute_pipeline_batch`, `handle_cluster_command`, `publish_message` 与 `data_db` 接口.
 
 对应组件白盒测试见 [concurrency-and-backend-test.md](./concurrency-and-backend-test.md).
