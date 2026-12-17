@@ -8,6 +8,7 @@ use tokio::sync::{RwLock as AsyncRwLock, RwLockReadGuard};
 use crate::cluster::route::RouteSnapshot;
 use crate::cluster::types::GroupId;
 use crate::common::SLOT_COUNT;
+#[cfg(test)]
 use crate::storage::StorageOp;
 
 const WRITE_GATE_STRIPES: usize = 64;
