@@ -92,9 +92,9 @@ struct ActiveExec {
     args_buf: Vec<Bytes>,
 }
 
-struct ActiveGuardReset<'a>(&'a Rc<RefCell<Option<ActiveExec>>>);
+struct ActiveGuardReset(Rc<RefCell<Option<ActiveExec>>>);
 
-impl Drop for ActiveGuardReset<'_> {
+impl Drop for ActiveGuardReset {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.0.try_borrow_mut() {
             *guard = None;
@@ -258,7 +258,7 @@ impl LuaSandbox {
             started: Instant::now(),
             args_buf: std::mem::take(&mut self.scratch_args),
         });
-        let _reset = ActiveGuardReset(&self.active);
+        let _reset = ActiveGuardReset(Rc::clone(&self.active));
 
         if let Err(e) = self.prepare_invocation_env(&req.keys, &req.argv) {
             self.clear_invocation_env();
@@ -321,7 +321,7 @@ impl LuaSandbox {
             started: Instant::now(),
             args_buf: std::mem::take(&mut self.scratch_args),
         });
-        let _reset = ActiveGuardReset(&self.active);
+        let _reset = ActiveGuardReset(Rc::clone(&self.active));
 
         let mut results = Vec::with_capacity(input.items.len());
         for item in &input.items {
