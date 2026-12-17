@@ -15,9 +15,18 @@ use crate::server::backend::BatchItem;
 use crate::server::locks::LockManager;
 use crate::storage::{StorageBatch, TxOverlay};
 
-const COALESCE_STRIPES: usize = 1024;
+const MAX_DIRECT_GROUPS: usize = 64;
+const GROUP_LANES: usize = 4;
+const TOTAL_LANES: usize = MAX_DIRECT_GROUPS * GROUP_LANES;
 const MAX_COALESCE_OPS: usize = 128;
 const MAX_COALESCE_BYTES: usize = 512 * 1024;
+
+#[inline]
+fn select_lane(group_id: GroupId, lock_stripes: &[usize]) -> usize {
+    let group_bucket = (group_id as usize) % MAX_DIRECT_GROUPS;
+    let sub_lane = lock_stripes.first().copied().unwrap_or(0) & (GROUP_LANES - 1);
+    group_bucket * GROUP_LANES + sub_lane
+}
 
 struct PendingGroupWrite {
     group_id: GroupId,
@@ -96,7 +105,7 @@ impl ClusterWriteCoalescer {
         locks: Arc<LockManager>,
         engine: Arc<CommandEngine>,
     ) -> Self {
-        let queues = (0..COALESCE_STRIPES)
+        let queues = (0..TOTAL_LANES)
             .map(|_| {
                 Mutex::new(GroupQueue {
                     in_flight: false,
@@ -116,16 +125,70 @@ impl ClusterWriteCoalescer {
         &self,
         group_id: GroupId,
         slot: u16,
-        lock_stripes: Vec<usize>,
+        mut lock_stripes: Vec<usize>,
         meta: &'static CommandMeta,
-        args: Vec<Bytes>,
+        args: &[Bytes],
     ) -> Result<RespValue> {
-        let mut results = self
-            .submit_run(group_id, vec![slot], lock_stripes, vec![(meta, args)])
-            .await?;
-        results
-            .pop()
-            .unwrap_or_else(|| Err(Error::Command("missing coalesced result".into())))
+        enum SingleRole {
+            Leader(Vec<usize>),
+            Follower(oneshot::Receiver<Result<Vec<Result<RespValue>>>>),
+        }
+
+        lock_stripes.sort_unstable();
+        lock_stripes.dedup();
+        let q_idx = select_lane(group_id, &lock_stripes);
+        let role = {
+            let mut q = self.queues[q_idx].lock();
+            if !q.in_flight {
+                q.in_flight = true;
+                SingleRole::Leader(lock_stripes)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let owned_ops = vec![(meta, args.to_vec())];
+                let approx_bytes = estimate_ops_bytes(&owned_ops);
+                q.queue.push_back(PendingGroupWrite {
+                    group_id,
+                    slots: vec![slot],
+                    lock_stripes,
+                    ops: owned_ops,
+                    approx_bytes,
+                    tx,
+                });
+                SingleRole::Follower(rx)
+            }
+        };
+        let lock_stripes = match role {
+            SingleRole::Leader(st) => st,
+            SingleRole::Follower(rx) => {
+                let mut results = rx
+                    .await
+                    .map_err(|_| Error::TryAgain("cluster write coalescer dropped".into()))??;
+                return results
+                    .pop()
+                    .unwrap_or_else(|| Err(Error::Command("missing coalesced result".into())));
+            }
+        };
+        let mut guard = GroupLeaderGuard::new(self.clone(), q_idx);
+        let direct_res = self
+            .execute_direct_single(group_id, slot, lock_stripes, meta, args)
+            .await;
+        let need_spawn = {
+            let mut q = self.queues[q_idx].lock();
+            if q.queue.is_empty() {
+                q.in_flight = false;
+                false
+            } else {
+                true
+            }
+        };
+        guard.disarm();
+        if need_spawn {
+            let c = self.clone();
+            tokio::spawn(async move {
+                c.drain_loop(q_idx).await;
+            });
+        }
+        direct_res
     }
 
     pub(crate) async fn submit_run(
@@ -142,8 +205,7 @@ impl ClusterWriteCoalescer {
 
         lock_stripes.sort_unstable();
         lock_stripes.dedup();
-        let q_idx =
-            lock_stripes.first().copied().unwrap_or(group_id as usize) & (COALESCE_STRIPES - 1);
+        let q_idx = select_lane(group_id, &lock_stripes);
         let approx_bytes = estimate_ops_bytes(&ops);
         let role = {
             let mut q = self.queues[q_idx].lock();
@@ -192,6 +254,28 @@ impl ClusterWriteCoalescer {
             });
         }
         direct_res
+    }
+
+    async fn execute_direct_single(
+        &self,
+        group_id: GroupId,
+        slot: u16,
+        lock_stripes: Vec<usize>,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
+        let _lock_guard = self.locks.lock_stripes_write(lock_stripes).await;
+        self.cluster
+            .prepare_authorized_write(slot, group_id)
+            .await?;
+        let db = self.cluster.data_db();
+        let (resp, batch) = self.engine.execute_meta(db.as_ref(), meta, args)?;
+        if !batch.is_empty() {
+            self.cluster
+                .commit_group_batch(group_id, &[slot], batch)
+                .await?;
+        }
+        Ok(resp)
     }
 
     async fn execute_direct(

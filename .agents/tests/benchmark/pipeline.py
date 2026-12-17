@@ -29,6 +29,50 @@ def _crc16_slot(tag: str) -> int:
     return binascii.crc_hqx(tag.encode("ascii"), 0) % 16384
 
 
+def _build_cluster_routes_from_slots(
+    slots_r: tuple[str, Any],
+    fallback_host: str,
+) -> tuple[list[tuple[str, int]], tuple[str, ...]]:
+    """按 CLUSTER SLOTS 的每个独立槽段生成配对 `(endpoint, tag)`, 覆盖全部 DataGroup 并按节点轮询交错."""
+    by_ep: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    if slots_r[0] == "*" and isinstance(slots_r[1], list):
+        for entry in slots_r[1]:
+            if entry[0] != "*" or len(entry[1]) < 3:
+                continue
+            lo, hi = int(entry[1][0][1]), int(entry[1][1][1])
+            node_items = entry[1][2][1]
+            m_host = node_items[0][1].decode() if isinstance(node_items[0][1], bytes) else fallback_host
+            m_port = int(node_items[1][1])
+            if m_host in ("", "0.0.0.0"):
+                m_host = fallback_host
+            by_ep.setdefault((m_host, m_port), []).append((lo, hi))
+
+    if not by_ep:
+        return [], ()
+
+    masters = [(ep, sorted(ranges)) for ep, ranges in sorted(by_ep.items(), key=lambda x: (x[0][1], x[0][0]))]
+    max_ranges = max(len(ranges) for _, ranges in masters)
+    interleaved: list[tuple[tuple[str, int], tuple[int, int]]] = []
+    for idx in range(max_ranges):
+        for ep, ranges in masters:
+            if idx < len(ranges):
+                interleaved.append((ep, ranges[idx]))
+
+    endpoints: list[tuple[str, int]] = []
+    tags: list[str] = []
+    cursor = 0
+    for ep, (lo, hi) in interleaved:
+        for _ in range(200_000):
+            cand = f"b{cursor}"
+            cursor += 1
+            slot = _crc16_slot(cand)
+            if lo <= slot <= hi:
+                endpoints.append(ep)
+                tags.append(f"{{{cand}}}")
+                break
+    return endpoints, tuple(tags)
+
+
 def probe_target(host: str, port: int, password: str | None) -> tuple[DriverTarget, tuple[str, ...], set[str], str]:
     """Preflight: PING, CLUSTER SLOTS 拓扑探测与扩展命令能力探针."""
     ping = resp_exec(host, port, [("PING",)], password)[0]
@@ -51,43 +95,17 @@ def probe_target(host: str, port: int, password: str | None) -> tuple[DriverTarg
         return DriverTarget(endpoints=[(host, port)], is_cluster=False, password=password), (), caps, engine_guess
 
     slots_r = resp_exec(host, port, [("CLUSTER", "SLOTS")], password)[0]
-    masters: list[tuple[tuple[str, int], list[tuple[int, int]]]] = []
-    if slots_r[0] == "*" and isinstance(slots_r[1], list):
-        by_ep: dict[tuple[str, int], list[tuple[int, int]]] = {}
-        for entry in slots_r[1]:
-            if entry[0] != "*" or len(entry[1]) < 3:
-                continue
-            lo, hi = int(entry[1][0][1]), int(entry[1][1][1])
-            node_items = entry[1][2][1]
-            m_host = node_items[0][1].decode() if isinstance(node_items[0][1], bytes) else host
-            m_port = int(node_items[1][1])
-            if m_host in ("", "0.0.0.0"):
-                m_host = host
-            by_ep.setdefault((m_host, m_port), []).append((lo, hi))
-        masters = sorted(by_ep.items(), key=lambda x: x[0][1])
-
-    if not masters:
+    eps, tags = _build_cluster_routes_from_slots(slots_r, host)
+    if not eps:
         return DriverTarget(endpoints=[(host, port)], is_cluster=True, password=password), ("{b0}",), caps, engine_guess
-
-    tags: list[str] = []
-    cursor = 0
-    for _, ranges in masters:
-        while cursor < 100_000:
-            cand = f"b{cursor}"
-            cursor += 1
-            slot = _crc16_slot(cand)
-            if any(lo <= slot <= hi for lo, hi in ranges):
-                tags.append(f"{{{cand}}}")
-                break
-    eps = [ep for ep, _ in masters]
-    return DriverTarget(endpoints=eps, is_cluster=True, password=password), tuple(tags), caps, engine_guess
+    return DriverTarget(endpoints=eps, is_cluster=True, password=password), tags, caps, engine_guess
 
 
 def default_cleanup(target: DriverTarget, mode: str, prefix: str) -> None:
     """安全清理测试数据 (`prefix` 仅删本轮前缀, `flush` 清全库, `none` 保留)."""
     if mode == "none":
         return
-    for host, port in target.endpoints:
+    for host, port in dict.fromkeys(target.endpoints):
         if mode == "flush":
             resp_exec(host, port, [("FLUSHDB",)], target.password)
             continue
@@ -215,14 +233,14 @@ class BenchmarkPipeline:
                         seeded_modes.add(sc.seed_mode)
 
                 if sc.prep_cmds:
-                    for host, port in self._target.endpoints:
-                        tags = self._tags or ("",)
-                        for idx_t, tag in enumerate(tags):
-                            if self._target.is_cluster and idx_t >= len(self._target.endpoints):
-                                break
-                            p = f"{tag}:{prefix}" if tag else prefix
-                            cmds = [tuple(tok.replace("{prefix}", p) for tok in c) for c in sc.prep_cmds]
-                            resp_exec(host, port, cmds, self._target.password)
+                    if self._target.is_cluster and self._tags:
+                        pairs = list(zip(self._target.endpoints, self._tags))
+                    else:
+                        pairs = [(ep, "") for ep in dict.fromkeys(self._target.endpoints)]
+                    for (host, port), tag in pairs:
+                        p = f"{tag}:{prefix}" if tag else prefix
+                        cmds = [tuple(tok.replace("{prefix}", p) for tok in c) for c in sc.prep_cmds]
+                        resp_exec(host, port, cmds, self._target.password)
 
                 warm_info = self._run_warmup(sc, prefix, lua_sha, heavy_sha, skip_warmup)
                 spec = self._build_load_spec(sc, prefix=prefix, lua_sha=lua_sha, heavy_sha=heavy_sha)

@@ -6,8 +6,8 @@
 
 ## 1. 六阶段可插拔与监控联动
 
-1. **Preflight**: `PING`, 自动探测 `CLUSTER SLOTS` 与 `JSON.*`/`ATOM.EXEC` 能力 (不支持的扩展场景自动记 `SKIP` 而不中断全套).
-2. **Seed (可选)**: 按场景灌入底库或 Lua 脚本 (`--skip-seed` 可复用已有数据).
+1. **Preflight**: `PING`, 自动探测 `CLUSTER SLOTS` 与 `JSON.*`/`ATOM.EXEC` 能力 (不支持的扩展场景自动记 `SKIP` 而不中断全套); 集群模式下按全部独立槽段轮询交错构造覆盖全部 `DataGroup` 的 `(endpoint, tag)` 配对路由表.
+2. **Seed (可选)**: 按场景向去重节点预加载 Lua 脚本并向全部分片标签灌入底库 (`--skip-seed` 可复用已有数据).
 3. **Warmup (可选)**: 支持 `fixed` 固定时长与 `steady` 滑动窗口收敛检测 (`QPS` 极差 `<= 5%`).
 4. **Measure**: 多进程 + `selectors` 非阻塞 raw RESP2 发压, 内置发压端 CPU `>= 80%` 饱和预警.
 5. **Report**: 采集起止 `/metrics` 差值 (无 `/metrics` 时回退 `INFO`) 并生成带精确 `from`/`to` 时间窗的 Grafana 面板直达链接.

@@ -60,7 +60,7 @@ pub struct StagedMigrationManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftPayload {
     Meta(MetaCommand),
-    DataBatch(Vec<u8>),
+    DataBatch(bytes::Bytes),
     InstallSlotRange {
         migration_version: u64,
         manifest: StagedMigrationManifest,

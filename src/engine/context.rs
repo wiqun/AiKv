@@ -137,16 +137,14 @@ pub(crate) fn load_live_meta(
     Ok(Some(meta))
 }
 
-/// 零拷贝读取未过期 String 字节 (`InlineString` 直接切片 `Bytes`, `ChunkedString` 回退段读).
-pub(crate) fn read_string_bytes(
+/// 从已读取的 `MetaCF` 原始字节零拷贝解码 String 内容.
+pub(crate) fn decode_string_bytes_from_raw(
     view: &dyn StoreView,
     key: &[u8],
+    raw: Bytes,
     now_ms: u64,
     wrong_type_as_nil: bool,
 ) -> Result<Option<Bytes>> {
-    let Some(raw) = with_meta_key(key, |mk| view.get_pinned(CfKind::Meta, mk))? else {
-        return Ok(None);
-    };
     let hdr = decode_meta_header(&raw)?;
     if is_expired(hdr.expire_ms, now_ms) {
         return Ok(None);
@@ -163,6 +161,19 @@ pub(crate) fn read_string_bytes(
     }
     let meta = MetaValue::decode(&raw)?;
     Ok(Some(Bytes::from(read_blob(view, key, &meta)?)))
+}
+
+/// 零拷贝读取未过期 String 字节 (`InlineString` 直接切片 `Bytes`, `ChunkedString` 回退段读).
+pub(crate) fn read_string_bytes(
+    view: &dyn StoreView,
+    key: &[u8],
+    now_ms: u64,
+    wrong_type_as_nil: bool,
+) -> Result<Option<Bytes>> {
+    let Some(raw) = with_meta_key(key, |mk| view.get_pinned(CfKind::Meta, mk))? else {
+        return Ok(None);
+    };
+    decode_string_bytes_from_raw(view, key, raw, now_ms, wrong_type_as_nil)
 }
 
 pub(crate) fn load_typed_meta(

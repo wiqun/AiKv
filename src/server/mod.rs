@@ -496,8 +496,9 @@ async fn start_cluster_server(
     locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
     let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
+    let consensus_threads = resolve_worker_threads(cfg.cluster.consensus_threads);
     let consensus_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(consensus_threads)
         .thread_name("aikv-raft")
         .enable_all()
         .build()?;

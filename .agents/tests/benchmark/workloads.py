@@ -159,14 +159,18 @@ def seed_for_scenario(
     """按场景需求向单机或全部集群主节点灌入底库并返回 `(lua_sha, heavy_lua_sha)`."""
     lua_sha = ""
     heavy_sha = ""
+    loaded_nodes: set[tuple[str, int]] = set()
     effective_tags = tags if tags else ("",)
     for idx, (host, port) in enumerate(endpoints):
-        tag_prefix = f"{effective_tags[idx % len(effective_tags)]}:{prefix}" if effective_tags[idx % len(effective_tags)] else prefix
-        r1 = resp_exec(host, port, [("SCRIPT", "LOAD", LUA_LIGHT), ("SCRIPT", "LOAD", LUA_HEAVY)], password)
-        if r1[0][0] == "$" and isinstance(r1[0][1], bytes):
-            lua_sha = r1[0][1].decode()
-        if r1[1][0] == "$" and isinstance(r1[1][1], bytes):
-            heavy_sha = r1[1][1].decode()
+        tag = effective_tags[idx % len(effective_tags)]
+        tag_prefix = f"{tag}:{prefix}" if tag else prefix
+        if (host, port) not in loaded_nodes:
+            loaded_nodes.add((host, port))
+            r1 = resp_exec(host, port, [("SCRIPT", "LOAD", LUA_LIGHT), ("SCRIPT", "LOAD", LUA_HEAVY)], password)
+            if r1[0][0] == "$" and isinstance(r1[0][1], bytes):
+                lua_sha = r1[0][1].decode()
+            if r1[1][0] == "$" and isinstance(r1[1][1], bytes):
+                heavy_sha = r1[1][1].decode()
 
         if not seed_mode:
             continue

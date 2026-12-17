@@ -23,8 +23,8 @@ flowchart LR
 
 ## 2. 零丢写与共享 `DataDB` 安全不变量
 
-- **槽区间写门控排空**: 客户端写提案在进入 `DataGroup` 共识前先获取对应 `Slot` 的分条带读锁并复核 `RouteSnapshot` 状态; 源端导出前按升序获取区间写锁排空全部在途写提案, 随后再执行一次线性一致读确认已提交日志全部落盘.
-- **归属版本围栏**: 节点级共享 `DataDB` 场景下, 各 `DataGroup` 状态机共享同一 `MetaCF` 与 `SubkeyCF`; 归属版本围栏追踪每个 `Slot` 的最新权威归属组与版本号, 自动跳过延迟旧源组日志中已迁走 `Slot` 的过期 `MetaCF`/`SubkeyCF` 写入, 并拦截乱序旧版本 SST 安装.
+- **槽区间写门控排空**: 客户端写提案在进入 `DataGroup` 共识前基于 `64` 位条带位掩码对对应 `Slot` 获取分条带读锁 (单条带零堆分配直通) 并复核 `RouteSnapshot` 状态; 源端导出前按升序位掩码获取区间写锁排空全部在途写提案, 随后再执行一次线性一致读确认已提交日志全部落盘.
+- **归属版本围栏**: 节点级共享 `DataDB` 场景下, 各 `DataGroup` 状态机共享同一 `MetaCF` 与 `SubkeyCF`; 归属版本围栏维护版本表与每槽原子归属组数组, 在状态机应用热路径无锁跳过延迟旧源组日志中已迁走 `Slot` 的过期 `MetaCF`/`SubkeyCF` 写入, 并拦截乱序旧版本 SST 安装.
 - **安全迁后清理**: 源端仅在**非目标 `DataGroup` 成员**的节点上范围删除已迁走 `Slot` 的旧 `MetaCF` 键 (旧 `Subkey` 交由 `SubkeyFilter` 异步回收); 若本节点同时属于目标 `DataGroup` 成员, 则安全跳过清理以保护共享 `DataDB` 内的已迁入数据.
 
 对应组件白盒测试见 [slot-migration-test.md](./slot-migration-test.md).

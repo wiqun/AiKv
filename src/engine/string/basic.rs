@@ -3,13 +3,13 @@
 use bytes::Bytes;
 
 use crate::codec::{DataType, encode_meta_key};
-use crate::common::{Error, Result};
+use crate::common::{Error, Result, key_slot};
 use crate::engine::context::{
-    ExecCtx, bulk_vec, load_live_meta, load_typed_meta, meta_expire_ms, nil_bulk, ok_resp,
-    parse_i64, read_blob, read_string_bytes, write_blob,
+    ExecCtx, bulk_vec, decode_string_bytes_from_raw, load_live_meta, load_typed_meta,
+    meta_expire_ms, nil_bulk, ok_resp, parse_i64, read_blob, read_string_bytes, write_blob,
 };
 use crate::protocol::RespValue;
-use crate::storage::CfKind;
+use crate::storage::{CfKind, StoreView};
 
 pub(super) fn cmd_get(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     Ok(RespValue::BulkString(read_string_bytes(
@@ -186,14 +186,32 @@ pub(super) fn cmd_getset(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
 }
 
 pub(super) fn cmd_mget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let mut out = Vec::with_capacity(args.len());
+    if args.is_empty() {
+        return Ok(RespValue::Array(Some(Vec::new())));
+    }
+    if args.len() == 1 {
+        return Ok(RespValue::Array(Some(vec![RespValue::BulkString(
+            read_string_bytes(ctx.overlay, &args[0], ctx.now_ms, true)?,
+        )])));
+    }
+    let total_len: usize = args.iter().map(|k| 2 + k.len()).sum();
+    let mut buf = Vec::with_capacity(total_len);
+    let mut ranges = Vec::with_capacity(args.len());
     for key in args {
-        out.push(RespValue::BulkString(read_string_bytes(
-            ctx.overlay,
-            key,
-            ctx.now_ms,
-            true,
-        )?));
+        let start = buf.len();
+        buf.extend_from_slice(&key_slot(key).to_be_bytes());
+        buf.extend_from_slice(key);
+        ranges.push((start, buf.len()));
+    }
+    let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+    let raws = ctx.overlay.multi_get_pinned(CfKind::Meta, &key_refs)?;
+    let mut out = Vec::with_capacity(args.len());
+    for (key, raw_opt) in args.iter().zip(raws) {
+        let val = match raw_opt {
+            Some(raw) => decode_string_bytes_from_raw(ctx.overlay, key, raw, ctx.now_ms, true)?,
+            None => None,
+        };
+        out.push(RespValue::BulkString(val));
     }
     Ok(RespValue::Array(Some(out)))
 }

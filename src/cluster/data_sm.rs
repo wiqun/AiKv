@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
-use serde::{Deserialize, Serialize};
 
 use crate::cluster::meta_sm::MetaStateMachine;
 use crate::cluster::migration::SlotOwnerFence;
@@ -24,21 +24,19 @@ use crate::cluster::types::{
 };
 use crate::common::{Result, SLOT_COUNT};
 use crate::storage::{
-    CfKind, DataDB, OwnedDataSnapshot, StorageBatch, StorageOp, StoreView,
+    CfKind, DataDB, EncodedStorageOp, OwnedDataSnapshot, StorageBatch, StorageOp, StoreView,
     append_slot_range_deletes, export_slot_ranges_staged, install_slot_range_from_ssts,
     unload_slot_ranges_ssts,
 };
 
 static SNAP_BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Serialize, Deserialize)]
-struct PersistedDataMeta {
-    last_applied: Option<ClusterLogId>,
-    last_membership: ClusterMembership,
-}
-
 pub(crate) fn data_meta_key(group_id: GroupId) -> Vec<u8> {
     format!("data:{group_id}:meta").into_bytes()
+}
+
+pub(crate) fn data_membership_key(group_id: GroupId) -> Vec<u8> {
+    format!("data:{group_id}:membership").into_bytes()
 }
 
 /// 在 `get_snapshot_builder()` 同步阶段钉死 `OwnedDataSnapshot` 与路由区间的构建器.
@@ -100,6 +98,8 @@ pub(crate) struct DataStateMachine {
     snap_dir: PathBuf,
     snap_receiver: Arc<SnapshotReceiver>,
     rpc_pool: Arc<RpcClientPool>,
+    meta_key: Bytes,
+    membership_key: Bytes,
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
     current_snap: Option<(ClusterSnapshotMeta, StagedSnapshot)>,
@@ -117,14 +117,17 @@ impl DataStateMachine {
         snap_receiver: Arc<SnapshotReceiver>,
         rpc_pool: Arc<RpcClientPool>,
     ) -> Result<Self> {
-        let persisted = match db.get_pinned(CfKind::RaftMeta, &data_meta_key(group_id))? {
-            Some(raw) => Some(decode_bin::<PersistedDataMeta>(&raw)?),
+        let meta_key = data_meta_key(group_id);
+        let membership_key = data_membership_key(group_id);
+        let last_applied: Option<ClusterLogId> = match db.get_pinned(CfKind::RaftMeta, &meta_key)? {
+            Some(raw) => decode_bin(&raw)?,
             None => None,
         };
-        let (last_applied, last_membership) = match persisted {
-            Some(st) => (st.last_applied, st.last_membership),
-            None => (None, StoredMembership::default()),
-        };
+        let last_membership: ClusterMembership =
+            match db.get_pinned(CfKind::RaftMeta, &membership_key)? {
+                Some(raw) => decode_bin(&raw)?,
+                None => StoredMembership::default(),
+            };
         Ok(Self {
             node_id,
             group_id,
@@ -134,6 +137,8 @@ impl DataStateMachine {
             snap_dir,
             snap_receiver,
             rpc_pool,
+            meta_key: Bytes::from(meta_key),
+            membership_key: Bytes::from(membership_key),
             last_applied,
             last_membership,
             current_snap: None,
@@ -142,14 +147,14 @@ impl DataStateMachine {
 
     async fn apply_install_slot_range(
         &self,
-        combined: &mut StorageBatch,
+        wb: &mut aidb::WriteBatch,
         migration_version: u64,
         manifest: StagedMigrationManifest,
     ) -> std::result::Result<(), io::Error> {
-        if !combined.is_empty() {
-            let pending = std::mem::take(combined);
+        if !wb.is_empty() {
+            let pending = std::mem::replace(wb, self.db.new_write_batch(16));
             let db = Arc::clone(&self.db);
-            tokio::task::spawn_blocking(move || db.apply_batch(&pending, false))
+            tokio::task::spawn_blocking(move || db.write_raw_batch(pending, false))
                 .await
                 .map_err(io_err)?
                 .map_err(io_err)?;
@@ -258,25 +263,29 @@ impl DataStateMachine {
         &mut self,
         log_id: ClusterLogId,
         payload: EntryPayload<RaftPayload, openraft::Membership<NodeId, openraft::BasicNode>>,
-        combined: &mut StorageBatch,
+        wb: &mut aidb::WriteBatch,
         purge_unload_ranges: &mut Vec<(u16, u16)>,
+        membership_changed: &mut bool,
     ) -> std::result::Result<bool, io::Error> {
         match payload {
             EntryPayload::Blank | EntryPayload::Normal(RaftPayload::Meta(_)) => Ok(false),
             EntryPayload::Normal(RaftPayload::DataBatch(raw)) => {
-                let sub = StorageBatch::decode(&raw).map_err(io_err)?;
-                for op in sub.into_ops() {
-                    if self.slot_fence.should_apply_op(self.group_id, &op) {
-                        combined.push(op);
+                StorageBatch::visit_encoded_bytes(&raw, |op| {
+                    if self
+                        .slot_fence
+                        .should_apply_slot(self.group_id, op.single_slot())
+                    {
+                        self.db.push_encoded_op(wb, op);
                     }
-                }
+                })
+                .map_err(io_err)?;
                 Ok(false)
             }
             EntryPayload::Normal(RaftPayload::InstallSlotRange {
                 migration_version,
                 manifest,
             }) => {
-                self.apply_install_slot_range(combined, migration_version, manifest)
+                self.apply_install_slot_range(wb, migration_version, manifest)
                     .await?;
                 Ok(true)
             }
@@ -286,17 +295,12 @@ impl DataStateMachine {
                 target_group,
                 ..
             }) => {
-                self.append_purge_ops(
-                    combined,
-                    slot_start,
-                    slot_end,
-                    target_group,
-                    purge_unload_ranges,
-                );
+                self.append_purge_ops(wb, slot_start, slot_end, target_group, purge_unload_ranges);
                 Ok(false)
             }
             EntryPayload::Membership(mem) => {
                 self.last_membership = StoredMembership::new(Some(log_id), mem);
+                *membership_changed = true;
                 Ok(false)
             }
         }
@@ -304,7 +308,7 @@ impl DataStateMachine {
 
     fn append_purge_ops(
         &self,
-        combined: &mut StorageBatch,
+        wb: &mut aidb::WriteBatch,
         slot_start: u16,
         slot_end: u16,
         target_group: GroupId,
@@ -337,7 +341,11 @@ impl DataStateMachine {
         if let Some(s) = cur_start {
             new_ranges.push((s, end));
         }
-        append_slot_range_deletes(combined, &new_ranges, false);
+        let mut deletes = StorageBatch::new();
+        append_slot_range_deletes(&mut deletes, &new_ranges, false);
+        for op in deletes.into_ops() {
+            self.db.push_storage_op(wb, op);
+        }
         purge_unload_ranges.extend(new_ranges);
     }
 }
@@ -358,9 +366,10 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
             + Unpin
             + OptionalSend,
     {
-        let mut combined = StorageBatch::new();
+        let mut wb = self.db.new_write_batch(16);
         let mut responders = Vec::new();
         let mut need_sync = false;
+        let mut membership_changed = false;
         let mut purge_unload_ranges = Vec::new();
         while let Some((entry, responder)) = entries.try_next().await? {
             self.last_applied = Some(entry.log_id);
@@ -368,8 +377,9 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
                 .apply_payload(
                     entry.log_id,
                     entry.payload,
-                    &mut combined,
+                    &mut wb,
                     &mut purge_unload_ranges,
+                    &mut membership_changed,
                 )
                 .await?
             {
@@ -379,25 +389,39 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
                 responders.push(r);
             }
         }
-        let meta_val = encode_bin(&PersistedDataMeta {
-            last_applied: self.last_applied,
-            last_membership: self.last_membership.clone(),
-        })
-        .map_err(io_err)?;
-        combined.push(StorageOp::Put {
-            cf: CfKind::RaftMeta,
-            key: data_meta_key(self.group_id),
-            value: meta_val,
-        });
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            db.apply_batch_owned(combined, need_sync)?;
-            unload_slot_ranges_ssts(&db, &purge_unload_ranges);
-            crate::common::Result::Ok(())
-        })
-        .await
-        .map_err(io_err)?
-        .map_err(io_err)?;
+        let applied_val = encode_bin(&self.last_applied).map_err(io_err)?;
+        self.db.push_encoded_op(
+            &mut wb,
+            EncodedStorageOp::Put {
+                cf: CfKind::RaftMeta,
+                key: self.meta_key.clone(),
+                value: Bytes::from(applied_val),
+            },
+        );
+        if membership_changed {
+            let membership_val = encode_bin(&self.last_membership).map_err(io_err)?;
+            self.db.push_encoded_op(
+                &mut wb,
+                EncodedStorageOp::Put {
+                    cf: CfKind::RaftMeta,
+                    key: self.membership_key.clone(),
+                    value: Bytes::from(membership_val),
+                },
+            );
+        }
+        if !need_sync && purge_unload_ranges.is_empty() {
+            self.db.write_raw_batch(wb, false).map_err(io_err)?;
+        } else {
+            let db = Arc::clone(&self.db);
+            tokio::task::spawn_blocking(move || {
+                db.write_raw_batch(wb, need_sync)?;
+                unload_slot_ranges_ssts(&db, &purge_unload_ranges);
+                crate::common::Result::Ok(())
+            })
+            .await
+            .map_err(io_err)?
+            .map_err(io_err)?;
+        }
         for r in responders {
             r.send(RaftResponse::Ok);
         }
@@ -430,14 +454,19 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
         };
         let db = Arc::clone(&self.db);
         let dir_clone = Arc::clone(dir_ref);
-        let meta_val = encode_bin(&PersistedDataMeta {
-            last_applied: meta.last_log_id,
-            last_membership: meta.last_membership.clone(),
-        })
-        .map_err(io_err)?;
-        let meta_key = data_meta_key(self.group_id);
+        let meta_val = encode_bin(&meta.last_log_id).map_err(io_err)?;
+        let membership_val = encode_bin(&meta.last_membership).map_err(io_err)?;
+        let meta_key = self.meta_key.to_vec();
+        let membership_key = self.membership_key.to_vec();
         tokio::task::spawn_blocking(move || {
-            install_staged_dir(&db, &dir_clone, meta_key, meta_val)
+            install_staged_dir(
+                &db,
+                &dir_clone,
+                meta_key,
+                meta_val,
+                membership_key,
+                membership_val,
+            )
         })
         .await
         .map_err(io_err)??;
@@ -472,6 +501,8 @@ fn install_staged_dir(
     staged: &StagedSnapshotDir,
     meta_key: Vec<u8>,
     meta_val: Vec<u8>,
+    membership_key: Vec<u8>,
+    membership_val: Vec<u8>,
 ) -> io::Result<()> {
     for r in staged.ranges() {
         let meta_path = r.meta_file.as_ref().map(|(n, _)| staged.dir().join(n));
@@ -490,6 +521,11 @@ fn install_staged_dir(
         cf: CfKind::RaftMeta,
         key: meta_key,
         value: meta_val,
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::RaftMeta,
+        key: membership_key,
+        value: membership_val,
     });
     db.apply_batch(&batch, true).map_err(io_err)
 }

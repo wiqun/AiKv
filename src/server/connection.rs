@@ -44,7 +44,10 @@ pub(crate) async fn serve_connection(
     });
     let mut conn = ConnMeta::new(
         conn_id,
-        stream.peer_addr().ok().map(|a| a.to_string()),
+        stream
+            .peer_addr()
+            .ok()
+            .map(|a| Arc::<str>::from(a.to_string())),
         srv_cfg.requirepass.is_some(),
     );
     let (sub_tx, mut sub_rx) = mpsc::channel::<PubSubMessage>(1024);

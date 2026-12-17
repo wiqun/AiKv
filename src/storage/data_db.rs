@@ -13,7 +13,7 @@ use aidb::{
 use bytes::Bytes;
 
 use crate::common::{Result, StorageConfig};
-use crate::storage::batch::{CfKind, StorageBatch, StorageOp};
+use crate::storage::batch::{CfKind, EncodedStorageOp, StorageBatch, StorageOp};
 use crate::storage::filters::{MetaFilter, SubkeyFilter};
 use crate::storage::view::{ScanVisitor, StoreView};
 
@@ -131,28 +131,41 @@ impl DataDB {
         Ok(())
     }
 
-    /// 零拷贝消费 `StorageBatch` 并写入 `AiDb`, 避免 `Vec<u8> -> Bytes` 二次拷贝.
-    pub fn apply_batch_owned(&self, batch: StorageBatch, sync: bool) -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let mut wb = WriteBatch::with_capacity(batch.len());
-        for op in batch.into_ops() {
-            match op {
-                StorageOp::Put { cf, key, value } => {
-                    wb.put_cf_bytes(self.cf_handle(cf), Bytes::from(key), Bytes::from(value));
-                }
-                StorageOp::Delete { cf, key } => {
-                    wb.delete_cf_bytes(self.cf_handle(cf), Bytes::from(key));
-                }
-                StorageOp::DeleteRange { cf, start, end } => {
-                    wb.delete_range_cf_bytes(
-                        self.cf_handle(cf),
-                        Bytes::from(start),
-                        Bytes::from(end),
-                    );
-                }
+    pub fn new_write_batch(&self, capacity: usize) -> WriteBatch {
+        WriteBatch::with_capacity(capacity)
+    }
+
+    pub fn push_encoded_op(&self, wb: &mut WriteBatch, op: EncodedStorageOp) {
+        match op {
+            EncodedStorageOp::Put { cf, key, value } => {
+                wb.put_cf_bytes(self.cf_handle(cf), key, value);
             }
+            EncodedStorageOp::Delete { cf, key } => {
+                wb.delete_cf_bytes(self.cf_handle(cf), key);
+            }
+            EncodedStorageOp::DeleteRange { cf, start, end } => {
+                wb.delete_range_cf_bytes(self.cf_handle(cf), start, end);
+            }
+        }
+    }
+
+    pub fn push_storage_op(&self, wb: &mut WriteBatch, op: StorageOp) {
+        match op {
+            StorageOp::Put { cf, key, value } => {
+                wb.put_cf_bytes(self.cf_handle(cf), Bytes::from(key), Bytes::from(value));
+            }
+            StorageOp::Delete { cf, key } => {
+                wb.delete_cf_bytes(self.cf_handle(cf), Bytes::from(key));
+            }
+            StorageOp::DeleteRange { cf, start, end } => {
+                wb.delete_range_cf_bytes(self.cf_handle(cf), Bytes::from(start), Bytes::from(end));
+            }
+        }
+    }
+
+    pub fn write_raw_batch(&self, wb: WriteBatch, sync: bool) -> Result<()> {
+        if wb.is_empty() {
+            return Ok(());
         }
         let wo = WriteOptions {
             sync: sync || self.sync_wal_default,
@@ -161,6 +174,18 @@ impl DataDB {
         };
         self.db.write(&wo, wb)?;
         Ok(())
+    }
+
+    /// 零拷贝消费 `StorageBatch` 并写入 `AiDb`, 避免 `Vec<u8> -> Bytes` 二次拷贝.
+    pub fn apply_batch_owned(&self, batch: StorageBatch, sync: bool) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut wb = WriteBatch::with_capacity(batch.len());
+        for op in batch.into_ops() {
+            self.push_storage_op(&mut wb, op);
+        }
+        self.write_raw_batch(wb, sync)
     }
 
     pub fn snapshot(&self) -> DataSnapshot<'_> {
@@ -311,7 +336,7 @@ fn build_cf_descriptors(
     sub_opts.prefix_extractor = Some(Arc::new(SubkeyPrefixExtractor));
 
     let raft_opts = ColumnFamilyOptions {
-        write_buffer_size: 4 * 1024 * 1024,
+        write_buffer_size: (cfg.meta_cf_write_buffer_bytes / 2).clamp(256 * 1024, 16 * 1024 * 1024),
         compression: cfg.compression,
         ..ColumnFamilyOptions::default()
     };

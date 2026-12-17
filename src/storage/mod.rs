@@ -7,7 +7,7 @@ mod segment_cache;
 mod slot_snapshot;
 mod view;
 
-pub(crate) use batch::{CfKind, StorageBatch, StorageOp};
+pub(crate) use batch::{CfKind, EncodedStorageOp, StorageBatch, StorageOp};
 pub(crate) use data_db::{DataDB, DataSnapshot, OwnedDataSnapshot};
 pub(crate) use segment_cache::SegmentCache;
 pub(crate) use slot_snapshot::{

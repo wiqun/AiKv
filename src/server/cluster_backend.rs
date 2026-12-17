@@ -72,7 +72,7 @@ impl ClusterBackend {
     pub(crate) async fn execute_data_cmd(
         &self,
         meta: &'static CommandMeta,
-        args: Vec<Bytes>,
+        args: &[Bytes],
         asking: bool,
         readonly_conn: bool,
     ) -> Result<RespValue> {
@@ -80,7 +80,7 @@ impl ClusterBackend {
         let single_key;
         let arg_slices: Vec<&[u8]>;
         let multi_keys;
-        let keys: &[&[u8]] = if has_single_first_key(meta, &args) {
+        let keys: &[&[u8]] = if has_single_first_key(meta, args) {
             single_key = [args[0].as_ref()];
             &single_key
         } else {
@@ -136,7 +136,7 @@ impl ClusterBackend {
                 .collect();
             return self
                 .coalescer
-                .submit_single(gid, s, stripes, meta, args)
+                .submit_single(gid, s, stripes, meta, &args)
                 .await;
         }
         let pre_gid = match slot {
@@ -147,7 +147,7 @@ impl ClusterBackend {
             None => None,
         };
         let _guard = self.locks.lock_keys_write(&key_refs).await;
-        self.execute_and_commit(slot, pre_gid, true, asking, readonly_conn, meta, args)
+        self.execute_and_commit(slot, pre_gid, true, asking, readonly_conn, meta, &args)
             .await
     }
 
@@ -168,53 +168,71 @@ impl ClusterBackend {
         items: Vec<BatchItem>,
         readonly_conn: bool,
     ) -> Result<Vec<Result<RespValue>>> {
-        let mut checked_groups: Vec<GroupId> = Vec::with_capacity(4);
-        let mut out = Vec::with_capacity(items.len());
+        let mut routed = Vec::with_capacity(items.len());
+        let mut distinct_groups: Vec<(GroupId, u16)> = Vec::with_capacity(4);
+        for (meta, args) in items {
+            let slot_res = extract_item_slot(meta, &args).and_then(|slot| match slot {
+                Some(s) => {
+                    let gid = self
+                        .cluster
+                        .authorize_slot(s, false, false, readonly_conn)?;
+                    if !readonly_conn && !distinct_groups.iter().any(|&(g, _)| g == gid) {
+                        distinct_groups.push((gid, s));
+                    }
+                    Ok(Some(gid))
+                }
+                None => Ok(None),
+            });
+            routed.push((meta, args, slot_res));
+        }
+
+        let mut group_errs: Vec<(GroupId, Option<Error>)> = Vec::new();
+        if !distinct_groups.is_empty() {
+            if distinct_groups.len() == 1 {
+                let (gid, slot) = distinct_groups[0];
+                if let Err(err) = self
+                    .cluster
+                    .ensure_linearizable_read_for_slot(slot, gid)
+                    .await
+                {
+                    group_errs.push((gid, Some(err)));
+                }
+            } else {
+                let futs = distinct_groups.iter().map(|&(gid, slot)| async move {
+                    (
+                        gid,
+                        self.cluster
+                            .ensure_linearizable_read_for_slot(slot, gid)
+                            .await
+                            .err(),
+                    )
+                });
+                group_errs = futures_util::future::join_all(futs).await;
+            }
+        }
+
+        let mut out = Vec::with_capacity(routed.len());
         let db = self.cluster.data_db();
         let mut snap: Option<DataSnapshot<'_>> = None;
-        for (meta, args) in items {
-            let res = self
-                .exec_readonly_pipeline_item(
-                    db,
-                    &mut snap,
-                    &mut checked_groups,
-                    readonly_conn,
-                    meta,
-                    &args,
-                )
-                .await;
+        for (meta, args, slot_res) in routed {
+            let res = match slot_res {
+                Err(err) => Err(err),
+                Ok(gid_opt) => {
+                    if let Some(gid) = gid_opt
+                        && let Some((_, Some(err))) = group_errs.iter().find(|(g, _)| *g == gid)
+                    {
+                        Err(clone_batch_err(err))
+                    } else if meta.needs_read_snapshot() {
+                        let s = snap.get_or_insert_with(|| db.snapshot());
+                        self.engine.execute_readonly_meta(s, meta, &args)
+                    } else {
+                        self.engine.execute_readonly_meta(db.as_ref(), meta, &args)
+                    }
+                }
+            };
             out.push(res);
         }
         Ok(out)
-    }
-
-    async fn exec_readonly_pipeline_item<'a>(
-        &self,
-        db: &'a Arc<DataDB>,
-        snap: &mut Option<DataSnapshot<'a>>,
-        checked_groups: &mut Vec<GroupId>,
-        readonly_conn: bool,
-        meta: &'static CommandMeta,
-        args: &[Bytes],
-    ) -> Result<RespValue> {
-        let slot = extract_item_slot(meta, args)?;
-        if let Some(s) = slot {
-            let gid = self
-                .cluster
-                .authorize_slot(s, false, false, readonly_conn)?;
-            if !readonly_conn && !checked_groups.contains(&gid) {
-                self.cluster
-                    .ensure_linearizable_read_for_slot(s, gid)
-                    .await?;
-                checked_groups.push(gid);
-            }
-        }
-        if meta.needs_read_snapshot() {
-            let s = snap.get_or_insert_with(|| db.snapshot());
-            self.engine.execute_readonly_meta(s, meta, args)
-        } else {
-            self.engine.execute_readonly_meta(db.as_ref(), meta, args)
-        }
     }
 
     async fn execute_mixed_pipeline(
@@ -222,67 +240,118 @@ impl ClusterBackend {
         items: Vec<BatchItem>,
         readonly_conn: bool,
     ) -> Result<Vec<Result<RespValue>>> {
-        let mut out = Vec::with_capacity(items.len());
-        let mut run_gid: Option<GroupId> = None;
-        let mut run_has_write = false;
-        let mut run_slots: Vec<u16> = Vec::new();
-        let mut run_stripes: Vec<usize> = Vec::new();
-        let mut run_ops: Vec<BatchItem> = Vec::new();
+        let total_len = items.len();
+        let mut direct_errs: Vec<(usize, Error)> = Vec::new();
+        let mut buckets: Vec<GroupBucket> = Vec::with_capacity(4);
 
-        for (meta, args) in items {
+        for (orig_idx, (meta, args)) in items.into_iter().enumerate() {
             let is_write = !meta.flags.contains(CommandFlags::READONLY);
-            let route = self.route_pipeline_item(meta, &args, is_write, readonly_conn);
-            let Ok((slot, gid, stripes)) = route else {
-                self.flush_mixed_run(
-                    &mut run_gid,
-                    &mut run_has_write,
-                    &mut run_slots,
-                    &mut run_stripes,
-                    &mut run_ops,
-                    readonly_conn,
-                    &mut out,
-                )
-                .await;
-                if let Err(err) = route {
-                    out.push(Err(err));
+            let (slot, gid, stripes) =
+                match self.route_pipeline_item(meta, &args, is_write, readonly_conn) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        direct_errs.push((orig_idx, err));
+                        continue;
+                    }
+                };
+            let b_idx = match buckets.iter().position(|b| b.gid == gid) {
+                Some(idx) => idx,
+                None => {
+                    buckets.push(GroupBucket {
+                        gid,
+                        chunks: Vec::with_capacity(1),
+                    });
+                    buckets.len() - 1
                 }
-                continue;
             };
-            let same_group = run_gid == Some(gid);
-            if !run_ops.is_empty() && (!same_group || run_ops.len() >= MAX_CLUSTER_PIPELINE_RUN) {
-                self.flush_mixed_run(
-                    &mut run_gid,
-                    &mut run_has_write,
-                    &mut run_slots,
-                    &mut run_stripes,
-                    &mut run_ops,
-                    readonly_conn,
-                    &mut out,
-                )
-                .await;
-            }
-            run_gid = Some(gid);
-            run_has_write |= is_write;
-            if let Some(s) = slot
-                && !run_slots.contains(&s)
+            let bucket = &mut buckets[b_idx];
+            if bucket
+                .chunks
+                .last()
+                .is_none_or(|c| c.ops.len() >= MAX_CLUSTER_PIPELINE_RUN)
             {
-                run_slots.push(s);
+                bucket.chunks.push(PipelineChunk::new());
             }
-            run_stripes.extend(stripes);
-            run_ops.push((meta, args));
+            let c_idx = bucket.chunks.len() - 1;
+            let chunk = &mut bucket.chunks[c_idx];
+            chunk.has_write |= is_write;
+            if let Some(s) = slot
+                && !chunk.slots.contains(&s)
+            {
+                chunk.slots.push(s);
+            }
+            chunk.stripes.extend(stripes);
+            chunk.ops.push((meta, args));
+            chunk.orig_indices.push(orig_idx);
         }
 
-        self.flush_mixed_run(
-            &mut run_gid,
-            &mut run_has_write,
-            &mut run_slots,
-            &mut run_stripes,
-            &mut run_ops,
-            readonly_conn,
-            &mut out,
-        )
-        .await;
-        Ok(out)
+        let mut out: Vec<Option<Result<RespValue>>> = (0..total_len).map(|_| None).collect();
+        for (idx, err) in direct_errs {
+            out[idx] = Some(Err(err));
+        }
+        if buckets.len() == 1 {
+            if let Some(bucket) = buckets.pop() {
+                for (idx, res) in self.execute_group_bucket(bucket, readonly_conn).await {
+                    out[idx] = Some(res);
+                }
+            }
+        } else if !buckets.is_empty() {
+            let all_group_results = futures_util::future::join_all(
+                buckets
+                    .into_iter()
+                    .map(|b| self.execute_group_bucket(b, readonly_conn)),
+            )
+            .await;
+            for group_res in all_group_results {
+                for (idx, res) in group_res {
+                    out[idx] = Some(res);
+                }
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|item| {
+                item.unwrap_or_else(|| Err(Error::Cluster("missing pipeline result".into())))
+            })
+            .collect())
+    }
+
+    async fn execute_group_bucket(
+        &self,
+        bucket: GroupBucket,
+        readonly_conn: bool,
+    ) -> Vec<(usize, Result<RespValue>)> {
+        let total: usize = bucket.chunks.iter().map(|c| c.orig_indices.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for chunk in bucket.chunks {
+            let orig_indices = chunk.orig_indices;
+            let res_list = if !chunk.has_write {
+                match self
+                    .execute_readonly_pipeline(chunk.ops, readonly_conn)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => orig_indices
+                        .iter()
+                        .map(|_| Err(clone_batch_err(&err)))
+                        .collect(),
+                }
+            } else {
+                match self
+                    .coalescer
+                    .submit_run(bucket.gid, chunk.slots, chunk.stripes, chunk.ops)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => orig_indices
+                        .iter()
+                        .map(|_| Err(clone_batch_err(&err)))
+                        .collect(),
+                }
+            };
+            out.extend(orig_indices.into_iter().zip(res_list));
+        }
+        out
     }
 
     fn route_pipeline_item(
@@ -322,38 +391,6 @@ impl ClusterBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn flush_mixed_run(
-        &self,
-        run_gid: &mut Option<GroupId>,
-        run_has_write: &mut bool,
-        run_slots: &mut Vec<u16>,
-        run_stripes: &mut Vec<usize>,
-        run_ops: &mut Vec<BatchItem>,
-        readonly_conn: bool,
-        out: &mut Vec<Result<RespValue>>,
-    ) {
-        let Some(gid) = run_gid.take() else {
-            return;
-        };
-        let was_write = std::mem::replace(run_has_write, false);
-        let slots = std::mem::take(run_slots);
-        let stripes = std::mem::take(run_stripes);
-        let ops = std::mem::take(run_ops);
-        let op_len = ops.len();
-        if !was_write {
-            match self.execute_readonly_pipeline(ops, readonly_conn).await {
-                Ok(res) => out.extend(res),
-                Err(err) => out.extend((0..op_len).map(|_| Err(Error::Cluster(err.to_string())))),
-            }
-            return;
-        }
-        match self.coalescer.submit_run(gid, slots, stripes, ops).await {
-            Ok(res) => out.extend(res),
-            Err(err) => out.extend((0..op_len).map(|_| Err(clone_batch_err(&err)))),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_script_eval(
         &self,
         scripts: &ScriptRuntime,
@@ -381,7 +418,11 @@ impl ClusterBackend {
             .cluster
             .prepare_slot_access(slot, !read_only, asking, readonly_conn)
             .await?;
-        let view: Arc<dyn StoreView> = Arc::new(self.cluster.data_db().owned_snapshot());
+        let view: Arc<dyn StoreView> = if !read_only && !keys.is_empty() {
+            Arc::clone(self.cluster.data_db()) as Arc<dyn StoreView>
+        } else {
+            Arc::new(self.cluster.data_db().owned_snapshot())
+        };
         let (tx, rx) = oneshot::channel();
         let req = EvalRequest {
             view,
@@ -412,7 +453,7 @@ impl ClusterBackend {
         asking: bool,
         readonly_conn: bool,
         meta: &'static CommandMeta,
-        args: Vec<Bytes>,
+        args: &[Bytes],
     ) -> Result<RespValue> {
         let prepared: Option<PreparedSlot> = match (slot, pre_authorized_gid) {
             (Some(s), Some(gid)) if is_write => {
@@ -425,33 +466,32 @@ impl ClusterBackend {
             }
         };
         if meta.name == "DBSIZE" {
-            return execute_dbsize(self.cluster.data_db(), &self.io_pool, &self.engine, &args)
-                .await;
+            return execute_dbsize(self.cluster.data_db(), &self.io_pool, &self.engine, args).await;
         }
         let db = self.cluster.data_db();
         let (resp, batch) = if meta.is_blocking_offload() {
             let db_c = Arc::clone(db);
             let engine = Arc::clone(&self.engine);
+            let args_owned = args.to_vec();
             self.io_pool
                 .run(move || {
                     let snap = db_c.snapshot();
-                    engine.execute_meta(&snap, meta, &args)
+                    engine.execute_meta(&snap, meta, &args_owned)
                 })
                 .await??
         } else if !is_write {
             let resp = if meta.needs_read_snapshot() {
                 let snap = db.snapshot();
-                self.engine.execute_readonly_meta(&snap, meta, &args)?
+                self.engine.execute_readonly_meta(&snap, meta, args)?
             } else {
-                self.engine
-                    .execute_readonly_meta(db.as_ref(), meta, &args)?
+                self.engine.execute_readonly_meta(db.as_ref(), meta, args)?
             };
             return Ok(resp);
         } else if slot.is_some() {
-            self.engine.execute_meta(db.as_ref(), meta, &args)?
+            self.engine.execute_meta(db.as_ref(), meta, args)?
         } else {
             let snap = db.snapshot();
-            self.engine.execute_meta(&snap, meta, &args)?
+            self.engine.execute_meta(&snap, meta, args)?
         };
         if !batch.is_empty() {
             self.cluster
@@ -460,6 +500,31 @@ impl ClusterBackend {
         }
         Ok(resp)
     }
+}
+
+struct PipelineChunk {
+    has_write: bool,
+    slots: Vec<u16>,
+    stripes: Vec<usize>,
+    ops: Vec<BatchItem>,
+    orig_indices: Vec<usize>,
+}
+
+impl PipelineChunk {
+    fn new() -> Self {
+        Self {
+            has_write: false,
+            slots: Vec::new(),
+            stripes: Vec::new(),
+            ops: Vec::new(),
+            orig_indices: Vec::new(),
+        }
+    }
+}
+
+struct GroupBucket {
+    gid: GroupId,
+    chunks: Vec<PipelineChunk>,
 }
 
 fn extract_item_slot(meta: &'static CommandMeta, args: &[Bytes]) -> Result<Option<u16>> {

@@ -1,4 +1,4 @@
-//! 节点级物理隔离 `RaftLogDB`, 单线程有序 `LogIoWorker` 与每组内存热尾缓存 (`GroupCache`).
+//! 节点级物理隔离 `RaftLogDB`, 单线程有序 `LogIoWorker` 与每组独立锁热尾缓存 (`GroupCache`).
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -6,19 +6,16 @@ use std::io;
 use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use aidb::{
     BlockCache, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
-    DBSharedResources, DEFAULT_CF_NAME, DbOptions, ReadOptions, TableCache, WriteBatch,
-    WriteBufferManager, WriteOptions,
+    DBSharedResources, DEFAULT_CF_NAME, DbOptions, ReadOptions, TableCache, WriteBufferManager,
 };
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::cluster::types::{
     ClusterEntry, ClusterLogId, ClusterTypeConfig, ClusterVote, GroupId, decode_bin, encode_bin,
@@ -28,401 +25,36 @@ use crate::common::{ClusterConfig, Result};
 const TAG_VOTE: u8 = 0x01;
 const TAG_PURGED: u8 = 0x02;
 const TAG_COMMITTED: u8 = 0x03;
-const TAG_ENTRY: u8 = 0x10;
-const MAX_COALESCE_CMDS: usize = 256;
-const LOG_IO_QUEUE_CAP: usize = 4096;
+pub(super) const TAG_ENTRY: u8 = 0x10;
 
 #[path = "raft_log_cache.rs"]
 mod cache;
+#[path = "raft_log_worker.rs"]
+mod worker;
+
 use cache::GroupCache;
+use worker::{LogIoCmd, LogIoWorker};
 
-type CacheMap = Arc<RwLock<FxHashMap<GroupId, GroupCache>>>;
+pub(super) type GroupCacheHandle = Arc<RwLock<GroupCache>>;
+pub(super) type CacheMap = Arc<RwLock<FxHashMap<GroupId, GroupCacheHandle>>>;
 
-enum LogIoCmd {
-    Append {
-        group_id: GroupId,
-        kvs: Vec<(Vec<u8>, Vec<u8>)>,
-        max_index: Option<u64>,
-        callback: IOFlushed<ClusterTypeConfig>,
-    },
-    FlushCommitted,
-    SaveVote {
-        key: Vec<u8>,
-        val: Vec<u8>,
-        done: oneshot::Sender<io::Result<()>>,
-    },
-    TruncateAfter {
-        group_id: GroupId,
-        start_idx: u64,
-        done: oneshot::Sender<io::Result<()>>,
-    },
-    Purge {
-        group_id: GroupId,
-        upto_idx: u64,
-        meta_key: Vec<u8>,
-        meta_val: Vec<u8>,
-        done: oneshot::Sender<io::Result<()>>,
-    },
-    PurgeGroupAll {
-        group_id: GroupId,
-        done: oneshot::Sender<io::Result<()>>,
-    },
-}
-
-impl LogIoCmd {
-    fn is_barrier(&self) -> bool {
-        matches!(
-            self,
-            Self::SaveVote { .. }
-                | Self::TruncateAfter { .. }
-                | Self::Purge { .. }
-                | Self::PurgeGroupAll { .. }
-        )
-    }
-}
-
-type CommittedSlots = Arc<Mutex<FxHashMap<GroupId, (Vec<u8>, Vec<u8>)>>>;
-type WorkerWake = Arc<(Mutex<u64>, Condvar)>;
-
-struct LogIoWorker {
-    tx: Option<mpsc::Sender<LogIoCmd>>,
-    committed_slots: CommittedSlots,
-    wake: WorkerWake,
-    handle: Option<JoinHandle<()>>,
-}
-
-fn notify_worker(wake: &(Mutex<u64>, Condvar)) {
-    let mut seq = wake.0.lock();
-    *seq = seq.wrapping_add(1);
-    wake.1.notify_one();
-}
-
-impl LogIoWorker {
-    fn start(
-        db: Arc<DB>,
-        cf: ColumnFamilyHandle,
-        caches: CacheMap,
-        coalesce: Duration,
-    ) -> Result<Self> {
-        let (tx, rx) = mpsc::channel(LOG_IO_QUEUE_CAP);
-        let committed_slots: CommittedSlots = Arc::new(Mutex::new(FxHashMap::default()));
-        let wake: WorkerWake = Arc::new((Mutex::new(0), Condvar::new()));
-        let slots_c = Arc::clone(&committed_slots);
-        let wake_c = Arc::clone(&wake);
-        let handle = thread::Builder::new()
-            .name("aikv-raft-log".into())
-            .spawn(move || io_worker_loop(db, cf, caches, slots_c, rx, wake_c, coalesce))
-            .map_err(|e| crate::common::Error::Io(io::Error::other(e)))?;
-        Ok(Self {
-            tx: Some(tx),
-            committed_slots,
-            wake,
-            handle: Some(handle),
-        })
-    }
-
-    async fn send(&self, cmd: LogIoCmd) -> io::Result<()> {
-        let Some(tx) = &self.tx else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "LogIoWorker closed",
-            ));
-        };
-        tx.send(cmd)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "LogIoWorker closed"))?;
-        notify_worker(&self.wake);
-        Ok(())
-    }
-
-    fn save_committed(&self, group_id: GroupId, key: Vec<u8>, val: Vec<u8>) {
-        self.committed_slots.lock().insert(group_id, (key, val));
-        if let Some(tx) = &self.tx {
-            let _ = tx.try_send(LogIoCmd::FlushCommitted);
-            notify_worker(&self.wake);
-        }
-    }
-}
-
-impl Drop for LogIoWorker {
-    fn drop(&mut self) {
-        self.tx.take();
-        notify_worker(&self.wake);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn io_worker_loop(
-    db: Arc<DB>,
-    cf: ColumnFamilyHandle,
-    caches: CacheMap,
-    committed_slots: CommittedSlots,
-    mut rx: mpsc::Receiver<LogIoCmd>,
-    wake: WorkerWake,
-    coalesce: Duration,
-) {
-    let mut pending_barrier: Option<LogIoCmd> = None;
-    loop {
-        let first = match pending_barrier.take() {
-            Some(b) => b,
-            None => match rx.blocking_recv() {
-                Some(cmd) => cmd,
-                None => return,
-            },
-        };
-        if first.is_barrier() {
-            exec_barrier(&db, &cf, &caches, &committed_slots, first);
-            continue;
-        }
-        let mut cmds = Vec::with_capacity(16);
-        cmds.push(first);
-        collect_pending(&mut rx, &mut cmds, &mut pending_barrier, &wake, coalesce);
-        exec_coalesced_writes(&db, &cf, &caches, &committed_slots, cmds);
-    }
-}
-
-fn collect_pending(
-    rx: &mut mpsc::Receiver<LogIoCmd>,
-    cmds: &mut Vec<LogIoCmd>,
-    pending_barrier: &mut Option<LogIoCmd>,
-    wake: &(Mutex<u64>, Condvar),
-    coalesce: Duration,
-) {
-    let deadline = (!coalesce.is_zero()).then(|| Instant::now() + coalesce);
-    loop {
-        if cmds.len() >= MAX_COALESCE_CMDS {
-            return;
-        }
-        match rx.try_recv() {
-            Ok(cmd) if cmd.is_barrier() => {
-                *pending_barrier = Some(cmd);
-                return;
-            }
-            Ok(cmd) => cmds.push(cmd),
-            Err(mpsc::error::TryRecvError::Disconnected) => return,
-            Err(mpsc::error::TryRecvError::Empty) => {
-                let Some(dl) = deadline else {
-                    return;
-                };
-                if Instant::now() >= dl {
-                    return;
-                }
-                let mut seq = wake.0.lock();
-                match rx.try_recv() {
-                    Ok(cmd) if cmd.is_barrier() => {
-                        *pending_barrier = Some(cmd);
-                        return;
-                    }
-                    Ok(cmd) => {
-                        cmds.push(cmd);
-                        continue;
-                    }
-                    Err(mpsc::error::TryRecvError::Disconnected) => return,
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                }
-                let _ = wake.1.wait_until(&mut seq, dl);
-            }
-        }
-    }
-}
-
-fn exec_barrier(
-    db: &DB,
-    cf: &ColumnFamilyHandle,
-    caches: &CacheMap,
-    committed_slots: &CommittedSlots,
-    cmd: LogIoCmd,
-) {
-    match cmd {
-        LogIoCmd::SaveVote { key, val, done } => {
-            let mut wb = WriteBatch::with_capacity(1);
-            wb.put_cf(cf, &key, &val);
-            let _ = done.send(write_batch(db, wb, true));
-        }
-        LogIoCmd::TruncateAfter {
-            group_id,
-            start_idx,
-            done,
-        } => {
-            let res = run_truncate_after(db, cf, caches, group_id, start_idx);
-            let _ = done.send(res);
-        }
-        LogIoCmd::Purge {
-            group_id,
-            upto_idx,
-            meta_key,
-            meta_val,
-            done,
-        } => {
-            let res = run_purge(db, cf, caches, group_id, upto_idx, &meta_key, &meta_val);
-            let _ = done.send(res);
-        }
-        LogIoCmd::PurgeGroupAll { group_id, done } => {
-            committed_slots.lock().remove(&group_id);
-            caches.write().remove(&group_id);
-            let start = encode_meta_key(group_id, 0x00);
-            let end = encode_meta_key(group_id, TAG_ENTRY + 1);
-            let mut wb = WriteBatch::with_capacity(1);
-            wb.delete_range_cf(cf, &start, &end);
-            let res = write_batch(db, wb, true);
-            if res.is_ok() {
-                let _ = db.delete_files_in_range_cf(cf, &start, &end);
-            }
-            let _ = done.send(res);
-        }
-        LogIoCmd::Append { .. } | LogIoCmd::FlushCommitted => {}
-    }
-}
-
-fn exec_coalesced_writes(
-    db: &DB,
-    cf: &ColumnFamilyHandle,
-    caches: &CacheMap,
-    committed_slots: &CommittedSlots,
-    cmds: Vec<LogIoCmd>,
-) {
-    let mut wb = WriteBatch::new();
-    let mut callbacks = Vec::new();
-    let mut persisted_max: FxHashMap<GroupId, u64> = FxHashMap::default();
-    let mut has_append = false;
-
-    for cmd in cmds {
-        match cmd {
-            LogIoCmd::Append {
-                group_id,
-                kvs,
-                max_index,
-                callback,
-            } => {
-                has_append = true;
-                for (k, v) in kvs {
-                    wb.put_cf(cf, &k, &v);
-                }
-                if let Some(idx) = max_index {
-                    persisted_max
-                        .entry(group_id)
-                        .and_modify(|m| *m = (*m).max(idx))
-                        .or_insert(idx);
-                }
-                callbacks.push(callback);
-            }
-            LogIoCmd::FlushCommitted
-            | LogIoCmd::SaveVote { .. }
-            | LogIoCmd::TruncateAfter { .. }
-            | LogIoCmd::Purge { .. }
-            | LogIoCmd::PurgeGroupAll { .. } => {}
-        }
-    }
-    let latest_committed: Vec<(Vec<u8>, Vec<u8>)> = {
-        let mut guard = committed_slots.lock();
-        guard.drain().map(|(_, kv)| kv).collect()
-    };
-    for (k, v) in latest_committed {
-        wb.put_cf(cf, &k, &v);
-    }
-
-    let write_res = if wb.is_empty() {
-        Ok(())
-    } else {
-        write_batch(db, wb, has_append)
-    };
-    finish_coalesced_writes(caches, persisted_max, callbacks, write_res);
-}
-
-fn finish_coalesced_writes(
-    caches: &CacheMap,
-    persisted_max: FxHashMap<GroupId, u64>,
-    callbacks: Vec<IOFlushed<ClusterTypeConfig>>,
-    write_res: io::Result<()>,
-) {
-    if write_res.is_ok() && !persisted_max.is_empty() {
-        let mut guard = caches.write();
-        for (gid, max_idx) in persisted_max {
-            if let Some(c) = guard.get_mut(&gid) {
-                c.on_persisted(max_idx);
-            }
-        }
-    }
-    for cb in callbacks {
-        let res = match &write_res {
-            Ok(()) => Ok(()),
-            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
-        };
-        cb.io_completed(res);
-    }
-}
-
-fn run_truncate_after(
-    db: &DB,
-    cf: &ColumnFamilyHandle,
-    caches: &CacheMap,
-    group_id: GroupId,
-    start_idx: u64,
-) -> io::Result<()> {
-    let start_key = encode_entry_key(group_id, start_idx);
-    let end_exclusive = encode_meta_key(group_id, TAG_ENTRY + 1);
-    let mut wb = WriteBatch::with_capacity(1);
-    wb.delete_range_cf(cf, &start_key, &end_exclusive);
-    write_batch(db, wb, true)?;
-    if let Some(c) = caches.write().get_mut(&group_id) {
-        c.on_truncate_after(start_idx);
-    }
-    Ok(())
-}
-
-fn run_purge(
-    db: &DB,
-    cf: &ColumnFamilyHandle,
-    caches: &CacheMap,
-    group_id: GroupId,
-    upto_idx: u64,
-    meta_key: &[u8],
-    meta_val: &[u8],
-) -> io::Result<()> {
-    let start_key = encode_entry_key(group_id, 0);
-    let end_exclusive = encode_entry_end_exclusive(group_id, upto_idx);
-    let mut wb = WriteBatch::with_capacity(2);
-    wb.put_cf(cf, meta_key, meta_val);
-    wb.delete_range_cf(cf, &start_key, &end_exclusive);
-    write_batch(db, wb, true)?;
-    let _ = db.delete_files_in_range_cf(cf, &start_key, &end_exclusive);
-    if let Some(c) = caches.write().get_mut(&group_id) {
-        c.on_purge(upto_idx);
-    }
-    Ok(())
-}
-
-fn encode_entry_end_exclusive(group_id: GroupId, upto_idx: u64) -> Vec<u8> {
-    match upto_idx.checked_add(1) {
-        Some(next) => encode_entry_key(group_id, next),
-        None => encode_meta_key(group_id, TAG_ENTRY + 1),
-    }
-}
-
-fn write_batch(db: &DB, wb: WriteBatch, sync: bool) -> io::Result<()> {
-    let wo = WriteOptions {
-        sync,
-        disable_wal: false,
-        no_slowdown: false,
-    };
-    db.write(&wo, wb).map_err(io_err)
-}
-
-fn encode_meta_key(group_id: GroupId, tag: u8) -> Vec<u8> {
+pub(super) fn encode_meta_key(group_id: GroupId, tag: u8) -> Vec<u8> {
     let mut k = Vec::with_capacity(9);
     k.extend_from_slice(&group_id.to_be_bytes());
     k.push(tag);
     k
 }
 
-fn encode_entry_key(group_id: GroupId, index: u64) -> Vec<u8> {
+pub(super) fn encode_entry_key(group_id: GroupId, index: u64) -> Vec<u8> {
     let mut k = Vec::with_capacity(17);
     k.extend_from_slice(&group_id.to_be_bytes());
     k.push(TAG_ENTRY);
     k.extend_from_slice(&index.to_be_bytes());
     k
+}
+
+pub(super) fn io_err(err: impl std::fmt::Display) -> io::Error {
+    io::Error::other(err.to_string())
 }
 
 /// `RaftLogDB` 精简观测快照.
@@ -470,9 +102,14 @@ impl RaftLogDB {
         )?);
         let cf = db.default_cf_handle();
         let caches: CacheMap = Arc::new(RwLock::new(FxHashMap::default()));
-        let coalesce = Duration::from_millis(cfg.raft_log_coalesce_ms);
-        let worker =
-            LogIoWorker::start(Arc::clone(&db), cf.clone(), Arc::clone(&caches), coalesce)?;
+        let coalesce = cfg.effective_raft_log_coalesce();
+        let worker = LogIoWorker::start(
+            Arc::clone(&db),
+            cf.clone(),
+            Arc::clone(&caches),
+            coalesce,
+            cfg.raft_sync_log,
+        )?;
         Ok(Self {
             db,
             cf,
@@ -495,9 +132,22 @@ impl RaftLogDB {
         }
     }
 
+    fn cache_for(&self, group_id: GroupId) -> GroupCacheHandle {
+        if let Some(c) = self.caches.read().get(&group_id) {
+            return Arc::clone(c);
+        }
+        let mut guard = self.caches.write();
+        Arc::clone(
+            guard
+                .entry(group_id)
+                .or_insert_with(|| Arc::new(RwLock::new(GroupCache::default()))),
+        )
+    }
+
     pub fn group_log_store(self: &Arc<Self>, group_id: GroupId) -> GroupLogStore {
         GroupLogStore {
             group_id,
+            cache: self.cache_for(group_id),
             db: Arc::clone(self),
         }
     }
@@ -519,10 +169,11 @@ impl RaftLogDB {
     }
 }
 
-/// 单个共识组在共享 `RaftLogDB` 上的命名空间化日志读写句柄.
+/// 单个共识组在共享 `RaftLogDB` 上的命名空间化日志读写句柄, 持有组独立热尾缓存锁.
 #[derive(Clone)]
 pub struct GroupLogStore {
     group_id: GroupId,
+    cache: GroupCacheHandle,
     db: Arc<RaftLogDB>,
 }
 
@@ -544,10 +195,11 @@ impl GroupLogStore {
     }
 
     fn last_entry_log_id(&self) -> io::Result<Option<ClusterLogId>> {
-        if let Some(c) = self.db.caches.read().get(&self.group_id)
-            && let Some((_, entry)) = c.entries.last_key_value()
         {
-            return Ok(Some(entry.log_id()));
+            let c = self.cache.read();
+            if let Some((_, entry)) = c.entries.last_key_value() {
+                return Ok(Some(entry.log_id()));
+            }
         }
         let start = encode_entry_key(self.group_id, 0);
         let end = encode_entry_key(self.group_id, u64::MAX);
@@ -590,7 +242,8 @@ impl GroupLogStore {
             iter.next();
         }
         iter.status().map_err(io_err)?;
-        if let Some(c) = self.db.caches.read().get(&self.group_id) {
+        {
+            let c = self.cache.read();
             for (&idx, entry) in c.entries.range(start_idx..=end_idx) {
                 merged.insert(idx, entry.clone());
             }
@@ -619,10 +272,7 @@ impl RaftLogReader<ClusterTypeConfig> for GroupLogStore {
         if start_idx > end_idx {
             return Ok(Vec::new());
         }
-        if bounded
-            && let Some(c) = self.db.caches.read().get(&self.group_id)
-            && let Some(hit) = c.try_get_range(start_idx, end_idx)
-        {
+        if bounded && let Some(hit) = self.cache.read().try_get_range(start_idx, end_idx) {
             return Ok(hit);
         }
         let this = self.clone();
@@ -717,17 +367,12 @@ impl RaftLogStorage<ClusterTypeConfig> for GroupLogStore {
         }
         let max_index = items.last().map(RaftEntry::index);
         if !items.is_empty() {
-            self.db
-                .caches
-                .write()
-                .entry(self.group_id)
-                .or_default()
-                .insert_batch(&items);
+            self.cache.write().insert_batch(&items);
         }
         self.db
             .worker
             .send(LogIoCmd::Append {
-                group_id: self.group_id,
+                cache: Arc::clone(&self.cache),
                 kvs,
                 max_index,
                 callback,
@@ -746,6 +391,7 @@ impl RaftLogStorage<ClusterTypeConfig> for GroupLogStore {
             .worker
             .send(LogIoCmd::TruncateAfter {
                 group_id: self.group_id,
+                cache: Arc::clone(&self.cache),
                 start_idx,
                 done: tx,
             })
@@ -761,6 +407,7 @@ impl RaftLogStorage<ClusterTypeConfig> for GroupLogStore {
             .worker
             .send(LogIoCmd::Purge {
                 group_id: self.group_id,
+                cache: Arc::clone(&self.cache),
                 upto_idx: log_id.index(),
                 meta_key,
                 meta_val,
@@ -769,10 +416,6 @@ impl RaftLogStorage<ClusterTypeConfig> for GroupLogStore {
             .await?;
         rx.await.map_err(io_err)?
     }
-}
-
-fn io_err(err: impl std::fmt::Display) -> io::Error {
-    io::Error::other(err.to_string())
 }
 
 #[cfg(test)]

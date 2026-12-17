@@ -262,7 +262,7 @@ impl ClusterNode {
             .registry
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
-        raft.client_write(RaftPayload::DataBatch(batch.encode()))
+        raft.client_write(RaftPayload::DataBatch(batch.encode_bytes()))
             .await
             .map_err(raft_err)?;
         Ok(())
@@ -412,7 +412,7 @@ impl ClusterNode {
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("DataGroup {group_id} missing")))?;
         let first_slot = slots.first().copied().unwrap_or(0);
-        raft.client_write(RaftPayload::DataBatch(batch.encode()))
+        raft.client_write(RaftPayload::DataBatch(batch.encode_bytes()))
             .await
             .map_err(|err| {
                 map_raft_write_err_for_slot(&self.route_store, self.node_id, first_slot, err)
