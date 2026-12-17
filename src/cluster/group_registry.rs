@@ -10,7 +10,9 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::cluster::append_worker::AppendWorkerPool;
 use crate::cluster::batcher::AppendBatcher;
-use crate::cluster::data_sm::{DataStateMachine, GroupStateMachine, data_meta_key};
+use crate::cluster::data_sm::{
+    DataStateMachine, GroupStateMachine, data_membership_key, data_meta_key,
+};
 use crate::cluster::meta_sm::MetaStateMachine;
 use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::network::GroupNetworkFactory;
@@ -209,6 +211,10 @@ async fn cleanup_group_data(
             cf: CfKind::RaftMeta,
             key: data_meta_key(gid),
         });
+        batch.push(StorageOp::Delete {
+            cf: CfKind::RaftMeta,
+            key: data_membership_key(gid),
+        });
         append_slot_range_deletes(&mut batch, &ranges, true);
         db_c.apply_batch(&batch, true)?;
         unload_slot_ranges_ssts(&db_c, &ranges);
@@ -380,7 +386,7 @@ mod tests {
             key: key.clone(),
             value: b"v1".to_vec(),
         });
-        r1.client_write(RaftPayload::DataBatch(batch.encode()))
+        r1.client_write(RaftPayload::DataBatch(batch.encode_bytes()))
             .await
             .expect("write slot 0");
 
@@ -429,6 +435,13 @@ mod tests {
                 .snapshot()
                 .get_pinned(CfKind::RaftMeta, &data_meta_key(gid))
                 .expect("meta after")
+                .is_none()
+        );
+        assert!(
+            data_db
+                .snapshot()
+                .get_pinned(CfKind::RaftMeta, &data_membership_key(gid))
+                .expect("membership after")
                 .is_none()
         );
         let mut store = log_db.group_log_store(gid);

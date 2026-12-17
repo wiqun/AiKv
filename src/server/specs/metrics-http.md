@@ -108,8 +108,8 @@ flowchart LR
 
 ## 4. `SlowLog` 与限速错误日志 JSON 契约
 
-- **慢日志 (`aikv_slowlog`)**: `SlowLog::maybe_record` 命中阈值时向 `stderr` 输出单行 JSON:
+- **慢日志 (`aikv_slowlog`)**: `SlowLog::maybe_record` 命中阈值时将 JSON 文本投递至有界后台 `stderr` 异步输出通道 (`1024` 条缓冲, 满时计数丢弃而不阻塞工作线程), 输出单行 JSON:
   - 固定字段: `event` (`"aikv_slowlog"`), `instance`, `id`, `timestamp`, `duration_us`, `cmd`, `argc`, `argv`, `client_addr`, `client_name`.
   - `instance` 优先级: 环境变量 `AIKV_INSTANCE` (非空) -> 集群模式 `node-<node_id>-<bind>` -> 单机 `<bind>`.
-- **限速采样错误日志 (`aikv_error`)**: `SlowLog::maybe_log_error` 在无锁秒级配额 (`<= 20` 条/秒) 内向 `stderr` 输出单行 JSON, 防止错包风暴反噬延迟:
+- **限速采样错误日志 (`aikv_error`)**: `SlowLog::maybe_log_error` 在无锁秒级配额 (`<= 20` 条/秒) 内经同异步通道向 `stderr` 输出单行 JSON, 防止错包风暴反噬延迟:
   - 固定字段: `event` (`"aikv_error"`), `instance`, `timestamp`, `kind`, `cmd`, `error` (截断至 256 字节), `client_addr`.

@@ -34,6 +34,7 @@ flowchart LR
 ## 3. `ServerState` 生命周期与配置加载
 
 - `AiKvServer` 严格遵循 `Initializing` -> `Recovering` -> `Running` -> `Draining` -> `Closed` 状态转移;
+- 集群模式下按 `ClusterConfig::consensus_threads` (默认 `0` 自动伸缩到 `2..=8`) 创建独立 `ConsensusRuntime`, 连接会话共享只读 `Arc<str>` 地址避免每命令字符串拷贝;
 - `shutdown()` 先切至 `Draining` 停止接新连接并通知在途连接退出, 排空后调用 `DataDB::flush_all()` 落盘并置 `Closed`;
 - `load_config_file(path)` 支持 `.toml` 与 `.json` 格式并执行全量 `AiKvConfig::validate()`.
 

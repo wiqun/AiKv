@@ -19,3 +19,5 @@ cargo test --lib cluster::
 | [W] `RpcTransport` 并发大小帧混合多路复用 [Regression] | 同一连接通道并发发送大帧与小帧请求 | 无帧错位, 无 `RPC frame exceeds max size` 或超时错误 |
 | [W] `RpcClientPool` 单源路由解析与节点摘除淘汰 | `RouteStore` 发布新节点地址并随后执行 `RemoveNode` | 热更新后请求直连新地址, 节点摘除后连接池立即淘汰残留端点 |
 | [W] `plan_initial_group_members` 初始 `RF` 均衡放置 | 测试 `6 节点 / 16 组 / RF=3`, `3 节点 / 16 组 / RF=3` 与单节点边界 | 6 节点下每组严格 `3` 成员且每节点严格承载 `8` 组 |
+| [W] `FrameReader` 半包/粘包拆帧与超限拦截 | 通过双工流逐字节滴灌多帧粘包切片, 空载荷帧及超过 `64 MiB` 的畸形帧头 | 连续正确解析帧 ID 与切片载荷, 超限帧立即返回 `Error::Protocol` |
+| [W] `RpcTransport` 并发突发批写与乱序响应回传 | 在单连接通道发起 64 并发请求并在服务端注入交错延迟 | 请求合并批写且乱序回传时全部精准按 `req_id` 匹配响应, 无丢帧或取消损坏 |

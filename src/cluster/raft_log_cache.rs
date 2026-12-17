@@ -71,6 +71,12 @@ impl GroupCache {
         self.contiguous_from = self.entries.keys().next().copied();
     }
 
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.persisted_upto = 0;
+        self.contiguous_from = None;
+    }
+
     pub(super) fn try_get_range(&self, start_idx: u64, end_idx: u64) -> Option<Vec<ClusterEntry>> {
         if start_idx > end_idx {
             return Some(Vec::new());

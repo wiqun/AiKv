@@ -78,7 +78,7 @@ impl ExecutionBackend {
     pub(crate) async fn execute_data_cmd(
         &self,
         meta: &'static CommandMeta,
-        args: Vec<Bytes>,
+        args: &[Bytes],
         asking: bool,
         readonly_conn: bool,
     ) -> Result<RespValue> {
@@ -194,21 +194,21 @@ impl StandaloneBackend {
     async fn execute_data_cmd(
         &self,
         meta: &'static CommandMeta,
-        args: Vec<Bytes>,
+        args: &[Bytes],
     ) -> Result<RespValue> {
         if meta.name == "DBSIZE" {
-            return execute_dbsize(&self.db, &self.io_pool, &self.engine, &args).await;
+            return execute_dbsize(&self.db, &self.io_pool, &self.engine, args).await;
         }
         let is_ro = meta.flags.contains(CommandFlags::READONLY);
-        if has_single_first_key(meta, &args) {
+        if has_single_first_key(meta, args) {
             let slot = key_slot(&args[0]);
             if !is_ro {
-                if let Some(fast) = self.coalescer.try_fast_direct(&args[0], slot, meta, &args) {
+                if let Some(fast) = self.coalescer.try_fast_direct(&args[0], slot, meta, args) {
                     return fast;
                 }
                 return self
                     .coalescer
-                    .submit(args[0].clone(), slot, meta, args)
+                    .submit(args[0].clone(), slot, meta, args.to_vec())
                     .await;
             }
             let route = ExecRoute {
@@ -220,7 +220,7 @@ impl StandaloneBackend {
                 &self.engine,
                 route,
                 meta,
-                &args,
+                args,
                 self.sync_wal,
             );
         }
@@ -232,11 +232,11 @@ impl StandaloneBackend {
             && keys.len() == 1
             && let Some(s) = slot
         {
-            if let Some(fast) = self.coalescer.try_fast_direct(keys[0], s, meta, &args) {
+            if let Some(fast) = self.coalescer.try_fast_direct(keys[0], s, meta, args) {
                 return fast;
             }
             let key = Bytes::copy_from_slice(keys[0]);
-            return self.coalescer.submit(key, s, meta, args).await;
+            return self.coalescer.submit(key, s, meta, args.to_vec()).await;
         }
 
         let route = ExecRoute {
@@ -247,9 +247,12 @@ impl StandaloneBackend {
             let db = Arc::clone(&self.db);
             let engine = Arc::clone(&self.engine);
             let sync_wal = self.sync_wal;
+            let args_owned = args.to_vec();
             return self
                 .io_pool
-                .run(move || exec_standalone_single(&db, &engine, route, meta, &args, sync_wal))
+                .run(move || {
+                    exec_standalone_single(&db, &engine, route, meta, &args_owned, sync_wal)
+                })
                 .await?;
         }
         if is_ro {
@@ -258,11 +261,11 @@ impl StandaloneBackend {
                 &self.engine,
                 route,
                 meta,
-                &args,
+                args,
                 self.sync_wal,
             );
         }
-        self.exec_write_locked(&keys, route, meta, &args).await
+        self.exec_write_locked(&keys, route, meta, args).await
     }
 
     async fn execute_atom_cmd(
@@ -566,14 +569,14 @@ mod tests {
 
         assert_eq!(
             backend
-                .execute_data_cmd(set_meta, vec![Bytes::from("k1"), Bytes::from("v1")])
+                .execute_data_cmd(set_meta, &[Bytes::from("k1"), Bytes::from("v1")])
                 .await
                 .expect("set"),
             RespValue::SimpleString("OK".into())
         );
         assert_eq!(
             backend
-                .execute_data_cmd(get_meta, vec![Bytes::from("k1")])
+                .execute_data_cmd(get_meta, &[Bytes::from("k1")])
                 .await
                 .expect("get"),
             RespValue::BulkString(Some(Bytes::from("v1")))
@@ -582,7 +585,7 @@ mod tests {
 
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("dbsize 1"),
             RespValue::Integer(1)
@@ -592,7 +595,7 @@ mod tests {
 
         assert_eq!(
             backend
-                .execute_data_cmd(flushdb_meta, Vec::new())
+                .execute_data_cmd(flushdb_meta, &[])
                 .await
                 .expect("flushdb"),
             RespValue::SimpleString("OK".into())
@@ -601,7 +604,7 @@ mod tests {
 
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("dbsize 0"),
             RespValue::Integer(0)
@@ -610,7 +613,7 @@ mod tests {
 
         assert_eq!(
             backend
-                .execute_data_cmd(flushall_meta, Vec::new())
+                .execute_data_cmd(flushall_meta, &[])
                 .await
                 .expect("flushall"),
             RespValue::SimpleString("OK".into())
@@ -646,10 +649,7 @@ mod tests {
 
         for i in 0..5u32 {
             backend
-                .execute_data_cmd(
-                    set_meta,
-                    vec![Bytes::from(format!("k{i}")), Bytes::from("v")],
-                )
+                .execute_data_cmd(set_meta, &[Bytes::from(format!("k{i}")), Bytes::from("v")])
                 .await
                 .expect("set");
         }
@@ -657,7 +657,7 @@ mod tests {
         // 1. 首次连续 10 次并发/顺序调用 DBSIZE: 立即返回且 Singleflight 仅派发 1 次
         let mut futs = Vec::new();
         for _ in 0..10 {
-            futs.push(backend.execute_data_cmd(dbsize_meta, Vec::new()));
+            futs.push(backend.execute_data_cmd(dbsize_meta, &[]));
         }
         for f in futs {
             let RespValue::Integer(n) = f.await.expect("dbsize") else {
@@ -687,7 +687,7 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(
                 backend
-                    .execute_data_cmd(dbsize_meta, Vec::new())
+                    .execute_data_cmd(dbsize_meta, &[])
                     .await
                     .expect("cached dbsize"),
                 RespValue::Integer(5)
@@ -698,10 +698,7 @@ mod tests {
         // 3. 写入 2 键并推进过 TTL (累计 11s >= 10s): 立即返回旧快照 5 且仅触发 1 次刷新
         for i in 5..7u32 {
             backend
-                .execute_data_cmd(
-                    set_meta,
-                    vec![Bytes::from(format!("k{i}")), Bytes::from("v")],
-                )
+                .execute_data_cmd(set_meta, &[Bytes::from(format!("k{i}")), Bytes::from("v")])
                 .await
                 .expect("set more");
         }
@@ -709,7 +706,7 @@ mod tests {
         clock.advance_ms(6_000);
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("stale dbsize"),
             RespValue::Integer(5)
@@ -718,7 +715,7 @@ mod tests {
         wait_completed(prev_done).await;
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("refreshed dbsize"),
             RespValue::Integer(7)
@@ -727,14 +724,14 @@ mod tests {
 
         // 4. TTL 窗口内 DBSIZE SCAN 强制刷新并返回 OK
         backend
-            .execute_data_cmd(set_meta, vec![Bytes::from("k7"), Bytes::from("v")])
+            .execute_data_cmd(set_meta, &[Bytes::from("k7"), Bytes::from("v")])
             .await
             .expect("set k7");
         let prev_done2 = engine.keyspace_last_completed_ms();
         clock.advance_ms(1_000);
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, vec![Bytes::from("SCAN")])
+                .execute_data_cmd(dbsize_meta, &[Bytes::from("SCAN")])
                 .await
                 .expect("dbsize scan"),
             RespValue::SimpleString("OK".into())
@@ -743,7 +740,7 @@ mod tests {
         wait_completed(prev_done2).await;
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("dbsize 8"),
             RespValue::Integer(8)
@@ -752,23 +749,23 @@ mod tests {
         // 5. 非法参数返回 Syntax 错误; FLUSHDB 重置缓存为 0
         assert!(matches!(
             backend
-                .execute_data_cmd(dbsize_meta, vec![Bytes::from("BOGUS")])
+                .execute_data_cmd(dbsize_meta, &[Bytes::from("BOGUS")])
                 .await,
             Err(Error::Syntax(_))
         ));
         assert!(matches!(
             backend
-                .execute_data_cmd(dbsize_meta, vec![Bytes::from("SCAN"), Bytes::from("EXTRA")])
+                .execute_data_cmd(dbsize_meta, &[Bytes::from("SCAN"), Bytes::from("EXTRA")])
                 .await,
             Err(Error::Syntax(_))
         ));
         backend
-            .execute_data_cmd(flushdb_meta, Vec::new())
+            .execute_data_cmd(flushdb_meta, &[])
             .await
             .expect("flushdb");
         assert_eq!(
             backend
-                .execute_data_cmd(dbsize_meta, Vec::new())
+                .execute_data_cmd(dbsize_meta, &[])
                 .await
                 .expect("dbsize 0"),
             RespValue::Integer(0)

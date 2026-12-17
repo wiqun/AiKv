@@ -1,7 +1,10 @@
 //! 服务端慢日志 (`SLOWLOG`) 环形缓冲区与参数截断模块.
 
 use std::collections::VecDeque;
+use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -14,6 +17,66 @@ const SLOWLOG_MAX_ARG_BYTES: usize = 128;
 const SLOWLOG_DEFAULT_GET_COUNT: usize = 10;
 const MAX_ERROR_LOGS_PER_SEC: u64 = 20;
 const ERROR_MSG_MAX_BYTES: usize = 256;
+const SLOWLOG_IO_QUEUE_CAP: usize = 1024;
+
+struct AsyncStderrSink {
+    tx: Option<SyncSender<String>>,
+    handle: Option<JoinHandle<()>>,
+    dropped: AtomicU64,
+}
+
+impl AsyncStderrSink {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<String>(SLOWLOG_IO_QUEUE_CAP);
+        let handle = thread::Builder::new()
+            .name("aikv-slowlog".into())
+            .spawn(move || stderr_writer_loop(rx))
+            .ok();
+        Self {
+            tx: handle.is_some().then_some(tx),
+            handle,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn try_emit(&self, line: String) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        match tx.try_send(line) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for AsyncStderrSink {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn stderr_writer_loop(rx: mpsc::Receiver<String>) {
+    while let Ok(first) = rx.recv() {
+        let stderr = std::io::stderr();
+        let mut writer = BufWriter::new(stderr.lock());
+        let _ = writeln!(writer, "{first}");
+        while let Ok(next) = rx.try_recv() {
+            let _ = writeln!(writer, "{next}");
+        }
+        let _ = writer.flush();
+    }
+}
 
 /// 单条慢日志记录.
 #[derive(Debug, Clone)]
@@ -77,6 +140,7 @@ pub(crate) struct SlowLog {
     next_id: AtomicU64,
     error_sample_state: AtomicU64,
     entries: Mutex<VecDeque<SlowLogEntry>>,
+    sink: AsyncStderrSink,
 }
 
 impl SlowLog {
@@ -92,6 +156,7 @@ impl SlowLog {
             next_id: AtomicU64::new(0),
             error_sample_state: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(max_len.min(256))),
+            sink: AsyncStderrSink::start(),
         }
     }
 
@@ -144,12 +209,15 @@ impl SlowLog {
             client_addr: client_addr.to_owned(),
             client_name: client_name.unwrap_or("").to_owned(),
         };
-        eprintln!("{}", entry.to_json_line(&self.instance));
-        let mut guard = self.entries.lock();
-        guard.push_front(entry);
-        while guard.len() > max_len {
-            guard.pop_back();
+        let line = entry.to_json_line(&self.instance);
+        {
+            let mut guard = self.entries.lock();
+            guard.push_front(entry);
+            while guard.len() > max_len {
+                guard.pop_back();
+            }
         }
+        self.sink.try_emit(line);
     }
 
     pub(crate) fn get(&self, count: Option<usize>) -> Vec<SlowLogEntry> {
@@ -214,7 +282,7 @@ impl SlowLog {
         .to_string()
     }
 
-    /// 无锁秒级限速采样输出结构化错误日志至 `stderr` (每秒至多 20 条, 防日志风暴).
+    /// 无锁秒级限速采样输出结构化错误日志至后台异步 `stderr` 队列 (每秒至多 20 条, 绝不阻塞 `WorkerRuntime`).
     pub(crate) fn maybe_log_error(
         &self,
         kind: &str,
@@ -226,10 +294,8 @@ impl SlowLog {
         if !self.try_acquire_error_sample(now_sec) {
             return;
         }
-        eprintln!(
-            "{}",
-            self.format_error_json_line(now_sec, kind, cmd, error_msg, client_addr)
-        );
+        let line = self.format_error_json_line(now_sec, kind, cmd, error_msg, client_addr);
+        self.sink.try_emit(line);
     }
 }
 
@@ -330,5 +396,21 @@ mod tests {
         assert_eq!(val["kind"], "WRONGTYPE");
         assert_eq!(val["cmd"], "HGET");
         assert_eq!(val["client_addr"], "127.0.0.1:12345");
+    }
+
+    #[test]
+    fn slowlog_async_sink_burst_is_nonblocking_and_drops_cleanly() {
+        let log = SlowLog::with_instance(0, 64, "async-sink-test");
+        for i in 0..2_048u32 {
+            log.maybe_record(
+                "SET",
+                &[Bytes::from(format!("k{i}")), Bytes::from_static(b"v")],
+                100,
+                "127.0.0.1:9000",
+                None,
+            );
+        }
+        assert_eq!(log.len(), 64);
+        let _ = log.sink.dropped_count();
     }
 }

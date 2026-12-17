@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use openraft::error::{LinearizableReadError, RaftError};
 use parking_lot::RwLock as SyncRwLock;
-use tokio::sync::{Mutex as AsyncMutex, RwLockReadGuard};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cluster::control::ClusterControl;
 use crate::cluster::node::{ClusterRaft, lease_or_read_index_option};
 use crate::cluster::route::{MetaCommand, RouteSnapshot, SlotState};
 use crate::cluster::rpc::{ChannelKind, RpcRequest, RpcResponse};
 pub(crate) use crate::cluster::slot_fence::SlotOwnerFence;
-use crate::cluster::slot_fence::SlotWriteGate;
+use crate::cluster::slot_fence::{SlotGateGuard, SlotWriteGate};
 use crate::cluster::snapshot_transfer::{
     MigrationPushReq, SnapshotReceiver, StagedRangeFiles, push_migration_files,
 };
@@ -94,7 +94,7 @@ impl MigrationManager {
         self.status.read().clone()
     }
 
-    pub(crate) async fn enter_slots_write(&self, slots: &[u16]) -> Vec<RwLockReadGuard<'_, ()>> {
+    pub(crate) async fn enter_slots_write(&self, slots: &[u16]) -> SlotGateGuard<'_> {
         self.write_gate.enter_writes(slots).await
     }
 

@@ -1,5 +1,6 @@
 //! `RaftLogDB` 单元测试 (`CLU-LOG-01` ~ `CLU-LOG-06`).
 
+use aidb::{WriteBatch, WriteOptions};
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
 use tempfile::tempdir;
@@ -304,4 +305,97 @@ fn raft_log_db_metrics_snapshot_reflects_writes() {
     let m = log_db.metrics_snapshot();
     assert!(!m.storage.column_families.is_empty());
     assert!(m.block_cache_usage_bytes <= cfg.raft_block_cache_bytes);
+}
+
+#[tokio::test]
+async fn clu_log_07_microsecond_coalesce_async_sync_log_and_nonblocking_purge() {
+    let dir = tempdir().expect("tmp7");
+    let mut cfg = AiKvConfig::for_testing().cluster;
+    cfg.raft_log_coalesce_us = 3_000;
+    cfg.raft_sync_log = false;
+
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut g1 = log_db.group_log_store(1);
+    let mut g2 = log_db.group_log_store(2);
+
+    let mut rxs = Vec::new();
+    for idx in 1..=20u64 {
+        let e1 = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        let (tx1, rx1) = ClusterTypeConfig::oneshot();
+        g1.append(std::iter::once(e1), IOFlushed::signal(tx1))
+            .await
+            .expect("g1 append");
+        rxs.push(rx1);
+
+        let e2 = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        let (tx2, rx2) = ClusterTypeConfig::oneshot();
+        g2.append(std::iter::once(e2), IOFlushed::signal(tx2))
+            .await
+            .expect("g2 append");
+        rxs.push(rx2);
+    }
+    for rx in rxs {
+        rx.await.expect("cb").expect("io ok");
+    }
+    g1.save_committed(Some(ClusterLogId::new(ClusterLeaderId::new(1, 1), 20)))
+        .await
+        .expect("save committed g1");
+
+    // Purge g1 到 index=10 并立即向 g2 追加 index=21, 验证 purge 同步提交墓碑且不阻塞其它组
+    g1.purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), 10))
+        .await
+        .expect("purge g1");
+    let (tx21, rx21) = ClusterTypeConfig::oneshot();
+    g2.append(
+        std::iter::once(ClusterEntry::new_blank(ClusterLogId::new(
+            ClusterLeaderId::new(1, 1),
+            21,
+        ))),
+        IOFlushed::signal(tx21),
+    )
+    .await
+    .expect("g2 append 21");
+    rx21.await.expect("cb21").expect("io21");
+
+    assert!(
+        g1.try_get_log_entries(1..=10)
+            .await
+            .expect("purged")
+            .is_empty()
+    );
+    assert_eq!(
+        g1.try_get_log_entries(11..=20).await.expect("kept").len(),
+        10
+    );
+
+    drop(g1);
+    drop(g2);
+    drop(log_db);
+
+    let reopened = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("reopen"));
+    let mut g1_r = reopened.group_log_store(1);
+    let mut g2_r = reopened.group_log_store(2);
+    assert_eq!(
+        g1_r.read_committed()
+            .await
+            .expect("comm")
+            .map(|l| l.index()),
+        Some(20)
+    );
+    assert_eq!(
+        g1_r.get_log_state()
+            .await
+            .expect("st1")
+            .last_log_id
+            .map(|l| l.index()),
+        Some(20)
+    );
+    assert_eq!(
+        g2_r.get_log_state()
+            .await
+            .expect("st2")
+            .last_log_id
+            .map(|l| l.index()),
+        Some(21)
+    );
 }

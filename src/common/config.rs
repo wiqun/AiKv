@@ -123,6 +123,12 @@ pub struct ClusterConfig {
     pub snapshot_logs_threshold: u64,
     /// `RaftLogDB` 刷盘线程收到首条追加后继续收集同伴的上限, 单位毫秒. `0` 表示不等待.
     pub raft_log_coalesce_ms: u64,
+    /// `RaftLogDB` 刷盘线程收到首条追加后继续收集同伴的上限, 单位微秒. 非 `0` 时优先于 `raft_log_coalesce_ms`.
+    pub raft_log_coalesce_us: u64,
+    /// 正常日志追加是否在 `RaftLogDB` 落盘时调用 `sync_data` (`SaveVote`/`TruncateAfter`/`Purge` 控制屏障始终强制刷盘).
+    pub raft_sync_log: bool,
+    /// 集群共识运行时线程数 (`0` 表示按可用核数自动伸缩到 `2..=8`).
+    pub consensus_threads: usize,
     pub auto_balance_leaders: bool,
     pub bootstrap: bool,
     pub join: bool,
@@ -163,7 +169,7 @@ impl Default for StorageConfig {
             sync_wal: false,
             block_cache_bytes: 384 * 1024 * 1024,
             write_buffer_manager_bytes: 128 * 1024 * 1024,
-            table_cache_capacity: 256,
+            table_cache_capacity: 1024,
             meta_cf_write_buffer_bytes: 32 * 1024 * 1024,
             subkey_cf_write_buffer_bytes: 32 * 1024 * 1024,
             compression: CompressionType::Lz4,
@@ -202,6 +208,9 @@ impl Default for ClusterConfig {
             advertise_raft_addr: None,
             snapshot_logs_threshold: 10_000,
             raft_log_coalesce_ms: 0,
+            raft_log_coalesce_us: 0,
+            raft_sync_log: true,
+            consensus_threads: 0,
             auto_balance_leaders: true,
             bootstrap: false,
             join: false,
@@ -229,6 +238,7 @@ impl AiKvConfig {
         cfg.cluster.raft_write_buffer_bytes = 2 * 1024 * 1024;
         cfg.cluster.raft_block_cache_bytes = 2 * 1024 * 1024;
         cfg.cluster.snapshot_logs_threshold = 500;
+        cfg.cluster.consensus_threads = 2;
         cfg.cluster.auto_balance_leaders = false;
         cfg
     }
@@ -239,6 +249,17 @@ impl AiKvConfig {
         validate_storage(&self.storage)?;
         validate_script(&self.script)?;
         validate_cluster(&self.cluster)
+    }
+}
+
+impl ClusterConfig {
+    /// 返回生效的 `RaftLogDB` 攒批等待窗口 (`raft_log_coalesce_us > 0` 时优先使用微秒精度).
+    pub fn effective_raft_log_coalesce(&self) -> std::time::Duration {
+        if self.raft_log_coalesce_us > 0 {
+            std::time::Duration::from_micros(self.raft_log_coalesce_us)
+        } else {
+            std::time::Duration::from_millis(self.raft_log_coalesce_ms)
+        }
     }
 }
 
@@ -341,6 +362,9 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     }
     if cl.raft_log_coalesce_ms > 100 {
         return Err(cfg_err("cluster.raft_log_coalesce_ms must be <= 100"));
+    }
+    if cl.raft_log_coalesce_us > 100_000 {
+        return Err(cfg_err("cluster.raft_log_coalesce_us must be <= 100000"));
     }
     if cl.replication_factor == 0 || cl.meta_voter_cap == 0 {
         return Err(cfg_err(
@@ -460,6 +484,22 @@ mod tests {
         assert!(cfg.validate().is_ok());
 
         let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_log_coalesce_us = 100_001;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_log_coalesce_ms = 5;
+        assert_eq!(
+            cfg.cluster.effective_raft_log_coalesce(),
+            std::time::Duration::from_millis(5)
+        );
+        cfg.cluster.raft_log_coalesce_us = 250;
+        assert_eq!(
+            cfg.cluster.effective_raft_log_coalesce(),
+            std::time::Duration::from_micros(250)
+        );
+
+        let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.enabled = true;
         cfg.cluster.peers = vec![
             ClusterPeerConfig {
@@ -501,7 +541,11 @@ mod tests {
             serde_json::from_str(r#"{"server":{"max_clients":256}}"#).expect("partial json");
         assert_eq!(parsed.server.max_clients, 256);
         assert_eq!(parsed.server.key_lock_buckets, 4096);
+        assert_eq!(parsed.storage.table_cache_capacity, 1024);
         assert_eq!(parsed.cluster.data_group_count, 16);
+        assert_eq!(parsed.cluster.consensus_threads, 0);
+        assert_eq!(parsed.cluster.raft_log_coalesce_us, 0);
+        assert!(parsed.cluster.raft_sync_log);
 
         let unknown = serde_json::from_str::<AiKvConfig>(r#"{"server":{"bogus":1}}"#);
         assert!(unknown.is_err());

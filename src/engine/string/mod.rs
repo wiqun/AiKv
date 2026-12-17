@@ -190,4 +190,35 @@ mod tests {
             RespValue::BulkString(None)
         );
     }
+
+    #[test]
+    fn eng_str_04_mget_batch_inline_chunked_expired_missing_and_wrongtype() {
+        let (engine, clock) = new_engine();
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SET", &[b"s_inline", b"v1"]).expect("set inline");
+        let big = vec![b'Z'; INLINE_STRING_THRESHOLD_BYTES + 128];
+        exec(&engine, &base, "SET", &[b"s_chunked", &big]).expect("set chunked");
+        exec(&engine, &base, "SET", &[b"s_exp", b"temp", b"PX", b"100"]).expect("set exp");
+        exec(&engine, &base, "HSET", &[b"s_hash", b"f", b"v"]).expect("hset");
+        clock.advance_ms(200);
+
+        let reply = exec(
+            &engine,
+            &base,
+            "MGET",
+            &[b"s_inline", b"s_chunked", b"s_exp", b"s_missing", b"s_hash"],
+        )
+        .expect("mget");
+        assert_eq!(
+            reply,
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(Bytes::from_static(b"v1"))),
+                RespValue::BulkString(Some(Bytes::from(big))),
+                RespValue::BulkString(None),
+                RespValue::BulkString(None),
+                RespValue::BulkString(None),
+            ]))
+        );
+    }
 }

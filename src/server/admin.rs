@@ -24,7 +24,7 @@ use crate::server::worker::StorageWorkerPool;
 /// 单条 TCP 连接的会话元信息.
 pub(crate) struct ConnMeta {
     pub(crate) id: u64,
-    pub(crate) peer_addr: Option<String>,
+    pub(crate) peer_addr: Option<Arc<str>>,
     pub(crate) name: Option<String>,
     pub(crate) protocol: ProtocolVersion,
     pub(crate) authenticated: bool,
@@ -35,7 +35,7 @@ pub(crate) struct ConnMeta {
 }
 
 impl ConnMeta {
-    pub(crate) fn new(id: u64, peer_addr: Option<String>, require_auth: bool) -> Self {
+    pub(crate) fn new(id: u64, peer_addr: Option<Arc<str>>, require_auth: bool) -> Self {
         Self {
             id,
             peer_addr,

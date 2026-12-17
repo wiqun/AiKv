@@ -66,7 +66,6 @@ impl Dispatcher {
     ) -> DispatchOutcome {
         let started = Instant::now();
         let cmd_id = lookup_bytes(&raw_cmd).map(|m| m.id);
-        let peer_addr = conn.peer_addr.clone();
         match self.dispatch_inner(conn, raw_cmd, args, started).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -75,7 +74,7 @@ impl Dispatcher {
                     cmd_id,
                     &msg,
                     started.elapsed().as_micros() as u64,
-                    peer_addr.as_deref().unwrap_or(""),
+                    conn.peer_addr.as_deref().unwrap_or(""),
                 );
                 match err {
                     Error::CrossSlot => self.ctx.metrics.record_cross_slot_reject(),
@@ -302,13 +301,13 @@ impl Dispatcher {
         asking: bool,
         started: Instant,
     ) -> Result<DispatchOutcome> {
-        let slow_args = self.ctx.slowlog.is_enabled().then(|| args.clone());
         let resp = self
             .ctx
             .backend
-            .execute_data_cmd(meta, args, asking, conn.readonly)
+            .execute_data_cmd(meta, &args, asking, conn.readonly)
             .await?;
-        self.record_outcome(conn, meta, slow_args.as_deref(), &resp, started);
+        let slow_args = self.ctx.slowlog.is_enabled().then_some(args.as_slice());
+        self.record_outcome(conn, meta, slow_args, &resp, started);
         Ok(DispatchOutcome::Reply(resp))
     }
 

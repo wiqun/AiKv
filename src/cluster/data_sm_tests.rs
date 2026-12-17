@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use openraft::vote::RaftLeaderId;
 use tempfile::tempdir;
@@ -85,7 +85,15 @@ async fn snapshot_builder_freezes_db_view_against_concurrent_writes_regression()
     // 将导出的快照安装到全新空库, 验证仅含 k1 不含 k2
     let dst_dir = tempdir().unwrap();
     let dst = DataDB::open(dst_dir.path(), &cfg).unwrap();
-    install_staged_dir(&dst, &dir_ref, data_meta_key(1), vec![1, 2, 3]).unwrap();
+    install_staged_dir(
+        &dst,
+        &dir_ref,
+        data_meta_key(1),
+        vec![1, 2, 3],
+        data_membership_key(1),
+        vec![4, 5, 6],
+    )
+    .unwrap();
     let _ = key_slot(k1);
     assert!(
         dst.get_pinned(CfKind::Meta, &encode_meta_key(k1))
@@ -283,4 +291,142 @@ async fn apply_install_slot_range_fetches_missing_staged_sst_without_fatal() {
     leader_pool.shutdown();
     follower_srv.shutdown().await;
     leader_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn data_sm_split_meta_and_zero_copy_apply_reopen_and_fence() {
+    let dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let cfg = AiKvConfig::for_testing().storage;
+    let db = Arc::new(DataDB::open(dir.path(), &cfg).unwrap());
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        1,
+        NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: "127.0.0.1:17001".into(),
+        },
+    );
+    let route = RouteSnapshot::new_uniform(nodes, 1);
+    let route_store = RouteStore::new(route.clone());
+    let fence = Arc::new(SlotOwnerFence::new());
+    fence.sync_from_route(&route);
+
+    let owned_key = b"{fence_own}:k1";
+    let foreign_key = b"{fence_other}:k2";
+    let foreign_slot = key_slot(foreign_key);
+    if key_slot(owned_key) != foreign_slot {
+        fence.advance_range(foreign_slot, foreign_slot + 1, 99, 2);
+    }
+
+    let receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().to_path_buf()));
+    let pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+
+    let mut sm = DataStateMachine::open(
+        1,
+        1,
+        Arc::clone(&db),
+        route_store.clone(),
+        Arc::clone(&fence),
+        snap_dir.path().to_path_buf(),
+        Arc::clone(&receiver),
+        Arc::clone(&pool),
+    )
+    .unwrap();
+
+    // 1. 先写入 Membership 条目: 验证持久化到独立 data_membership_key
+    let mut voters_map = BTreeMap::new();
+    voters_map.insert(1u64, openraft::BasicNode::new("127.0.0.1:17001"));
+    let voters_set: BTreeSet<u64> = voters_map.keys().copied().collect();
+    let mem1 = openraft::Membership::new(vec![voters_set.clone()], voters_map.clone()).unwrap();
+    let mem_entry = openraft::Entry {
+        log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 1),
+        payload: EntryPayload::Membership(mem1),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((mem_entry, None))]))
+        .await
+        .expect("apply membership");
+    assert!(
+        db.get_pinned(CfKind::RaftMeta, &data_membership_key(1))
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. 删除 membership key 后写入日常 DataBatch, 验证不会重复序列化写入 membership key
+    let mut cleanup = StorageBatch::new();
+    cleanup.push(StorageOp::Delete {
+        cf: CfKind::RaftMeta,
+        key: data_membership_key(1),
+    });
+    db.apply_batch(&cleanup, false).unwrap();
+
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(owned_key),
+        value: b"owned".to_vec(),
+    });
+    if key_slot(owned_key) != foreign_slot {
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(foreign_key),
+            value: b"foreign".to_vec(),
+        });
+    }
+    let data_entry = openraft::Entry {
+        log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 2),
+        payload: EntryPayload::Normal(RaftPayload::DataBatch(batch.encode_bytes())),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((data_entry, None))]))
+        .await
+        .expect("apply data batch");
+
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &encode_meta_key(owned_key))
+            .unwrap(),
+        Some(Bytes::from_static(b"owned"))
+    );
+    if key_slot(owned_key) != foreign_slot {
+        assert_eq!(
+            db.get_pinned(CfKind::Meta, &encode_meta_key(foreign_key))
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        db.get_pinned(CfKind::RaftMeta, &data_membership_key(1))
+            .unwrap(),
+        None
+    );
+
+    // 3. 重启恢复 last_applied 与 last_membership
+    let mem2_log_id = ClusterLogId::new(ClusterLeaderId::new(1, 1), 3);
+    let mem2 = openraft::Membership::new(vec![voters_set], voters_map).unwrap();
+    let mem_entry2 = openraft::Entry {
+        log_id: mem2_log_id,
+        payload: EntryPayload::Membership(mem2.clone()),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((mem_entry2, None))]))
+        .await
+        .expect("re-apply membership");
+    drop(sm);
+
+    let mut reopened = DataStateMachine::open(
+        1,
+        1,
+        db,
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        receiver,
+        pool,
+    )
+    .unwrap();
+    let (applied, membership) = reopened.applied_state().await.unwrap();
+    assert_eq!(applied.map(|id| id.index()), Some(3));
+    assert_eq!(membership, StoredMembership::new(Some(mem2_log_id), mem2));
 }

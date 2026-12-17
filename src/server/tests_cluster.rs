@@ -590,3 +590,129 @@ async fn srv_clu_05_cluster_pipeline_and_hot_key_coalescer_linearizability() {
         s.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srv_clu_06_cross_group_pipeline_parallel_execution_and_order() {
+    let specs = make_3node_specs(4);
+    let nodes = start_cluster(&specs).await;
+    let snap = nodes[0].cluster_node().expect("cluster").route_snapshot();
+
+    // 按鸽巢原理 4 个 DataGroup 在 3 个节点上至少有 2 个共享同一主节点
+    let mut leader_keys: Vec<(usize, u16, String)> = Vec::new();
+    for idx in 0..4u16 {
+        let gid = crate::cluster::data_group_id(idx);
+        let target_slot = snap.group_slot_ranges(gid)[0].0;
+        let mut key_str = String::new();
+        for n in 0..50_000u32 {
+            let cand = format!("{{pipe_g{idx}_{n}}}:k");
+            if key_slot(cand.as_bytes()) == target_slot {
+                key_str = cand;
+                break;
+            }
+        }
+        assert!(!key_str.is_empty());
+        let l_idx = find_slot_leader_idx(&nodes, target_slot);
+        leader_keys.push((l_idx, target_slot, key_str));
+    }
+
+    let mut pair: Option<(usize, String, String)> = None;
+    'outer: for (i, a) in leader_keys.iter().enumerate() {
+        for b in &leader_keys[i + 1..] {
+            if a.0 == b.0 {
+                pair = Some((a.0, a.2.clone(), b.2.clone()));
+                break 'outer;
+            }
+        }
+    }
+    let (leader_idx, key_a, key_b) = pair.expect("pigeonhole two groups share a leader");
+    let mut client = RespClient::connect(nodes[leader_idx].local_addr()).await;
+
+    let frames = vec![
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"SET"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+            RespValue::BulkString(Some(Bytes::from_static(b"va1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"SET"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+            RespValue::BulkString(Some(Bytes::from_static(b"vb1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"GET"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"GET"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"SET"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+            RespValue::BulkString(Some(Bytes::from_static(b"va2"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"SET"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+            RespValue::BulkString(Some(Bytes::from_static(b"vb2"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"GET"))),
+            RespValue::BulkString(Some(Bytes::from(key_a.clone()))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"MGET"))),
+            RespValue::BulkString(Some(Bytes::from(key_b.clone()))),
+            RespValue::BulkString(Some(Bytes::from(format!("{key_b}:missing")))),
+        ])),
+    ];
+    let mut wire = Vec::new();
+    for f in &frames {
+        wire.extend_from_slice(&encode_bytes(f, ProtocolVersion::Resp2));
+    }
+    client
+        .stream
+        .write_all(&wire)
+        .await
+        .expect("write cross-group pipeline");
+
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"va1")))
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"vb1")))
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"va2")))
+    );
+    assert_eq!(
+        client.read_reply().await,
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"vb2"))),
+            RespValue::BulkString(None),
+        ]))
+    );
+
+    for s in nodes {
+        s.shutdown().await.expect("shutdown");
+    }
+}

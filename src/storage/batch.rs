@@ -1,5 +1,7 @@
 //! 跨列族原子写批 `StorageBatch` 与二进制序列化.
 
+use bytes::Bytes;
+
 use crate::codec::decode_slot_prefix;
 use crate::common::{Error, Result};
 
@@ -38,6 +40,42 @@ pub enum StorageOp {
         start: Vec<u8>,
         end: Vec<u8>,
     },
+}
+
+/// 零拷贝切片视图 (`EncodedStorageOp`): 从共享连续编码缓冲切出键值 `Bytes`, 供状态机直落引擎.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedStorageOp {
+    Put {
+        cf: CfKind,
+        key: Bytes,
+        value: Bytes,
+    },
+    Delete {
+        cf: CfKind,
+        key: Bytes,
+    },
+    DeleteRange {
+        cf: CfKind,
+        start: Bytes,
+        end: Bytes,
+    },
+}
+
+impl EncodedStorageOp {
+    /// 提取单槽位操作所属的 `Slot`, 跨槽范围删除或 `RaftMeta` 操作返回 `None`.
+    pub fn single_slot(&self) -> Option<u16> {
+        match self {
+            Self::Put { cf, key, .. } | Self::Delete { cf, key } if *cf != CfKind::RaftMeta => {
+                decode_slot_prefix(key)
+            }
+            Self::DeleteRange { cf, start, end } if *cf != CfKind::RaftMeta => {
+                let s = decode_slot_prefix(start)?;
+                let e = decode_slot_prefix(end)?;
+                (e == s.saturating_add(1)).then_some(s)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl StorageOp {
@@ -94,6 +132,23 @@ impl StorageBatch {
             encode_op(&mut out, op);
         }
         out
+    }
+
+    pub fn encode_bytes(&self) -> Bytes {
+        Bytes::from(self.encode())
+    }
+
+    /// 零拷贝流式解析已编码 `StorageBatch`, 以 `Bytes::slice` 零拷贝回调每条存储操作.
+    pub fn visit_encoded_bytes(raw: &Bytes, mut f: impl FnMut(EncodedStorageOp)) -> Result<()> {
+        let mut cur = 0usize;
+        let count = read_u32(raw, &mut cur)? as usize;
+        for _ in 0..count {
+            f(decode_op_bytes(raw, &mut cur)?);
+        }
+        if cur != raw.len() {
+            return Err(Error::Codec("trailing bytes in StorageBatch".into()));
+        }
+        Ok(())
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
@@ -193,6 +248,41 @@ fn read_bytes(raw: &[u8], cur: &mut usize) -> Result<Vec<u8>> {
     Ok(slice.to_vec())
 }
 
+fn decode_op_bytes(raw: &Bytes, cur: &mut usize) -> Result<EncodedStorageOp> {
+    let tag = read_u8(raw, cur)?;
+    let cf = CfKind::from_u8(read_u8(raw, cur)?)?;
+    match tag {
+        0 => Ok(EncodedStorageOp::Put {
+            cf,
+            key: read_slice_bytes(raw, cur)?,
+            value: read_slice_bytes(raw, cur)?,
+        }),
+        1 => Ok(EncodedStorageOp::Delete {
+            cf,
+            key: read_slice_bytes(raw, cur)?,
+        }),
+        2 => Ok(EncodedStorageOp::DeleteRange {
+            cf,
+            start: read_slice_bytes(raw, cur)?,
+            end: read_slice_bytes(raw, cur)?,
+        }),
+        _ => Err(Error::Codec("unknown StorageOp tag".into())),
+    }
+}
+
+fn read_slice_bytes(raw: &Bytes, cur: &mut usize) -> Result<Bytes> {
+    let len = read_u32(raw, cur)? as usize;
+    let end = cur
+        .checked_add(len)
+        .ok_or_else(|| Error::Codec("StorageBatch length overflow".into()))?;
+    if end > raw.len() {
+        return Err(Error::Codec("truncated payload in StorageBatch".into()));
+    }
+    let slice = raw.slice(*cur..end);
+    *cur = end;
+    Ok(slice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +351,44 @@ mod tests {
             end: 44u16.to_be_bytes().to_vec(),
         };
         assert_eq!(multi_range.single_slot(), None);
+    }
+
+    #[test]
+    fn storage_batch_visit_encoded_bytes_zero_copy_roundtrip_and_corruption() {
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: vec![0x00, 0x07, b'k'],
+            value: b"val".to_vec(),
+        });
+        batch.push(StorageOp::Delete {
+            cf: CfKind::Subkey,
+            key: vec![0x00, 0x07, b's'],
+        });
+        batch.push(StorageOp::DeleteRange {
+            cf: CfKind::Meta,
+            start: 8u16.to_be_bytes().to_vec(),
+            end: 9u16.to_be_bytes().to_vec(),
+        });
+
+        let raw = batch.encode_bytes();
+        let mut ops = Vec::new();
+        StorageBatch::visit_encoded_bytes(&raw, |op| ops.push(op)).expect("visit");
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].single_slot(), Some(7));
+        assert_eq!(ops[1].single_slot(), Some(7));
+        assert_eq!(ops[2].single_slot(), Some(8));
+
+        let truncated = raw.slice(..raw.len() - 1);
+        assert!(matches!(
+            StorageBatch::visit_encoded_bytes(&truncated, |_| {}),
+            Err(Error::Codec(_))
+        ));
+        let mut with_trailing = raw.to_vec();
+        with_trailing.push(0);
+        assert!(matches!(
+            StorageBatch::visit_encoded_bytes(&Bytes::from(with_trailing), |_| {}),
+            Err(Error::Codec(_))
+        ));
     }
 }

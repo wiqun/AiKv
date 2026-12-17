@@ -6,7 +6,14 @@ import json
 from pathlib import Path
 
 from benchmark.driver import DriverResult, DriverTarget
-from benchmark.pipeline import BenchmarkPipeline, is_steady_converged
+from benchmark import pipeline as pipeline_mod
+from benchmark.pipeline import (
+    BenchmarkPipeline,
+    _build_cluster_routes_from_slots,
+    _crc16_slot,
+    default_cleanup,
+    is_steady_converged,
+)
 from benchmark.report import compare_reports, write_reports
 from benchmark.workloads import BenchmarkScenario
 
@@ -110,3 +117,50 @@ def test_write_reports_and_compare(tmp_path: Path) -> None:
     p2.write_text(json.dumps(other), encoding="utf-8")
     cmp_md = compare_reports([p1, p2])
     assert "2.00x" in cmp_md
+
+
+def test_build_cluster_routes_from_slots_covers_all_data_groups_and_interleaves_nodes() -> None:
+    entries = []
+    for g in range(16):
+        lo = g * 1024
+        hi = lo + 1023
+        port = 6379 + (g % 3)
+        entries.append((
+            "*",
+            [
+                (":", lo),
+                (":", hi),
+                ("*", [("$", b"127.0.0.1"), (":", port)]),
+            ],
+        ))
+    eps, tags = _build_cluster_routes_from_slots(("*", entries), "127.0.0.1")
+    assert len(eps) == 16
+    assert len(tags) == 16
+    assert len(set(tags)) == 16
+    # 首轮 3 个端点应交错命中 3 个物理节点
+    assert [p for _, p in eps[:3]] == [6379, 6380, 6381]
+    port_by_slot: dict[int, int] = {g: 6379 + (g % 3) for g in range(16)}
+    covered_groups: set[int] = set()
+    for (host, port), tag in zip(eps, tags):
+        assert host == "127.0.0.1"
+        slot = _crc16_slot(tag[1:-1])
+        grp = slot // 1024
+        assert port == port_by_slot[grp]
+        covered_groups.add(grp)
+    assert len(covered_groups) == 16
+
+
+def test_default_cleanup_deduplicates_multi_group_endpoints(monkeypatch) -> None:
+    seen: list[tuple[str, int, str]] = []
+
+    def fake_exec(host: str, port: int, cmds, password=None):
+        seen.append((host, port, cmds[0][0]))
+        return [("+", b"OK")]
+
+    monkeypatch.setattr(pipeline_mod, "resp_exec", fake_exec)
+    target = DriverTarget(
+        endpoints=[("127.0.0.1", 6379), ("127.0.0.1", 6380), ("127.0.0.1", 6379)],
+        is_cluster=True,
+    )
+    default_cleanup(target, "flush", "bench:test")
+    assert seen == [("127.0.0.1", 6379, "FLUSHDB"), ("127.0.0.1", 6380, "FLUSHDB")]
