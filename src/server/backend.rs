@@ -436,15 +436,15 @@ pub(crate) async fn execute_dbsize(
         return Ok(RespValue::Integer(ks.keys as i64));
     }
     let last_done = engine.keyspace_last_completed_ms();
-    let now = engine.now_ms();
-    if last_done == 0 || now.saturating_sub(last_done) >= ttl_ms {
-        let _ = spawn_dbsize_refresh(db, io_pool, engine);
-    }
     let keys = if last_done > 0 {
         engine.keyspace_scan_snapshot().keys
     } else {
         db.estimate_meta_keys()
     };
+    let now = engine.now_ms();
+    if last_done == 0 || now.saturating_sub(last_done) >= ttl_ms {
+        let _ = spawn_dbsize_refresh(db, io_pool, engine);
+    }
     Ok(RespValue::Integer(keys as i64))
 }
 
