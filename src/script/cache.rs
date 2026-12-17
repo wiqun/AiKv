@@ -41,7 +41,8 @@ pub(crate) fn decode_sha1_hex(raw: &[u8]) -> Option<[u8; 20]> {
         return None;
     }
     let mut out = [0u8; 20];
-    for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+    let (pairs, _) = raw.as_chunks::<2>();
+    for (dst, pair) in out.iter_mut().zip(pairs) {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         *dst = (hi << 4) | lo;

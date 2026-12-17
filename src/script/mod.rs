@@ -106,6 +106,7 @@ impl ScriptRuntime {
     }
 
     /// 非阻塞提交 `EVAL`/`EVAL_RO` 请求并在完成时回调, 返回可用于精确取消的 `request_id`.
+    #[cfg(test)]
     pub fn submit_eval<F>(&self, script: &[u8], req: EvalRequest, on_done: F) -> Result<u64>
     where
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
@@ -125,14 +126,6 @@ impl ScriptRuntime {
     {
         let entry = self.cache.insert_bytes(script.clone());
         self.submit_entry(entry, req, on_done)
-    }
-
-    /// 非阻塞提交 `EVALSHA`/`EVALSHA_RO` 请求并在完成时回调, 未命中直接返回 `Error::NoScript`.
-    pub fn submit_evalsha<F>(&self, sha1: &str, req: EvalRequest, on_done: F) -> Result<u64>
-    where
-        F: FnOnce(Result<ScriptOutput>) + Send + 'static,
-    {
-        self.submit_evalsha_bytes(sha1.as_bytes(), req, on_done)
     }
 
     /// 基于原始 `SHA1` 字节切片零分配查找并提交 `EVALSHA`/`EVALSHA_RO`.

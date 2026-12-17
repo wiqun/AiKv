@@ -35,8 +35,8 @@ mod worker;
 use cache::GroupCache;
 use worker::{LogIoCmd, LogIoWorker};
 
-pub(super) type GroupCacheHandle = Arc<RwLock<GroupCache>>;
-pub(super) type CacheMap = Arc<RwLock<FxHashMap<GroupId, GroupCacheHandle>>>;
+type GroupCacheHandle = Arc<RwLock<GroupCache>>;
+type CacheMap = Arc<RwLock<FxHashMap<GroupId, GroupCacheHandle>>>;
 
 pub(super) fn encode_meta_key(group_id: GroupId, tag: u8) -> Vec<u8> {
     let mut k = Vec::with_capacity(9);

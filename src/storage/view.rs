@@ -102,10 +102,12 @@ enum OverlayStorage {
     Direct(StorageBatch),
 }
 
+type UndoLog = Vec<(CfKind, Vec<u8>, Option<OverlayEntry>)>;
+
 pub struct TxOverlay<'a> {
     base: OverlayBase<'a>,
     storage: OverlayStorage,
-    undo: Option<Vec<(CfKind, Vec<u8>, Option<OverlayEntry>)>>,
+    undo: Option<UndoLog>,
 }
 
 impl<'a> TxOverlay<'a> {
