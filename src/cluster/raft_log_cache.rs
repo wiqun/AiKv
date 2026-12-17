@@ -2,17 +2,30 @@
 
 use std::collections::BTreeMap;
 
+use openraft::EntryPayload;
 use openraft::entry::RaftEntry;
 
-use crate::cluster::types::ClusterEntry;
+use crate::cluster::types::{ClusterEntry, RaftPayload};
 
 const HOT_CACHE_CAP: usize = 256;
+/// 单组热尾缓存的数据载荷预算. 超过后优先淘汰已落盘的最旧条目,
+/// 避免大 `DataBatch` 在多组缓存中长期驻留.
+const HOT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct GroupCache {
     pub(super) entries: BTreeMap<u64, ClusterEntry>,
+    bytes: usize,
     persisted_upto: u64,
     contiguous_from: Option<u64>,
+}
+
+fn entry_weight(entry: &ClusterEntry) -> usize {
+    let payload = match &entry.payload {
+        EntryPayload::Normal(RaftPayload::DataBatch(raw)) => raw.len(),
+        _ => 128,
+    };
+    payload.saturating_add(64)
 }
 
 impl GroupCache {
@@ -26,16 +39,31 @@ impl GroupCache {
             && first_idx > prev.saturating_add(1)
         {
             self.entries.clear();
+            self.bytes = 0;
             self.contiguous_from = Some(first_idx);
         } else {
-            let _ = self.entries.split_off(&first_idx);
+            let removed = self.entries.split_off(&first_idx);
+            self.bytes = self
+                .bytes
+                .saturating_sub(removed.values().map(entry_weight).sum());
             if self.contiguous_from.is_none() {
                 self.contiguous_from = Some(first_idx);
             }
         }
         for entry in items {
-            self.entries.insert(entry.index(), entry.clone());
+            if let Some(old) = self.entries.insert(entry.index(), entry.clone()) {
+                self.bytes = self.bytes.saturating_sub(entry_weight(&old));
+            }
+            self.bytes = self.bytes.saturating_add(entry_weight(entry));
         }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub(super) fn on_persisted(&mut self, max_idx: u64) {
@@ -44,20 +72,25 @@ impl GroupCache {
     }
 
     fn evict_old(&mut self) {
-        while self.entries.len() > HOT_CACHE_CAP {
+        while self.entries.len() > HOT_CACHE_CAP || self.bytes > HOT_CACHE_BYTES {
             let Some(&first_k) = self.entries.keys().next() else {
                 break;
             };
             if first_k > self.persisted_upto {
                 break;
             }
-            self.entries.remove(&first_k);
+            if let Some(entry) = self.entries.remove(&first_k) {
+                self.bytes = self.bytes.saturating_sub(entry_weight(&entry));
+            }
         }
         self.contiguous_from = self.entries.keys().next().copied();
     }
 
     pub(super) fn on_truncate_after(&mut self, start_idx: u64) {
-        let _ = self.entries.split_off(&start_idx);
+        let removed = self.entries.split_off(&start_idx);
+        self.bytes = self
+            .bytes
+            .saturating_sub(removed.values().map(entry_weight).sum());
         if self.persisted_upto >= start_idx {
             self.persisted_upto = start_idx.saturating_sub(1);
         }
@@ -66,6 +99,7 @@ impl GroupCache {
 
     pub(super) fn on_purge(&mut self, upto_idx: u64) {
         let kept = self.entries.split_off(&(upto_idx.saturating_add(1)));
+        self.bytes = kept.values().map(entry_weight).sum();
         self.entries = kept;
         self.persisted_upto = self.persisted_upto.max(upto_idx);
         self.contiguous_from = self.entries.keys().next().copied();
@@ -73,6 +107,7 @@ impl GroupCache {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.bytes = 0;
         self.persisted_upto = 0;
         self.contiguous_from = None;
     }
@@ -99,5 +134,52 @@ impl GroupCache {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::types::ClusterLeaderId;
+    use openraft::vote::RaftLeaderId;
+
+    fn data_entry(index: u64, payload_bytes: usize) -> ClusterEntry {
+        let log_id = crate::cluster::types::ClusterLogId::new(ClusterLeaderId::new(1, 1), index);
+        let payload = EntryPayload::Normal(RaftPayload::DataBatch(bytes::Bytes::from(vec![
+            0u8;
+            payload_bytes
+        ])));
+        ClusterEntry { log_id, payload }
+    }
+
+    #[test]
+    fn group_cache_bounds_entries_and_bytes_after_persist() {
+        let mut cache = GroupCache::default();
+        let entries: Vec<_> = (1..=300).map(|idx| data_entry(idx, 64 * 1024)).collect();
+        cache.insert_batch(&entries);
+        assert_eq!(cache.len(), 300);
+        assert!(cache.bytes() > HOT_CACHE_BYTES);
+
+        cache.on_persisted(300);
+        assert!(cache.len() <= HOT_CACHE_CAP);
+        assert!(cache.bytes() <= HOT_CACHE_BYTES);
+        assert_eq!(cache.try_get_range(1, 300), None);
+        assert!(cache.try_get_range(300, 300).is_some());
+    }
+
+    #[test]
+    fn group_cache_replaces_and_truncates_accounting() {
+        let mut cache = GroupCache::default();
+        cache.insert_batch(&[data_entry(1, 1024)]);
+        let before = cache.bytes();
+        cache.insert_batch(&[data_entry(1, 128)]);
+        assert!(cache.bytes() < before);
+        cache.insert_batch(&[data_entry(2, 128), data_entry(3, 128)]);
+        cache.on_purge(2);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.try_get_range(3, 3).map(|v| v.len()), Some(1));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
     }
 }
