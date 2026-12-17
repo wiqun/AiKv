@@ -32,6 +32,7 @@ mod dispatcher;
 mod info;
 mod locks;
 mod metrics_http;
+mod script_batch;
 mod slowlog;
 mod worker;
 

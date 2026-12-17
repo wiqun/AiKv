@@ -9,8 +9,8 @@ use crate::common::{Error, Result, ScriptConfig, ServerMetrics};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::cache::{CachedScript, ScriptCache};
-use crate::script::pool::{ActiveFlags, ActiveRegistry, WorkerPool, WorkerTask};
-use crate::script::sandbox::WorkerExecInput;
+use crate::script::pool::{ActiveRegistry, WorkerPool, WorkerTask};
+use crate::script::sandbox::{WorkerBatchInput, WorkerExecInput};
 use crate::storage::StoreView;
 
 mod bit;
@@ -25,7 +25,7 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use cache::sha1_hex;
-pub(crate) use sandbox::ScriptOutput;
+pub(crate) use sandbox::{BatchEvalItem, ScriptBatchOutput, ScriptOutput};
 
 /// 非阻塞提交脚本执行的请求参数.
 pub struct EvalRequest {
@@ -60,12 +60,13 @@ impl ScriptRuntime {
         metrics: Option<Arc<ServerMetrics>>,
     ) -> Result<Self> {
         let cache = Arc::new(ScriptCache::new(cfg.cache_max_scripts));
+        let active = ActiveRegistry::new(worker_threads);
         let epoch_ref = Arc::clone(&cache);
         let epoch_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || epoch_ref.epoch());
-        let pool = WorkerPool::start(worker_threads, cfg, engine, epoch_fn)?;
+        let pool = WorkerPool::start(worker_threads, cfg, engine, epoch_fn, &active)?;
         Ok(Self {
             cache,
-            active: ActiveRegistry::new(),
+            active,
             pool,
             metrics,
         })
@@ -109,7 +110,20 @@ impl ScriptRuntime {
     where
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
-        let entry = self.cache.insert_bytes(Bytes::copy_from_slice(script));
+        self.submit_eval_bytes(&Bytes::copy_from_slice(script), req, on_done)
+    }
+
+    /// 零拷贝共享 `Bytes` 源码提交 `EVAL`/`EVAL_RO`.
+    pub(crate) fn submit_eval_bytes<F>(
+        &self,
+        script: &Bytes,
+        req: EvalRequest,
+        on_done: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(Result<ScriptOutput>) + Send + 'static,
+    {
+        let entry = self.cache.insert_bytes(script.clone());
         self.submit_entry(entry, req, on_done)
     }
 
@@ -118,8 +132,49 @@ impl ScriptRuntime {
     where
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
-        let entry = self.lookup_cached_sha(sha1)?;
+        self.submit_evalsha_bytes(sha1.as_bytes(), req, on_done)
+    }
+
+    /// 基于原始 `SHA1` 字节切片零分配查找并提交 `EVALSHA`/`EVALSHA_RO`.
+    pub(crate) fn submit_evalsha_bytes<F>(
+        &self,
+        sha1: &[u8],
+        req: EvalRequest,
+        on_done: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(Result<ScriptOutput>) + Send + 'static,
+    {
+        let entry = self.lookup_cached_sha_bytes(sha1)?;
         self.submit_entry(entry, req, on_done)
+    }
+
+    /// 为服务端流水线预解析脚本条目 (识别 `EVALSHA*` 与 `EVAL*`, 计入 `eval_cache` 指标).
+    pub(crate) fn resolve_script(&self, cmd_name: &str, head: &Bytes) -> Result<Arc<CachedScript>> {
+        if cmd_name.starts_with("EVALSHA") {
+            self.lookup_cached_sha_bytes(head)
+        } else {
+            Ok(self.cache.insert_bytes(head.clone()))
+        }
+    }
+
+    /// 单次工作线程调度执行同组/同视图流水线脚本批次 (`TxOverlay` 保存点逐条隔离回滚).
+    pub(crate) fn submit_eval_batch<F>(
+        &self,
+        view: Arc<dyn StoreView>,
+        items: Vec<BatchEvalItem>,
+        on_done: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(Result<ScriptBatchOutput>) + Send + 'static,
+    {
+        let req_id = self.active.allocate_id();
+        self.pool.submit(WorkerTask::ExecBatch {
+            req_id,
+            input: WorkerBatchInput { view, items },
+            on_done: Box::new(on_done),
+        })?;
+        Ok(req_id)
     }
 
     /// 预编译校验脚本语法并写入 `ScriptCache`, 返回 `40` 位小写 `SHA1`.
@@ -190,10 +245,7 @@ impl ScriptRuntime {
                 }
                 let out = rest
                     .iter()
-                    .map(|raw| {
-                        let hit = std::str::from_utf8(raw).is_ok_and(|s| self.cache.exists(s));
-                        RespValue::Integer(i64::from(hit))
-                    })
+                    .map(|raw| RespValue::Integer(i64::from(self.cache.exists_bytes(raw))))
                     .collect();
                 Ok(RespValue::Array(Some(out)))
             }
@@ -250,7 +302,7 @@ impl ScriptRuntime {
         argv: Vec<Bytes>,
         read_only: bool,
     ) -> Result<ScriptOutput> {
-        let entry = self.lookup_cached_sha(sha1)?;
+        let entry = self.lookup_cached_sha_bytes(sha1.as_bytes())?;
         let req = EvalRequest {
             view,
             keys,
@@ -260,8 +312,8 @@ impl ScriptRuntime {
         self.exec_sync(entry, req)
     }
 
-    fn lookup_cached_sha(&self, sha1: &str) -> Result<Arc<CachedScript>> {
-        if let Some(entry) = self.cache.get(sha1) {
+    fn lookup_cached_sha_bytes(&self, sha1: &[u8]) -> Result<Arc<CachedScript>> {
+        if let Some(entry) = self.cache.get_bytes(sha1) {
             if let Some(m) = &self.metrics {
                 m.record_eval_cache_hit();
             }
@@ -289,29 +341,21 @@ impl ScriptRuntime {
     where
         F: FnOnce(Result<ScriptOutput>) + Send + 'static,
     {
-        let flags = Arc::new(ActiveFlags::new());
-        let guard = self.active.register(Arc::clone(&flags));
-        let req_id = guard_id(&guard);
+        let req_id = self.active.allocate_id();
         let input = WorkerExecInput {
             entry,
             view: req.view,
             keys: req.keys,
             argv: req.argv,
             read_only: req.read_only,
-            flags,
         };
         self.pool.submit(WorkerTask::Exec {
+            req_id,
             input,
-            guard,
             on_done: Box::new(on_done),
         })?;
         Ok(req_id)
     }
-}
-
-fn guard_id(guard: &crate::script::pool::ActiveGuard) -> u64 {
-    // 借用池注册表生成稳定单调编号, 此处直接读取字段需对 pool 公开 id() 方法.
-    guard.id()
 }
 
 pub(crate) fn parse_eval_args(args: &[Bytes]) -> Result<(Vec<Bytes>, Vec<Bytes>)> {

@@ -13,6 +13,7 @@ use crate::script::{EvalRequest, ScriptOutput, ScriptRuntime};
 use crate::server::cluster_backend::ClusterBackend;
 use crate::server::coalescer::StandaloneCoalescer;
 use crate::server::locks::LockManager;
+use crate::server::script_batch::{ScriptPipelineItem, execute_standalone_script_pipeline};
 use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, DataSnapshot, StoreView, TxOverlay};
 
@@ -148,6 +149,21 @@ impl ExecutionBackend {
             Self::Standalone(s) => s.execute_pipeline_batch(items, has_write).await,
             Self::Cluster(c) => {
                 c.execute_pipeline_batch(items, has_write, readonly_conn)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn execute_script_pipeline(
+        &self,
+        scripts: &ScriptRuntime,
+        items: Vec<ScriptPipelineItem>,
+        readonly_conn: bool,
+    ) -> Result<Vec<Result<RespValue>>> {
+        match self {
+            Self::Standalone(s) => s.execute_script_pipeline(scripts, items).await,
+            Self::Cluster(c) => {
+                c.execute_script_pipeline(scripts, items, readonly_conn)
                     .await
             }
         }
@@ -321,7 +337,7 @@ impl StandaloneBackend {
         let on_done = move |mut res: Result<ScriptOutput>| {
             if let (Ok(out), Some((db, sync_wal))) = (&mut res, &commit_target)
                 && !out.batch.is_empty()
-                && let Err(err) = db.apply_batch(&out.batch, *sync_wal)
+                && let Err(err) = db.apply_batch_owned(std::mem::take(&mut out.batch), *sync_wal)
             {
                 res = Err(err);
             }
@@ -338,6 +354,15 @@ impl StandaloneBackend {
             .await
             .map_err(|_| Error::Script("script worker dropped before completion".into()))??;
         Ok(out.value)
+    }
+
+    async fn execute_script_pipeline(
+        &self,
+        scripts: &ScriptRuntime,
+        items: Vec<ScriptPipelineItem>,
+    ) -> Result<Vec<Result<RespValue>>> {
+        execute_standalone_script_pipeline(&self.db, &self.locks, scripts, self.sync_wal, items)
+            .await
     }
 
     async fn execute_pipeline_batch(
@@ -434,11 +459,9 @@ where
     F: FnOnce(Result<ScriptOutput>) + Send + 'static,
 {
     if cmd_name.starts_with("EVALSHA") {
-        let sha = std::str::from_utf8(head)
-            .map_err(|_| Error::NoScript("No matching script. Please use EVAL.".into()))?;
-        scripts.submit_evalsha(sha, req, on_done)?;
+        scripts.submit_evalsha_bytes(head, req, on_done)?;
     } else {
-        scripts.submit_eval(head, req, on_done)?;
+        scripts.submit_eval_bytes(head, req, on_done)?;
     }
     Ok(())
 }

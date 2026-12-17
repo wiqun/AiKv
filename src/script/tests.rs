@@ -191,7 +191,7 @@ fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
         memory_limit_bytes: 2 * 1024 * 1024,
         cache_max_scripts: 64,
     };
-    let rt = Arc::new(ScriptRuntime::new(engine, &cfg, 2).expect("rt"));
+    let rt = Arc::new(ScriptRuntime::new(Arc::clone(&engine), &cfg, 2).expect("rt"));
     let base = Arc::new(MemStoreView::default());
 
     // 空闲时 NOTBUSY
@@ -520,4 +520,167 @@ fn scr_e2e_01_datadb_owned_snapshot_persistence_and_metrics() {
     let snap = metrics.snapshot();
     assert_eq!(snap.eval_cache_hits, 1);
     assert_eq!(snap.eval_cache_misses, 1);
+}
+
+#[test]
+fn scr_sbx_07_batch_execution_rollback_and_dirty_unkillable() {
+    use std::sync::mpsc;
+
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let cfg = ScriptConfig {
+        timeout_ms: 120,
+        memory_limit_bytes: 4 * 1024 * 1024,
+        cache_max_scripts: 64,
+    };
+    let rt = Arc::new(ScriptRuntime::new(Arc::clone(&engine), &cfg, 2).expect("rt"));
+    let base = Arc::new(MemStoreView::default());
+
+    let e_write = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"redis.call('INCR', KEYS[1]); return redis.call('GET', KEYS[1])"),
+        )
+        .expect("e_write");
+    let e_fail = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"redis.call('SET', KEYS[1], 'bad'); error('abort')"),
+        )
+        .expect("e_fail");
+    let e_ro = rt
+        .resolve_script(
+            "EVAL_RO",
+            &Bytes::from_static(b"return redis.call('GET', KEYS[1])"),
+        )
+        .expect("e_ro");
+    let e_dirty_env = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"g_leak = ARGV[1]; KEYS = 'shadow'; return KEYS"),
+        )
+        .expect("e_dirty_env");
+    let e_clean_env = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"return { tostring(g_leak), KEYS[1] }"),
+        )
+        .expect("e_clean_env");
+
+    let items = vec![
+        BatchEvalItem {
+            entry: Arc::clone(&e_write),
+            keys: vec![Bytes::from_static(b"bk")],
+            argv: vec![],
+            read_only: false,
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_fail),
+            keys: vec![Bytes::from_static(b"bk")],
+            argv: vec![],
+            read_only: false,
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_ro),
+            keys: vec![Bytes::from_static(b"bk")],
+            argv: vec![],
+            read_only: true,
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_write),
+            keys: vec![Bytes::from_static(b"bk")],
+            argv: vec![],
+            read_only: false,
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_dirty_env),
+            keys: vec![Bytes::from_static(b"k_keep")],
+            argv: vec![Bytes::from_static(b"secret")],
+            read_only: true,
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_clean_env),
+            keys: vec![Bytes::from_static(b"k_next")],
+            argv: vec![],
+            read_only: true,
+        },
+    ];
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    rt.submit_eval_batch(Arc::clone(&base) as Arc<dyn StoreView>, items, move |res| {
+        let _ = tx.send(res);
+    })
+    .expect("submit batch");
+    let batch_out = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("batch recv")
+        .expect("batch ok");
+    assert_eq!(batch_out.results.len(), 6);
+    assert_eq!(
+        batch_out.results[0].as_ref().expect("r0"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"1")))
+    );
+    assert!(batch_out.results[1].is_err());
+    assert_eq!(
+        batch_out.results[2].as_ref().expect("r2"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"1")))
+    );
+    assert_eq!(
+        batch_out.results[3].as_ref().expect("r3"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+    assert_eq!(
+        batch_out.results[4].as_ref().expect("r4"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"shadow")))
+    );
+    assert_eq!(
+        batch_out.results[5].as_ref().expect("r5"),
+        &RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"nil"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"k_next"))),
+        ]))
+    );
+    base.apply_batch(&batch_out.batch);
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"bk"]).expect("persisted"),
+        RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+
+    // 写脏脚本执行死循环时 SCRIPT KILL 返回 UNKILLABLE, 超时退场后恢复 NOTBUSY
+    let cfg_spin = ScriptConfig {
+        timeout_ms: 150,
+        memory_limit_bytes: 4 * 1024 * 1024,
+        cache_max_scripts: 64,
+    };
+    let rt_spin = Arc::new(
+        ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("e")), &cfg_spin, 1)
+            .expect("rt_spin"),
+    );
+    let (s_tx, s_rx) = mpsc::sync_channel(1);
+    rt_spin
+        .submit_eval(
+            b"redis.call('SET', 'dk', '1'); while true do end",
+            EvalRequest {
+                view: base,
+                keys: vec![],
+                argv: vec![],
+                read_only: false,
+            },
+            move |res| {
+                let _ = s_tx.send(res);
+            },
+        )
+        .expect("submit dirty spin");
+    thread::sleep(Duration::from_millis(25));
+    assert!(matches!(
+        rt_spin.dispatch_script_command(&[Bytes::from_static(b"KILL")]),
+        Ok(RespValue::Error(ref m)) if m.starts_with("UNKILLABLE ")
+    ));
+    let spin_res = s_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("spin timed out");
+    assert!(spin_res.is_err());
+    assert!(matches!(
+        rt_spin.dispatch_script_command(&[Bytes::from_static(b"KILL")]),
+        Ok(RespValue::Error(ref m)) if m.starts_with("NOTBUSY ")
+    ));
 }

@@ -59,5 +59,5 @@ pub trait StoreView: Send + Sync {
 }
 ```
 
-- **`TxOverlay<'a>`**: 实现 `StoreView`, 提供 `new`, `from_arc`, `put`, `delete`, `is_empty`, `into_delta`, `merge_delta`, `into_batch() -> StorageBatch`. 正反向 `scan_range` 与 `scan_range_uncached` 在内存变更非空时与基底 `StoreView` 流式双路归并并透传 `fill_cache`, 精确处理覆盖写, 删除抑制, `[start, end)` 半开边界与 `visitor` 返回 `Ok(false)` 提前中止.
+- **`TxOverlay<'a>`**: 实现 `StoreView`, 提供 `new`, `from_arc`, `put`, `delete`, `is_empty`, `begin_savepoint`, `commit_savepoint`, `rollback_savepoint`, `into_delta`, `merge_delta`, `into_batch() -> StorageBatch`. 正反向 `scan_range` 与 `scan_range_uncached` 在内存变更非空时与基底 `StoreView` 流式双路归并并透传 `fill_cache`, 精确处理覆盖写, 删除抑制, `[start, end)` 半开边界与 `visitor` 返回 `Ok(false)` 提前中止; 保存点机制记录操作前镜像并在 `rollback_savepoint` 时逆序精确恢复, 支撑同批流水线多脚本共享覆盖层时单条报错零污染隔离.
 - **`SegmentCache`**: 围绕单个 `ChunkedString`/`ChunkedJson` 逻辑键提供 `read_range(view, offset, len)`, `write_range(view, offset, data)`, `get_byte(view, offset)`, `set_byte(view, offset, bit_or_byte)`, `byte_len()`, `flush_into(overlay)`.

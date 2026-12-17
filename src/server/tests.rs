@@ -972,3 +972,114 @@ async fn srv_slowlog_dynamic_config_get_set_and_disable() {
     ));
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn srv_lua_pipeline_batch_and_error_isolation() {
+    let dir = tempdir().expect("tmp");
+    let srv = start_test_server(dir.path(), None).await;
+    let mut cli = TestRespClient::connect(srv.local_addr()).await;
+
+    let RespValue::BulkString(Some(sha_incr)) = cli
+        .send_cmd(&[
+            b"SCRIPT",
+            b"LOAD",
+            b"redis.call('INCR', KEYS[1]); return redis.call('GET', KEYS[1])",
+        ])
+        .await
+    else {
+        panic!("expected sha_incr");
+    };
+    let RespValue::BulkString(Some(sha_fail)) = cli
+        .send_cmd(&[
+            b"SCRIPT",
+            b"LOAD",
+            b"redis.call('SET', KEYS[1], 'corrupt'); error('boom')",
+        ])
+        .await
+    else {
+        panic!("expected sha_fail");
+    };
+    let RespValue::BulkString(Some(sha_ro)) = cli
+        .send_cmd(&[b"SCRIPT", b"LOAD", b"return redis.call('GET', KEYS[1])"])
+        .await
+    else {
+        panic!("expected sha_ro");
+    };
+
+    let frames = vec![
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_incr.clone())),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_fail)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(Bytes::from_static(
+                b"0000000000000000000000000000000000000000",
+            ))),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA"))),
+            RespValue::BulkString(Some(sha_incr)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVALSHA_RO"))),
+            RespValue::BulkString(Some(sha_ro)),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+        ])),
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(Bytes::from_static(b"EVAL"))),
+            RespValue::BulkString(Some(Bytes::from_static(
+                b"return redis.call('INCRBY', KEYS[1], ARGV[1])",
+            ))),
+            RespValue::BulkString(Some(Bytes::from_static(b"1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"{lp}:k1"))),
+            RespValue::BulkString(Some(Bytes::from_static(b"10"))),
+        ])),
+    ];
+    let mut wire = Vec::new();
+    for f in &frames {
+        wire.extend_from_slice(&encode_bytes(f, ProtocolVersion::Resp2));
+    }
+    cli.stream
+        .write_all(&wire)
+        .await
+        .expect("write lua pipeline");
+
+    assert_eq!(
+        cli.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"1")))
+    );
+    assert!(matches!(cli.read_reply().await, RespValue::Error(_)));
+    assert!(matches!(
+        cli.read_reply().await,
+        RespValue::Error(ref msg) if msg.starts_with("NOSCRIPT ")
+    ));
+    assert_eq!(
+        cli.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+    assert_eq!(
+        cli.read_reply().await,
+        RespValue::BulkString(Some(Bytes::from_static(b"2")))
+    );
+    assert_eq!(cli.read_reply().await, RespValue::Integer(12));
+
+    assert_eq!(
+        cli.send_cmd(&[b"GET", b"{lp}:k1"]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"12")))
+    );
+    srv.shutdown().await.expect("shutdown");
+}

@@ -1,6 +1,8 @@
 //! Redis `cjson` 与 `cjson.safe`: 原生 UTF-8 直出, 数字字符串键保对象, 深度限制 `128` 与 UTF-16 代理对.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use mlua::{LightUserData, Lua, MultiValue, Table, Value};
 
@@ -9,6 +11,7 @@ use crate::common::{Error, Result};
 pub(crate) const MAX_JSON_DEPTH: usize = 128;
 const SPARSE_SAFE: i64 = 10;
 const SPARSE_RATIO: i64 = 2;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn cjson_null() -> LightUserData {
     LightUserData(std::ptr::null_mut())
@@ -24,10 +27,11 @@ fn setup_err(e: mlua::Error) -> Error {
 
 /// 将只读冻结的 `cjson` 与 `cjson.safe` 注入全局表.
 pub(crate) fn install(lua: &Lua) -> Result<()> {
+    let enc_buf = Rc::new(RefCell::new(String::with_capacity(256)));
     let cjson = lua.create_table().map_err(setup_err)?;
     let safe = lua.create_table().map_err(setup_err)?;
-    populate_cjson_table(lua, &cjson, false)?;
-    populate_cjson_table(lua, &safe, true)?;
+    populate_cjson_fast(lua, &cjson, Rc::clone(&enc_buf))?;
+    populate_cjson_safe(lua, &safe, enc_buf)?;
     let safe_proxy = crate::script::sandbox::freeze_table(lua, safe)?;
     cjson.set("safe", safe_proxy).map_err(setup_err)?;
     let cjson_proxy = crate::script::sandbox::freeze_table(lua, cjson)?;
@@ -35,23 +39,42 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
-fn populate_cjson_table(lua: &Lua, tbl: &Table, safe_mode: bool) -> Result<()> {
+fn populate_cjson_fast(lua: &Lua, tbl: &Table, buf: Rc<RefCell<String>>) -> Result<()> {
+    tbl.set("null", Value::LightUserData(cjson_null()))
+        .map_err(setup_err)?;
+    tbl.set(
+        "encode",
+        lua.create_function(move |lua, val: Value| encode_root_buffered(lua, &val, &buf))
+            .map_err(setup_err)?,
+    )
+    .map_err(setup_err)?;
+    tbl.set(
+        "decode",
+        lua.create_function(|lua, raw: mlua::LuaString| decode_root(lua, &raw.as_bytes()))
+            .map_err(setup_err)?,
+    )
+    .map_err(setup_err)?;
+    Ok(())
+}
+
+fn populate_cjson_safe(lua: &Lua, tbl: &Table, buf: Rc<RefCell<String>>) -> Result<()> {
     tbl.set("null", Value::LightUserData(cjson_null()))
         .map_err(setup_err)?;
     tbl.set(
         "encode",
         lua.create_function(move |lua, val: Value| {
-            let res = encode_root(lua, &val);
-            wrap_mode(lua, res.map(Value::String), safe_mode)
+            wrap_safe_mode(
+                lua,
+                encode_root_buffered(lua, &val, &buf).map(Value::String),
+            )
         })
         .map_err(setup_err)?,
     )
     .map_err(setup_err)?;
     tbl.set(
         "decode",
-        lua.create_function(move |lua, raw: mlua::LuaString| {
-            let res = decode_root(lua, &raw.as_bytes());
-            wrap_mode(lua, res, safe_mode)
+        lua.create_function(|lua, raw: mlua::LuaString| {
+            wrap_safe_mode(lua, decode_root(lua, &raw.as_bytes()))
         })
         .map_err(setup_err)?,
     )
@@ -59,10 +82,7 @@ fn populate_cjson_table(lua: &Lua, tbl: &Table, safe_mode: bool) -> Result<()> {
     Ok(())
 }
 
-fn wrap_mode(lua: &Lua, res: mlua::Result<Value>, safe_mode: bool) -> mlua::Result<MultiValue> {
-    if !safe_mode {
-        return Ok(MultiValue::from_vec(vec![res?]));
-    }
+fn wrap_safe_mode(lua: &Lua, res: mlua::Result<Value>) -> mlua::Result<MultiValue> {
     match res {
         Ok(val) => Ok(MultiValue::from_vec(vec![val])),
         Err(err) => {
@@ -72,7 +92,20 @@ fn wrap_mode(lua: &Lua, res: mlua::Result<Value>, safe_mode: bool) -> mlua::Resu
     }
 }
 
-fn encode_root(lua: &Lua, val: &Value) -> mlua::Result<mlua::LuaString> {
+fn encode_root_buffered(
+    lua: &Lua,
+    val: &Value,
+    buf: &Rc<RefCell<String>>,
+) -> mlua::Result<mlua::LuaString> {
+    if let Ok(mut out) = buf.try_borrow_mut() {
+        out.clear();
+        let res = encode_value(lua, val, 0, &mut out).and_then(|()| lua.create_string(&*out));
+        out.clear();
+        if out.capacity() > 64 * 1024 {
+            out.shrink_to(4096);
+        }
+        return res;
+    }
     let mut out = String::with_capacity(128);
     encode_value(lua, val, 0, &mut out)?;
     lua.create_string(&out)
@@ -113,38 +146,51 @@ fn encode_number(n: f64, out: &mut String) -> mlua::Result<()> {
 
 fn encode_lua_string(bytes: &[u8], out: &mut String) {
     out.push('"');
-    match std::str::from_utf8(bytes) {
-        Ok(text) => {
-            for ch in text.chars() {
-                push_json_char(ch, out);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let raw = text.as_bytes();
+        let mut chunk_start = 0usize;
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i];
+            if b < 0x20 || b == b'"' || b == b'\\' || b == 0x7f {
+                if i > chunk_start {
+                    out.push_str(&text[chunk_start..i]);
+                }
+                push_json_escaped_byte(b, out);
+                chunk_start = i + 1;
             }
+            i += 1;
         }
-        Err(_) => {
-            for &b in bytes {
-                push_json_byte(b, out);
+        if chunk_start < raw.len() {
+            out.push_str(&text[chunk_start..]);
+        }
+    } else {
+        let mut chunk_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !(0x20..=0x7e).contains(&b) || b == b'"' || b == b'\\' {
+                if i > chunk_start
+                    && let Ok(ascii) = std::str::from_utf8(&bytes[chunk_start..i])
+                {
+                    out.push_str(ascii);
+                }
+                push_json_escaped_byte(b, out);
+                chunk_start = i + 1;
             }
+            i += 1;
+        }
+        if chunk_start < bytes.len()
+            && let Ok(ascii) = std::str::from_utf8(&bytes[chunk_start..])
+        {
+            out.push_str(ascii);
         }
     }
     out.push('"');
 }
 
-fn push_json_char(ch: char, out: &mut String) {
-    match ch {
-        '"' => out.push_str("\\\""),
-        '\\' => out.push_str("\\\\"),
-        '\u{0008}' => out.push_str("\\b"),
-        '\u{000C}' => out.push_str("\\f"),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        }
-        c => out.push(c),
-    }
-}
-
-fn push_json_byte(b: u8, out: &mut String) {
+#[inline]
+fn push_json_escaped_byte(b: u8, out: &mut String) {
     match b {
         b'"' => out.push_str("\\\""),
         b'\\' => out.push_str("\\\\"),
@@ -153,8 +199,22 @@ fn push_json_byte(b: u8, out: &mut String) {
         b'\n' => out.push_str("\\n"),
         b'\r' => out.push_str("\\r"),
         b'\t' => out.push_str("\\t"),
-        0x20..=0x7e => out.push(b as char),
-        _ => out.push_str(&format!("\\u{b:04x}")),
+        _ => push_unicode_hex_u8(b, out),
+    }
+}
+
+#[inline]
+fn push_unicode_hex_u8(b: u8, out: &mut String) {
+    let buf = [
+        b'\\',
+        b'u',
+        b'0',
+        b'0',
+        HEX_LOWER[(b >> 4) as usize],
+        HEX_LOWER[(b & 0x0f) as usize],
+    ];
+    if let Ok(s) = std::str::from_utf8(&buf) {
+        out.push_str(s);
     }
 }
 
@@ -169,83 +229,105 @@ fn numeric_array_index(key: &Value) -> Option<i64> {
 }
 
 fn encode_table(lua: &Lua, table: &Table, depth: usize, out: &mut String) -> mlua::Result<()> {
-    let mut obj_keys = Vec::new();
+    let mut int_entries: Vec<(i64, Value)> = Vec::new();
+    let mut obj_keys: Vec<(Value, Value)> = Vec::new();
     let mut max_index = 0i64;
-    let mut count = 0i64;
+    let mut prev_index = 0i64;
+    let mut int_sorted = true;
     for pair in table.pairs::<Value, Value>() {
         let (k, v) = pair?;
         if matches!(v, Value::Nil) {
             continue;
         }
         if let Some(idx) = numeric_array_index(&k) {
+            if idx < prev_index {
+                int_sorted = false;
+            }
+            prev_index = idx;
             max_index = max_index.max(idx);
-            count += 1;
+            int_entries.push((idx, v));
         } else {
             obj_keys.push((k, v));
         }
     }
-    if obj_keys.is_empty() && count > 0 {
-        return encode_array_table(lua, table, max_index, count, depth, out);
+    if !int_sorted {
+        int_entries.sort_unstable_by_key(|(idx, _)| *idx);
     }
-    encode_object_table(lua, table, max_index, obj_keys, depth, out)
+    if obj_keys.is_empty() && !int_entries.is_empty() {
+        return encode_array_entries(lua, &int_entries, max_index, depth, out);
+    }
+    encode_object_entries(lua, &int_entries, &obj_keys, depth, out)
 }
 
-fn encode_array_table(
+fn encode_array_entries(
     lua: &Lua,
-    table: &Table,
+    entries: &[(i64, Value)],
     max_index: i64,
-    count: i64,
     depth: usize,
     out: &mut String,
 ) -> mlua::Result<()> {
+    let count = entries.len() as i64;
     if max_index > SPARSE_SAFE && max_index > count * SPARSE_RATIO {
         return Err(mlua::Error::runtime(
             "Cannot serialise table: excessively sparse array",
         ));
     }
     out.push('[');
-    for idx in 1..=max_index {
-        if idx > 1 {
-            out.push(',');
+    if max_index == count {
+        for (i, (_, val)) in entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            encode_value(lua, val, depth + 1, out)?;
         }
-        let elem: Value = table.raw_get(idx)?;
-        encode_value(lua, &elem, depth + 1, out)?;
+    } else {
+        let mut expected = 1i64;
+        for (idx, val) in entries {
+            while expected < *idx {
+                if expected > 1 {
+                    out.push(',');
+                }
+                out.push_str("null");
+                expected += 1;
+            }
+            if expected > 1 {
+                out.push(',');
+            }
+            encode_value(lua, val, depth + 1, out)?;
+            expected = *idx + 1;
+        }
     }
     out.push(']');
     Ok(())
 }
 
-fn encode_object_table(
+fn encode_object_entries(
     lua: &Lua,
-    table: &Table,
-    max_index: i64,
-    obj_keys: Vec<(Value, Value)>,
+    int_entries: &[(i64, Value)],
+    obj_keys: &[(Value, Value)],
     depth: usize,
     out: &mut String,
 ) -> mlua::Result<()> {
     out.push('{');
     let mut first = true;
-    for idx in 1..=max_index {
-        let val: Value = table.raw_get(idx)?;
-        if matches!(val, Value::Nil) {
-            continue;
-        }
+    for (idx, val) in int_entries {
         if !first {
             out.push(',');
         }
         first = false;
-        encode_lua_string(itoa::Buffer::new().format(idx).as_bytes(), out);
-        out.push(':');
-        encode_value(lua, &val, depth + 1, out)?;
+        out.push('"');
+        out.push_str(itoa::Buffer::new().format(*idx));
+        out.push_str("\":");
+        encode_value(lua, val, depth + 1, out)?;
     }
     for (k, v) in obj_keys {
         if !first {
             out.push(',');
         }
         first = false;
-        encode_object_key(&k, out)?;
+        encode_object_key(k, out)?;
         out.push(':');
-        encode_value(lua, &v, depth + 1, out)?;
+        encode_value(lua, v, depth + 1, out)?;
     }
     out.push('}');
     Ok(())
@@ -254,12 +336,18 @@ fn encode_object_table(
 fn encode_object_key(key: &Value, out: &mut String) -> mlua::Result<()> {
     match key {
         Value::String(s) => encode_lua_string(&s.as_bytes(), out),
-        Value::Integer(i) => encode_lua_string(itoa::Buffer::new().format(*i).as_bytes(), out),
+        Value::Integer(i) => {
+            out.push('"');
+            out.push_str(itoa::Buffer::new().format(*i));
+            out.push('"');
+        }
         Value::Number(n) => {
             if !n.is_finite() {
                 return Err(mlua::Error::runtime("Cannot serialise table key"));
             }
-            encode_lua_string(ryu::Buffer::new().format(*n).as_bytes(), out);
+            out.push('"');
+            out.push_str(ryu::Buffer::new().format(*n));
+            out.push('"');
         }
         _ => return Err(mlua::Error::runtime("Cannot serialise table key")),
     }
@@ -320,12 +408,12 @@ impl<'a> JsonParser<'a> {
             ));
         }
         self.idx += 1;
-        let table = lua.create_table()?;
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.idx += 1;
-            return Ok(Value::Table(table));
+            return Ok(Value::Table(lua.create_table()?));
         }
+        let table = lua.create_table_with_capacity(4, 0)?;
         let mut arr_idx = 1i64;
         loop {
             let elem = self.parse_value(lua, depth + 1)?;
@@ -351,12 +439,12 @@ impl<'a> JsonParser<'a> {
             ));
         }
         self.idx += 1;
-        let table = lua.create_table()?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.idx += 1;
-            return Ok(Value::Table(table));
+            return Ok(Value::Table(lua.create_table()?));
         }
+        let table = lua.create_table_with_capacity(0, 4)?;
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
@@ -413,21 +501,32 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_string_tail(&mut self, mut out: String) -> mlua::Result<String> {
-        while let Some(ch) = self.text[self.idx..].chars().next() {
-            self.idx += ch.len_utf8();
-            if ch == '"' {
+        let bytes = self.text.as_bytes();
+        let mut chunk_start = self.idx;
+        while self.idx < bytes.len() {
+            let b = bytes[self.idx];
+            if b == b'"' {
+                if self.idx > chunk_start {
+                    out.push_str(&self.text[chunk_start..self.idx]);
+                }
+                self.idx += 1;
                 return Ok(out);
             }
-            if (ch as u32) < 0x20 {
+            if b < 0x20 {
                 return Err(mlua::Error::runtime(
                     "Unescaped control character in string",
                 ));
             }
-            if ch == '\\' {
+            if b == b'\\' {
+                if self.idx > chunk_start {
+                    out.push_str(&self.text[chunk_start..self.idx]);
+                }
+                self.idx += 1;
                 self.parse_escape(&mut out)?;
-            } else {
-                out.push(ch);
+                chunk_start = self.idx;
+                continue;
             }
+            self.idx += 1;
         }
         Err(mlua::Error::runtime("Unterminated JSON string"))
     }
@@ -486,10 +585,13 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> mlua::Result<Value> {
         let start = self.idx;
-        if self.peek() == Some(b'-') {
+        let neg = if self.peek() == Some(b'-') {
             self.idx += 1;
-        }
-        self.consume_digits_rfc()?;
+            true
+        } else {
+            false
+        };
+        let (acc, overflowed) = self.consume_digits_rfc()?;
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
@@ -504,10 +606,18 @@ impl<'a> JsonParser<'a> {
             }
             self.require_digit_run()?;
         }
-        let raw = &self.text[start..self.idx];
-        if !is_float && let Ok(i) = raw.parse::<i64>() {
-            return Ok(Value::Integer(i));
+        if !is_float && !overflowed {
+            if !neg {
+                if acc <= i64::MAX as u64 {
+                    return Ok(Value::Integer(acc as i64));
+                }
+            } else if acc == 0 {
+                return Ok(Value::Integer(0));
+            } else if acc <= (i64::MAX as u64) + 1 {
+                return Ok(Value::Integer(acc.wrapping_neg() as i64));
+            }
         }
+        let raw = &self.text[start..self.idx];
         let f: f64 = raw
             .parse()
             .map_err(|_| mlua::Error::runtime("Invalid JSON number"))?;
@@ -517,20 +627,32 @@ impl<'a> JsonParser<'a> {
         Ok(Value::Number(f))
     }
 
-    fn consume_digits_rfc(&mut self) -> mlua::Result<()> {
+    fn consume_digits_rfc(&mut self) -> mlua::Result<(u64, bool)> {
         match self.peek() {
             Some(b'0') => {
                 self.idx += 1;
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
                     return Err(mlua::Error::runtime("Leading zero not allowed"));
                 }
-                Ok(())
+                Ok((0, false))
             }
             Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                let mut acc = 0u64;
+                let mut overflowed = false;
+                while let Some(b @ b'0'..=b'9') = self.peek() {
                     self.idx += 1;
+                    if !overflowed {
+                        if let Some(next) = acc
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+                        {
+                            acc = next;
+                        } else {
+                            overflowed = true;
+                        }
+                    }
                 }
-                Ok(())
+                Ok((acc, overflowed))
             }
             _ => Err(mlua::Error::runtime("Expected JSON digit")),
         }
@@ -558,94 +680,5 @@ impl<'a> JsonParser<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_vm() -> Lua {
-        let lua = Lua::new();
-        install(&lua).expect("install cjson");
-        lua
-    }
-
-    #[test]
-    fn scr_json_01_utf8_passthrough_controls_and_invalid_bytes() {
-        let lua = test_vm();
-        let out: String = lua
-            .load(r#"return cjson.encode({name='测试用户', emoji='😀', esc="a\"b\\c\n"})"#)
-            .eval()
-            .expect("encode utf8");
-        assert!(out.contains("测试用户"));
-        assert!(out.contains("😀"));
-        assert!(!out.contains("\\u00e6"));
-        assert!(out.contains(r#"a\"b\\c\n"#));
-
-        let bad_tbl = lua.create_table().expect("tbl");
-        bad_tbl
-            .set("bad", lua.create_string([0xff, 0xfe]).expect("bad"))
-            .expect("set");
-        let cjson: Table = lua.globals().get("cjson").expect("cjson");
-        let encode: mlua::Function = cjson.get("encode").expect("encode");
-        let bad_out: String = encode.call(bad_tbl).expect("encode bad");
-        assert_eq!(bad_out, r#"{"bad":"\u00ff\u00fe"}"#);
-    }
-
-    #[test]
-    fn scr_json_02_numeric_string_keys_stay_object_sparse_and_depth_limit() {
-        let lua = test_vm();
-        let obj: String = lua
-            .load(r#"local t = cjson.decode('{"1":"a","2":"b"}'); return cjson.encode(t)"#)
-            .eval()
-            .expect("num string key");
-        assert!(obj.starts_with('{') && obj.ends_with('}'));
-        assert!(obj.contains(r#""1":"a""#) && obj.contains(r#""2":"b""#));
-
-        // 128 层嵌套合法, 129 层拒绝
-        let ok_nested = "[".repeat(127) + "1" + &"]".repeat(127);
-        let bad_nested = "[".repeat(129) + "1" + &"]".repeat(129);
-        let cjson: Table = lua.globals().get("cjson").expect("cjson");
-        let decode: mlua::Function = cjson.get("decode").expect("decode");
-        assert!(decode.call::<Value>(ok_nested).is_ok());
-        assert!(decode.call::<Value>(bad_nested).is_err());
-
-        // 稀疏数组拒绝
-        let sparse_res = lua
-            .load(r#"local t = {}; t[1] = 1; t[50] = 2; return cjson.encode(t)"#)
-            .eval::<String>();
-        assert!(sparse_res.is_err());
-    }
-
-    #[test]
-    fn scr_json_03_surrogate_pairs_null_and_safe_mode() {
-        let lua = test_vm();
-        let emoji: String = lua
-            .load(r#"return cjson.decode([[{"e":"\uD83D\uDE00"}]]).e"#)
-            .eval()
-            .expect("surrogate");
-        assert_eq!(emoji, "😀");
-
-        assert!(
-            lua.load(r#"return cjson.decode([["\uD83D"]])"#)
-                .eval::<Value>()
-                .is_err()
-        );
-        assert!(
-            lua.load(r#"return cjson.decode([["\uDE00"]])"#)
-                .eval::<Value>()
-                .is_err()
-        );
-
-        let null_eq: bool = lua
-            .load(r#"return cjson.decode('{"x":null}').x == cjson.null and cjson.encode(cjson.null) == 'null'"#)
-            .eval()
-            .expect("null");
-        assert!(null_eq);
-        assert!(lua.load(r#"cjson.null.x = 1"#).exec().is_err());
-
-        let (val, err): (Value, Option<String>) = lua
-            .load(r#"return cjson.safe.decode('{bad')"#)
-            .eval()
-            .expect("safe");
-        assert!(matches!(val, Value::Nil));
-        assert!(err.is_some());
-    }
-}
+#[path = "cjson_tests.rs"]
+mod tests;
