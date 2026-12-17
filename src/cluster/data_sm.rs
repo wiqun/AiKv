@@ -31,6 +31,10 @@ use crate::storage::{
 
 static SNAP_BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 单次 Raft apply 写入批的操作数与字节数上限, 防止长流场景在内存中累积完整 `WriteBatch`.
+const APPLY_BATCH_MAX_OPS: usize = 8192;
+const APPLY_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) fn data_meta_key(group_id: GroupId) -> Vec<u8> {
     format!("data:{group_id}:meta").into_bytes()
 }
@@ -384,6 +388,17 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
                 .await?
             {
                 need_sync = true;
+            }
+            if !need_sync
+                && purge_unload_ranges.is_empty()
+                && (wb.len() >= APPLY_BATCH_MAX_OPS || wb.approx_bytes() >= APPLY_BATCH_MAX_BYTES)
+            {
+                self.db
+                    .write_raw_batch(
+                        std::mem::replace(&mut wb, self.db.new_write_batch(16)),
+                        false,
+                    )
+                    .map_err(io_err)?;
             }
             if let Some(r) = responder {
                 responders.push(r);

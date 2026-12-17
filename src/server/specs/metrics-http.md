@@ -57,6 +57,7 @@ flowchart LR
 | `aikv_redirect_total` | counter | `type="moved\|ask"` | 集群重定向次数 | `redirect_{moved,ask}` |
 | `aikv_cross_slot_rejects_total` | counter | — | 跨槽拒绝次数 | `cross_slot_rejects` |
 | `aikv_slowlog_entries` | gauge | — | SlowLog 环形缓冲当前条数 | — |
+| `aikv_jemalloc_{allocated,active,resident,mapped,retained,metadata}_bytes` | gauge | — | jemalloc 分配/活跃/常驻/映射/保留/元数据字节数 | — |
 | `aikv_cmd_calls_total` / `failed_calls_total` | counter | `cmd` | 按命令调用与失败次数 | `cmdstat_<cmd>` |
 | `aikv_cmd_duration_us` | histogram | `cmd` | us, 按命令耗时分布 | — |
 | `aikv_error_replies_total` | counter | `kind` | 按 13 类 RESP 错误前缀计数 | `errorstat_<CODE>` |
@@ -99,6 +100,7 @@ flowchart LR
 | `aikv_cluster_groups` | gauge | `role="total\|leader\|follower"` | MultiRaft Group 总数与角色分布 |
 | `aikv_cluster_migration_active` | gauge | — | 是否存在活跃槽迁移 (`0/1`) |
 | `aikv_cluster_pending_membership_changes` | gauge | — | 待处理成员变更数 |
+| `aikv_cluster_write_queue_{depth,bytes,in_flight}` | gauge | — | 集群写合批队列深度/排队字节/执行中 lane 数 |
 | `aikv_cluster_batcher_{flushes,entries}_total` | counter | — | Raft AppendBatcher 刷批次数与条目数 |
 | `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | `RaftLogDB` 存储与内存占用 |
 | `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |

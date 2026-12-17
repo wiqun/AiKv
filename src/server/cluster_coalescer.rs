@@ -42,6 +42,14 @@ struct GroupQueue {
     queue: VecDeque<PendingGroupWrite>,
 }
 
+/// 集群写合批队列实时快照, 用于定位排队延迟与内存占用.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClusterWriteQueueStats {
+    pub depth: usize,
+    pub bytes: usize,
+    pub in_flight: usize,
+}
+
 /// 集群组级并发写合批器 (`ClusterWriteCoalescer`).
 #[derive(Clone)]
 pub(crate) struct ClusterWriteCoalescer {
@@ -119,6 +127,17 @@ impl ClusterWriteCoalescer {
             locks,
             engine,
         }
+    }
+
+    pub(crate) fn queue_stats(&self) -> ClusterWriteQueueStats {
+        let mut stats = ClusterWriteQueueStats::default();
+        for queue in self.queues.iter() {
+            let q = queue.lock();
+            stats.depth += q.queue.len();
+            stats.bytes += q.queue.iter().map(|p| p.approx_bytes).sum::<usize>();
+            stats.in_flight += usize::from(q.in_flight);
+        }
+        stats
     }
 
     pub(crate) async fn submit_single(

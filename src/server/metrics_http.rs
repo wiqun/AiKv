@@ -114,7 +114,36 @@ pub(crate) fn render_prometheus_metrics(ctx: &ServerContext) -> String {
     write_aidb_storage_metrics(&mut out, ctx);
     write_aidb_stalls_and_ops(&mut out, ctx);
     write_aidb_cf_metrics(&mut out, ctx);
+    write_jemalloc_stats(&mut out);
     out
+}
+
+fn write_jemalloc_stats(out: &mut String) {
+    if tikv_jemalloc_ctl::epoch::advance().is_err() {
+        return;
+    }
+    let read = |value: std::result::Result<usize, tikv_jemalloc_ctl::Error>| value.unwrap_or(0);
+    let _ = write!(
+        out,
+        "# TYPE aikv_jemalloc_allocated_bytes gauge\n\
+         aikv_jemalloc_allocated_bytes {}\n\
+         # TYPE aikv_jemalloc_active_bytes gauge\n\
+         aikv_jemalloc_active_bytes {}\n\
+         # TYPE aikv_jemalloc_resident_bytes gauge\n\
+         aikv_jemalloc_resident_bytes {}\n\
+         # TYPE aikv_jemalloc_mapped_bytes gauge\n\
+         aikv_jemalloc_mapped_bytes {}\n\
+         # TYPE aikv_jemalloc_retained_bytes gauge\n\
+         aikv_jemalloc_retained_bytes {}\n\
+         # TYPE aikv_jemalloc_metadata_bytes gauge\n\
+         aikv_jemalloc_metadata_bytes {}\n",
+        read(tikv_jemalloc_ctl::stats::allocated::read()),
+        read(tikv_jemalloc_ctl::stats::active::read()),
+        read(tikv_jemalloc_ctl::stats::resident::read()),
+        read(tikv_jemalloc_ctl::stats::mapped::read()),
+        read(tikv_jemalloc_ctl::stats::retained::read()),
+        read(tikv_jemalloc_ctl::stats::metadata::read()),
+    );
 }
 
 fn write_server_and_traffic(out: &mut String, ctx: &ServerContext, snap: &MetricsSnapshot) {
@@ -457,6 +486,7 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
     if let Some(summary) = ctx.backend.cluster_info_summary() {
         let (raft_mem, _, _) = sum_memtable(&summary.raft_log.storage);
         let is_leader = u8::from(summary.meta_raft_role.eq_ignore_ascii_case("leader"));
+        let queue = ctx.backend.cluster_write_queue_stats();
         let _ = write!(
             out,
             "# TYPE aikv_cluster_route_version gauge\n\
@@ -471,6 +501,12 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
              aikv_cluster_migration_active {}\n\
              # TYPE aikv_cluster_pending_membership_changes gauge\n\
              aikv_cluster_pending_membership_changes {}\n\
+             # TYPE aikv_cluster_write_queue_depth gauge\n\
+             aikv_cluster_write_queue_depth {}\n\
+             # TYPE aikv_cluster_write_queue_bytes gauge\n\
+             aikv_cluster_write_queue_bytes {}\n\
+             # TYPE aikv_cluster_write_queue_in_flight gauge\n\
+             aikv_cluster_write_queue_in_flight {}\n\
              # TYPE aikv_cluster_batcher_flushes_total counter\n\
              aikv_cluster_batcher_flushes_total {}\n\
              # TYPE aikv_cluster_batcher_entries_total counter\n\
@@ -501,6 +537,9 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
             summary.follower_groups,
             u8::from(summary.migration_active),
             summary.pending_membership_changes,
+            queue.map_or(0, |q| q.depth),
+            queue.map_or(0, |q| q.bytes),
+            queue.map_or(0, |q| q.in_flight),
             summary.batcher_flushes,
             summary.batcher_entries,
             summary.raft_log.storage.total_sst_bytes,

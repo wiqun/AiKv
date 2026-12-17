@@ -58,6 +58,12 @@ impl ClusterBackend {
         self.cluster.info_summary()
     }
 
+    pub(crate) fn write_queue_stats(
+        &self,
+    ) -> crate::server::cluster_coalescer::ClusterWriteQueueStats {
+        self.coalescer.queue_stats()
+    }
+
     pub(crate) fn publish_message(&self, channel: &[u8], payload: &[u8]) -> usize {
         self.cluster.publish_cluster_pubsub(channel, payload)
     }
