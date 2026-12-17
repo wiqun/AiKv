@@ -90,6 +90,7 @@ impl SlotOwnerFence {
         owner == 0 || owner == group_id
     }
 
+    #[cfg(test)]
     pub(crate) fn should_apply_op(&self, group_id: GroupId, op: &StorageOp) -> bool {
         self.should_apply_slot(group_id, op.single_slot())
     }
