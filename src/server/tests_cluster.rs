@@ -601,16 +601,16 @@ async fn srv_clu_06_cross_group_pipeline_parallel_execution_and_order() {
     let mut leader_keys: Vec<(usize, u16, String)> = Vec::new();
     for idx in 0..4u16 {
         let gid = crate::cluster::data_group_id(idx);
-        let target_slot = snap.group_slot_ranges(gid)[0].0;
-        let mut key_str = String::new();
-        for n in 0..50_000u32 {
+        let mut found: Option<(u16, String)> = None;
+        for n in 0..10_000u32 {
             let cand = format!("{{pipe_g{idx}_{n}}}:k");
-            if key_slot(cand.as_bytes()) == target_slot {
-                key_str = cand;
+            let s = key_slot(cand.as_bytes());
+            if snap.slot_entry(s).is_some_and(|e| e.group_id == gid) {
+                found = Some((s, cand));
                 break;
             }
         }
-        assert!(!key_str.is_empty());
+        let (target_slot, key_str) = found.expect("slot key for group");
         let l_idx = find_slot_leader_idx(&nodes, target_slot);
         leader_keys.push((l_idx, target_slot, key_str));
     }
@@ -726,16 +726,16 @@ async fn srv_clu_07_pipelined_evalsha_batch_and_error_isolation() {
     let mut leader_keys: Vec<(usize, u16, String)> = Vec::new();
     for idx in 0..4u16 {
         let gid = crate::cluster::data_group_id(idx);
-        let target_slot = snap.group_slot_ranges(gid)[0].0;
-        let mut key_str = String::new();
-        for n in 0..50_000u32 {
+        let mut found: Option<(u16, String)> = None;
+        for n in 0..10_000u32 {
             let cand = format!("{{lpipe_g{idx}_{n}}}:k");
-            if key_slot(cand.as_bytes()) == target_slot {
-                key_str = cand;
+            let s = key_slot(cand.as_bytes());
+            if snap.slot_entry(s).is_some_and(|e| e.group_id == gid) {
+                found = Some((s, cand));
                 break;
             }
         }
-        assert!(!key_str.is_empty());
+        let (target_slot, key_str) = found.expect("slot key for group");
         let l_idx = find_slot_leader_idx(&nodes, target_slot);
         leader_keys.push((l_idx, target_slot, key_str));
     }
