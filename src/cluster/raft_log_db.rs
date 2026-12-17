@@ -65,6 +65,8 @@ pub struct RaftLogMetrics {
     pub write_buffer_manager_used_bytes: usize,
     pub wal_written_bytes: u64,
     pub write_stall_count: u64,
+    pub group_cache_entries: usize,
+    pub group_cache_bytes: usize,
 }
 
 /// 节点级物理隔离共识日志实例 (`RaftLogDB`), 独占写缓冲与块缓存, 可选共享 `TableCache`.
@@ -123,12 +125,17 @@ impl RaftLogDB {
     pub fn metrics_snapshot(&self) -> RaftLogMetrics {
         let st = self.db.statistics().snapshot();
         let write_stall_count: u64 = st.write_stall_counts.iter().sum();
+        let caches = self.caches.read();
+        let group_cache_entries = caches.values().map(|c| c.read().len()).sum();
+        let group_cache_bytes = caches.values().map(|c| c.read().bytes()).sum();
         RaftLogMetrics {
             storage: self.db.storage_metrics(),
             block_cache_usage_bytes: self.block_cache.usage_bytes(),
             write_buffer_manager_used_bytes: self.wbm.memory_usage(),
             wal_written_bytes: st.wal_written_bytes,
             write_stall_count,
+            group_cache_entries,
+            group_cache_bytes,
         }
     }
 

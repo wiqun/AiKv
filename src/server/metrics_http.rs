@@ -490,7 +490,11 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
              # TYPE aidb_raft_log_wal_files gauge\n\
              aidb_raft_log_wal_files {}\n\
              # TYPE aidb_raft_log_write_stall_count_total counter\n\
-             aidb_raft_log_write_stall_count_total {}\n",
+             aidb_raft_log_write_stall_count_total {}\n\
+             # TYPE aikv_raft_log_group_cache_entries gauge\n\
+             aikv_raft_log_group_cache_entries {}\n\
+             # TYPE aikv_raft_log_group_cache_bytes gauge\n\
+             aikv_raft_log_group_cache_bytes {}\n",
             summary.route_version,
             summary.groups_total,
             summary.leader_groups,
@@ -506,6 +510,8 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
             summary.raft_log.storage.total_wal_bytes,
             summary.raft_log.storage.wal_file_count,
             summary.raft_log.write_stall_count,
+            summary.raft_log.group_cache_entries,
+            summary.raft_log.group_cache_bytes,
         );
     }
 }

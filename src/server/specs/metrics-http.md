@@ -103,6 +103,7 @@ flowchart LR
 | `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | `RaftLogDB` 存储与内存占用 |
 | `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
 | `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `RaftLogDB` 当前存活 WAL 字节数与文件个数 |
+| `aikv_raft_log_group_cache_{entries,bytes}` | gauge | — | `RaftLogDB` 每组热尾缓存条目数与估算数据字节数 |
 
 ---
 

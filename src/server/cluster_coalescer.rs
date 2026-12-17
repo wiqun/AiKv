@@ -16,7 +16,7 @@ use crate::server::locks::LockManager;
 use crate::storage::{StorageBatch, TxOverlay};
 
 const MAX_DIRECT_GROUPS: usize = 64;
-const GROUP_LANES: usize = 4;
+const GROUP_LANES: usize = 64;
 const TOTAL_LANES: usize = MAX_DIRECT_GROUPS * GROUP_LANES;
 const MAX_COALESCE_OPS: usize = 128;
 const MAX_COALESCE_BYTES: usize = 512 * 1024;
