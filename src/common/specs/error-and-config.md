@@ -107,7 +107,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `table_cache_capacity` | `usize` | `1024` | `>= 16` |
 | `meta_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |
 | `subkey_cf_write_buffer_bytes` | `usize` | `32 MiB` | `>= 64 KiB` |
-| `compression` | `CompressionType` | `Lz4` | `Zstd` 仅在启用 `zstd` feature 时允许 |
+| `compression` | `CompressionType` | `Lz4` | `Zstd` 仅在启用 `zstd` feature 时允许 (工程默认已启用 `zstd` feature) |
+| `bottommost_compression` | `CompressionType` | `Lz4` | `MetaCF`/`SubkeyCF` 最底层 (`Lmax`) 压缩算法; `L0-L1` 固定 `None`, 中间层使用 `compression`; `Zstd` 可显式开启且 116 实测底部压实字节 `-30.5%` 但冷 L6 读有明显回退, 默认保持 `Lz4` |
 | `periodic_compaction_secs` | `u64` | `86_400` | `0` 表示禁用周期压实 |
 | `tombstone_grace_secs` | `u64` | `300` | `>= 0` (`Subkey` 过期宽限期秒数) |
 | `hot_cache_bytes` | `usize` | `0` | 存储语义层有界热点缓存总字节上限 (`0` 禁用) |

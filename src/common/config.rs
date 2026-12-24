@@ -106,6 +106,8 @@ pub struct StorageConfig {
     pub meta_cf_write_buffer_bytes: usize,
     pub subkey_cf_write_buffer_bytes: usize,
     pub compression: CompressionType,
+    /// 最底层 (`Lmax`) 压缩算法, 默认保持 `Lz4`; 显式设为 `Zstd` 需启用 `zstd` feature.
+    pub bottommost_compression: CompressionType,
     pub periodic_compaction_secs: u64,
     pub tombstone_grace_secs: u64,
     /// 存储语义层有界热点点查缓存总字节上限 (`0` 表示禁用).
@@ -210,6 +212,7 @@ impl Default for StorageConfig {
             meta_cf_write_buffer_bytes: 32 * 1024 * 1024,
             subkey_cf_write_buffer_bytes: 32 * 1024 * 1024,
             compression: CompressionType::Lz4,
+            bottommost_compression: CompressionType::Lz4,
             periodic_compaction_secs: 86_400,
             tombstone_grace_secs: 300,
             hot_cache_bytes: 0,
@@ -373,7 +376,10 @@ fn validate_storage(st: &StorageConfig) -> Result<()> {
             "storage.io_alignment_bytes must be 0 or a power-of-two in 512..=65536",
         ));
     }
-    if st.compression == CompressionType::Zstd && !cfg!(feature = "zstd") {
+    if (st.compression == CompressionType::Zstd
+        || st.bottommost_compression == CompressionType::Zstd)
+        && !cfg!(feature = "zstd")
+    {
         return Err(cfg_err(
             "CompressionType::Zstd requires cargo `zstd` feature",
         ));
@@ -519,6 +525,7 @@ mod tests {
         assert_eq!(cfg.storage.hot_cache_max_entry_bytes, 4096);
         assert!(!cfg.cluster.disable_data_wal);
         assert_eq!(cfg.cluster.raft_wal_preallocate_bytes, 0);
+        assert_eq!(cfg.storage.bottommost_compression, CompressionType::Lz4);
         cfg.storage.hot_cache_bytes = 1024 * 1024;
         cfg.storage.hot_cache_max_entry_bytes = 32;
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
@@ -631,6 +638,13 @@ mod tests {
         } else {
             assert!(matches!(cfg.validate(), Err(Error::Config(_))));
         }
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.storage.bottommost_compression = CompressionType::Zstd;
+        if cfg!(feature = "zstd") {
+            assert!(cfg.validate().is_ok());
+        } else {
+            assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        }
 
         if cfg!(feature = "bitfield-lsb") {
             assert_eq!(BITFIELD_BIT_ORDER, BitfieldBitOrder::LsbFirst);
@@ -656,6 +670,14 @@ mod tests {
         assert!(!parsed.cluster.disable_data_wal);
         assert_eq!(parsed.storage.hot_cache_bytes, 0);
         assert_eq!(parsed.storage.hot_cache_max_entry_bytes, 4096);
+        assert_eq!(parsed.storage.bottommost_compression, CompressionType::Lz4);
+        let zstd_cfg: AiKvConfig =
+            serde_json::from_str(r#"{"storage":{"bottommost_compression":"zstd"}}"#)
+                .expect("bottommost config json");
+        assert_eq!(
+            zstd_cfg.storage.bottommost_compression,
+            CompressionType::Zstd
+        );
         assert_eq!(parsed.storage.io_backend, IoBackend::Posix);
         assert_eq!(parsed.storage.io_queue_depth, 32);
         assert_eq!(parsed.storage.io_alignment_bytes, 0);

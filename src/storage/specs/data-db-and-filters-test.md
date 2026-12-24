@@ -27,3 +27,4 @@ cargo test --lib storage::slot_snapshot
 | `[W] 热键缓存读穿透与提交失效` | 启用热缓存后经 `apply_batch`, `apply_batch_owned`, `raw batch`, `DeleteRange` 变更键值, 并结合 `multi_get_pinned`, 快照读与大值写入 | 命中与未命中统计准确, 更新后绝不返回旧值, 范围删除清空列族条目, 快照保持历史版本, 大值跳过缓存且原始批写保守清空缓存 |
 | `[W] Direct I/O 与 io_uring 后端 SST 多键读` | 分别以 `io_backend=direct` 与 `io_backend=io_uring`, `io_queue_depth=8` 打开 `DataDB`, 写入 128 个 `SubkeyCF` 记录并刷盘重开后执行 `multi_get_pinned` | 返回键值完全一致; 适配器统计到 SST 仅打开一次, 批量读调用与请求数递增; `io_uring` 可用时 batch/request 计数递增, 不可用时 `io_uring_fallbacks` 递增且 degraded 有效后端为 `direct_sync` |
 | `[W] I/O 后端装配与默认 Posix` | 分别以默认配置, `direct`, `io_uring` 调用 `IoRuntime::build` | 默认 `posix` 后端有效名 `posix` 且统计为零; `direct`/`io_uring` 配置后端名与队列深度正确, `io_uring` 不可用时有效后端降级为 `direct_sync` |
+| `[W] DataDB 分层压缩策略` | 构造 `StorageConfig` (`compression=Lz4`, `bottommost_compression=Zstd`) 调用 `build_cf_descriptors` | `MetaCF`/`SubkeyCF` 的 `compression_per_level` 为 `L0-L1 None`, 中间层 `Lz4`, `Lmax Zstd`; `RaftMetaCF` 不使用分层覆盖 |

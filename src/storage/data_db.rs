@@ -415,15 +415,18 @@ fn build_cf_descriptors(
         cfg.tombstone_grace_secs.saturating_mul(1000),
         clock,
     ));
-    let per_level_compression = vec![
-        aidb::CompressionType::None,
-        aidb::CompressionType::None,
-        cfg.compression,
-        cfg.compression,
-        cfg.compression,
-        cfg.compression,
-        cfg.compression,
-    ];
+    let max_levels = ColumnFamilyOptions::default().max_levels;
+    let per_level_compression: Vec<aidb::CompressionType> = (0..max_levels)
+        .map(|level| {
+            if level < 2 {
+                aidb::CompressionType::None
+            } else if level + 1 == max_levels {
+                cfg.bottommost_compression
+            } else {
+                cfg.compression
+            }
+        })
+        .collect();
     let mut meta_opts = ColumnFamilyOptions {
         write_buffer_size: cfg.meta_cf_write_buffer_bytes,
         max_write_buffer_number: 6,
