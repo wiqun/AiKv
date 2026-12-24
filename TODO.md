@@ -16,7 +16,7 @@
 - **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
 - **AiKv DataDB 分层压缩评估**: 2026-12-24 完成 T11. 支持 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost_compression`, 默认 `bottommost_compression=Lz4` (默认 feature 开启 `zstd` 支持, 可显式设为 `Zstd`). 116 对比 Lmax 压实输出 `8.35 MB -> 5.80 MB` (`-30.5%`) 但冷 L6 GET P1 `42.4k -> 28.1k` / P99 `1.43 -> 2.13ms`, 因冷读回退未切换默认; Zstd 保留为显式 opt-in.
 - **AiKv RaftLogDB 关闭 Bloom 并保留 Lz4**: 2026-12-24 完成 T14. 关闭 RaftLogDB SST Bloom Filter 并保留快速 Lz4 压缩; 116 六节点 RF3 实测关闭压缩会使 RaftLog SST 字节膨胀 `3.8x-6.2x` (`32 MiB` 写缓冲 `28.2 MB -> 106.7 MB`, `4 MiB` 写缓冲 `22.5 MB -> 143.2 MB`) 且无稳定吞吐/CPU 收益, 因此否决关闭 Lz4; 仅关闭 Bloom 后 6 节点写压测无吞吐/P99 回退, 0 协议错误, 白盒/恢复测试通过.
-- **Lua 集群锁语义与性能修复**: 2026-12-24 完成 T18/T19/T20. 修复前 116 复现: 32 线程 x 500 次派生 key RMW 单机 0 丢失, 3 节点 RF3 集群丢 14591; 同声明 key 单机 4969 ops/s vs 集群 598 ops/s. 实现 `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn` 灰度) sticky fatal 校验, `ClusterScriptCoalescer` 跨连接按 DataGroup 合批, 单机/集群统一 `KeyLock` 域与 `reject` 模式单机 key 级 Lua 锁; 116 复测 `reject` 下派生 key 16000 次全部显式报错且 0 写入, 同声明 key 3 节点 RF3 RMW `598 -> 4460 ops/s` (`7.5x`, Python 客户端上限约 4.6k), 单机 4596, 0 协议错误; 详见 ADR-0025. 默认 `warn` 待业务清理后切 `reject` 与 128 连接完整 P99 压测列入 T21.
+- **Lua 集群锁语义与性能修复**: 2026-12-24 完成 T18/T19/T20. 修复前 116 复现: 32 线程 x 500 次派生 key RMW 单机 0 丢失, 3 节点 RF3 集群丢 14591; 同声明 key 单机 4969 ops/s vs 集群 598 ops/s. 实现 `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn` 灰度) sticky fatal 校验, `ClusterScriptCoalescer` 跨连接按 DataGroup 合批, 单机/集群统一 `KeyLock` 域与 `reject` 模式单机 key 级 Lua 锁; 116 复测 `reject` 下派生 key 16000 次全部显式报错且 0 写入; 3 节点 RF3 热点声明 key RMW redis-benchmark (`EVAL`, 直接 Leader, 116 2C): c=1 `501.9 -> 486.6 ops/s` (P99 `3.007 -> 2.687ms`, 噪声内无退化), c=32 `589.2 -> 6775.1 ops/s` (P99 `60.671 -> 7.871ms`), c=128 `640.1 -> 17123.3 ops/s` (`26.8x`, P99 `236.543 -> 17.919ms`), 0 协议错误; 详见 ADR-0025. 默认 `warn` 待业务清理后切 `reject` 与其余负载对照列入 T21.
 - **AiDb Zstd 块编解码优化**: 2026-12-24 合入 AiDb `4c435fe` (`perf(sstable): 复用 Zstd 块编解码上下文并预分配缓冲`). `format.rs` 使用线程局部懒复用 `zstd::bulk::Compressor/Decompressor`, 解压按帧头 `content_size` 精确预分配并调用 `decompress_to_buffer`, 保留无 content size 回退与先验 CRC 校验; 4 KiB 块微基准解压约 `-9%`, 压缩约 `-5~8%`, 磁盘格式与默认 `Lz4` 不变.
 - **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
 - **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
@@ -101,17 +101,17 @@
 - Priority: High
 - Owner: AiKv `server` / `cluster` / `script` / benchmark
 - Depends on: T18
-- Outcome (2026-12-24): 新增 `ClusterScriptCoalescer` (`src/server/script_coalescer.rs`), 写型带 key Lua 按 DataGroup 队列跨连接合批: 空闲首个请求零等待, 在途期间聚下一批 (上限 64 条 / 512 KiB 输入估计), 定批后按条带升序一次拿 `KeyLock`, 重新 `authorize_slot`/`prepare_authorized_write` 校验 leader 与路由, 单 `TxOverlay` 批执行与每脚本独立 savepoint, 合并 `StorageBatch` 后单条 `commit_group_batch` Raft 提案并在 apply 返回后释放锁; `EVAL_RO`/无 key/`asking`/`readonly_conn` 保留原直通路径; 新增 `srv_clu_09` 并发热点 240 次 RMW 零丢更新与混合报错脚本隔离测试; 116 同脚本 32 线程 RMW `598 -> 4460 ops/s` (约 7.5x, Python 客户端已近上限), 0 协议错误.
+- Outcome (2026-12-24): 新增 `ClusterScriptCoalescer` (`src/server/script_coalescer.rs`), 写型带 key Lua 按 DataGroup 队列跨连接合批: 空闲首个请求零等待, 在途期间聚下一批 (上限 64 条 / 512 KiB 输入估计), 定批后按条带升序一次拿 `KeyLock`, 重新 `authorize_slot`/`prepare_authorized_write` 校验 leader 与路由, 单 `TxOverlay` 批执行与每脚本独立 savepoint, 合并 `StorageBatch` 后单条 `commit_group_batch` Raft 提案并在 apply 返回后释放锁; `EVAL_RO`/无 key/`asking`/`readonly_conn` 保留原直通路径; 新增 `srv_clu_09` 并发热点 240 次 RMW 零丢更新与混合报错脚本隔离测试; 116 3 节点 RF3 热点声明 key RMW redis-benchmark: c=1 `501.9 -> 486.6 ops/s` (P99 `2.687ms`, 无退化), c=32 `589.2 -> 6775.1 ops/s` (P99 `60.671 -> 7.871ms`), c=128 `640.1 -> 17123.3 ops/s` (`26.8x`, P99 `236.543 -> 17.919ms`), 0 协议错误.
 - Description: 集群写型 Lua 当前每个连接请求单独一次 Raft 多数派 fsync; `ClusterWriteCoalescer` 仅服务普通写与 `ATOM.EXEC`, 跨连接 `EVAL*` 无合批, 116 热点同 key 约 598 ops/s 对比单机 4969 ops/s. 在设计 `ClusterScriptCoalescer`: `EVAL_RO`/只读脚本直通读路径; 按 DataGroup 队列, 空闲首个请求零等待, 在途期间自适应聚下一批; 条数/实际写入集字节/批内时间预算三重上限, 单脚本超限回滚; 定批后按统一锁条带升序一次性拿锁并二次鉴权/迁槽门禁; 共用 `TxOverlay` 与每脚本独立 savepoint/per-script 取消与 deadline; 超时/强杀/fatal 后重置或销毁 VM; 与 `ClusterWriteCoalescer` 保持锁序一致, 混合热点后续评估合并提交通道.
 - Plan:
   - 扩展 `LuaSandbox::execute_batch` 的 per-script req_id/deadline/写集计量与 fatal/timeout 隔离; 复用/适配现有队列与锁管理器
   - 实现 `ClusterScriptCoalescer` 与集群单请求接入, 保持 `raft_sync_log=true`, 锁释放卡在 `client_write` apply 返回后
   - 补齐批内错误/超时/SCRIPT KILL/大写入/迁槽/切主/混合普通写测试, 同步 specs/ADR
 - Acceptance:
-  - [x] 并发热点同 key RMW 摆脱单脚本 fsync 串行上限 (116 32 线程 `598 -> 4460 ops/s`, 约 7.5x; P1 单请求路径保持零等待)
+  - [x] 并发热点同 key RMW 摆脱单脚本 fsync 串行上限 (116 redis-benchmark c=32 `589 -> 6775 ops/s`, c=128 `640 -> 17123 ops/s`; c=1 无退化; P1 单请求路径保持零等待)
   - [x] 批内脚本报错只回滚当前 savepoint 且不污染同伴; 所有失败路径 `KeyLock` 随守卫自动释放; 输入批次 64/512KiB 上限
   - [x] 热点 RMW 强一致无丢更新; `EVAL_RO`/`asking`/无 key 保留非合批路径; 新增 `srv_clu_09` 测试
-  - [x] specs/测试说明更新; 128 连接完整 P99 对照与 per-script 独立取消/deadline/动态写集上限/逐槽剔除细化列入 T21
+  - [x] specs/测试说明更新; 其余 2/{}, 4096 `{}`, 单机热点与 per-script 独立取消/deadline/动态写集上限/逐槽剔除细化列入 T21
 - Related: `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, `src/script/sandbox.rs`, `src/script/pool.rs`, `src/server/cluster_coalescer.rs`, `src/server/locks.rs`, `src/cluster/node.rs`
 
 ### [T20] 单机与集群 Lua 锁语义统一 P2
@@ -140,11 +140,11 @@
 - Priority: Medium
 - Owner: AiKv `script` / `server` / `cluster` / 业务脚本
 - Depends on: T18, T19, T20
-- Description: 完成生产收口与 P1 边界硬化: 审计并补齐业务 Lua `KEYS` 声明与统一细粒度 hashtag, 清理低基数 `{chat}`/`{online}` 强制单槽热点, 观察 `script_key_warnings` 归零后将集群模板 `key_validation` 从 `warn` 切 `reject`; 为 `ClusterScriptCoalescer` 补 per-script 独立取消/deadline, 动态写集字节上限 (防短循环脚本生成超大 `StorageBatch` 触发 Raft EntryTooLarge), 慢脚本批内隔离与迁槽时逐槽剔除; 116 上补 128 连接热点 `{}`/每 2 个 `{}`/4096 `{}` 与单机热点不同 key 的同会话多轮 P1/P16/P99/CPU 对照.
+- Description: 完成生产收口与 P1 边界硬化: 审计并补齐业务 Lua `KEYS` 声明与统一细粒度 hashtag, 清理低基数 `{chat}`/`{online}` 强制单槽热点, 观察 `script_key_warnings` 归零后将集群模板 `key_validation` 从 `warn` 切 `reject`; 为 `ClusterScriptCoalescer` 补 per-script 独立取消/deadline, 动态写集字节上限 (防短循环脚本生成超大 `StorageBatch` 触发 Raft EntryTooLarge), 慢脚本批内隔离与迁槽时逐槽剔除; 116 上补每 2 个 `{}`/4096 `{}` 与单机热点不同 key 的同会话多轮 P1/P16/P99/CPU 对照 (128 连接单热点已完成: `640 -> 17123 ops/s`, P99 `236.5 -> 17.9ms`).
 - Acceptance:
   - [ ] 业务脚本审计完成, 集群模板 `script.key_validation="reject"` 且 `script_key_warnings` 归零, 16000 次派生 key 回归 0 丢失
   - [ ] 批内单脚本超时/SCRIPT KILL/超大写入集只回滚当前脚本且不触发 EntryTooLarge; 迁槽仅剔除受影响槽脚本
-  - [ ] 116 完成 128 连接与单机热点完整对照, 记录 P1/P16/P99/CPU/噪声, 0 协议错误; specs/ADR 更新
+  - [ ] 116 完成每 2 个 `{}`/4096 `{}`/单机热点完整对照, 记录 P1/P16/P99/CPU/噪声, 0 协议错误; specs/ADR 更新
 - Related: `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, `src/server/script_coalescer.rs`, `src/script/sandbox.rs`, `src/server/locks.rs`, 内部集群模板
 
 ### [T1] 集群读路径 CPU 优化
