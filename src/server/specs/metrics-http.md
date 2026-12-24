@@ -55,6 +55,7 @@ flowchart LR
 | `aikv_net_output_bytes_total` | counter | — | bytes, RESP 写出总字节 | `total_net_output_bytes` |
 | `aikv_keyspace_hits_total` / `misses_total` | counter | — | 点查命中与未命中次数 | `keyspace_{hits,misses}` |
 | `aikv_eval_cache_hits_total` / `misses_total` | counter | — | `EVALSHA` 命中与 `NOSCRIPT` 次数 | `eval_cache_{hits,misses}` |
+| `aikv_script_key_warnings_total` / `rejects_total` | counter | — | Lua 未声明 key 灰度告警与严格拒绝次数 | `script_key_{warnings,rejects}` |
 | `aikv_redirect_total` | counter | `type="moved\|ask"` | 集群重定向次数 | `redirect_{moved,ask}` |
 | `aikv_cross_slot_rejects_total` | counter | — | 跨槽拒绝次数 | `cross_slot_rejects` |
 | `aikv_slowlog_entries` | gauge | — | SlowLog 环形缓冲当前条数 | — |

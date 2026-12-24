@@ -18,3 +18,5 @@ cargo test --lib server::
 | [W] `DBSIZE`/`FLUSHDB`/`FLUSHALL` 阻塞线程池卸载 | 经 `StandaloneBackend` 依次执行 `SET`, `GET`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, 观测 `StorageWorkerPool` 派发计数 | `SET`/`GET` 留在 `WorkerRuntime` 原地直通 (`dispatched == 0`), `DBSIZE`/`FLUSH*` 均卸载至 `StorageWorkerPool` 并刷新 `Keyspace` 快照 |
 | [W] `DBSIZE` Stale-While-Revalidate 与 `DBSIZE SCAN` | 注入 `ManualClock` 与 `dbsize_cache_ttl_ms = 10_000`, 并发冷启 `DBSIZE`, 窗口内复查, 过期刷新, `DBSIZE SCAN` 与 `FLUSHDB` 重置 | 并发仅派发 1 次后台扫描, 窗口内 `0` 派发, 过期先返回旧快照并单飞刷新, `DBSIZE SCAN` 返回 `OK`, `FLUSHDB` 立即清零 |
 | [W] 单机 `EVAL`/`EVALSHA` 流水线合批与单条回滚隔离 | 单帧流水线混合发送 `EVALSHA` 写, 写入后报错脚本, `NOSCRIPT`, `EVALSHA_RO` 与 `EVAL` | 返回精确 `6` 条顺序响应, 中途报错脚本的写操作被精确回滚, 同批 `EVALSHA_RO` 与最终落盘值严格一致 |
+
+| [W] 单机严格 Lua 与普通写共享 KeyLock | 启动 `key_validation=reject` 单机服务, 16 并发交替执行声明 key 的 `EVAL` RMW 与 `INCR`, 再执行未声明 key 脚本 | 最终计数精确为 160 且无丢更新; 未声明 key 显式 fatal 报错且零部分提交 |

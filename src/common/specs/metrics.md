@@ -44,6 +44,8 @@ pub struct MetricsSnapshot {
     pub redirect_ask: u64,
     pub eval_cache_hits: u64,
     pub eval_cache_misses: u64,
+    pub script_key_warnings: u64,
+    pub script_key_rejects: u64,
     pub pubsub_published: u64,
     pub instantaneous_ops_per_sec: u64,
     pub instantaneous_input_kbps: f64,
@@ -60,4 +62,5 @@ pub struct MetricsSnapshot {
   - `record_error_kind(&self, kind: ErrorStatKind)` / `record_error_resp(&self, msg: &str)`;
   - `record_net_input_bytes(&self, bytes: u64)` / `record_net_output_bytes(&self, bytes: u64)`;
   - `record_keyspace_hit(&self)` / `record_keyspace_miss(&self)`;
+  - `record_script_key_warning(&self)` / `record_script_key_reject(&self)` 记录 Lua 未声明 key 灰度观测与严格拒绝次数;
   - `sample_tick(&self)` / `sample_tick_at(&self, now_ms: u64)` 与 `snapshot(&self) -> MetricsSnapshot`.

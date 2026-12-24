@@ -108,6 +108,8 @@ pub struct MetricsSnapshot {
     pub redirect_ask: u64,
     pub eval_cache_hits: u64,
     pub eval_cache_misses: u64,
+    pub script_key_warnings: u64,
+    pub script_key_rejects: u64,
     pub pubsub_published: u64,
     pub instantaneous_ops_per_sec: u64,
     pub instantaneous_input_kbps: f64,
@@ -199,6 +201,8 @@ pub struct ServerMetrics {
     redirect_ask: AtomicU64,
     eval_cache_hits: AtomicU64,
     eval_cache_misses: AtomicU64,
+    script_key_warnings: AtomicU64,
+    script_key_rejects: AtomicU64,
     pubsub_published: AtomicU64,
     cmd_stats: Box<[PaddedCmdStat; COMMAND_COUNT]>,
     error_counts: [AtomicU64; NUM_ERROR_KINDS],
@@ -235,6 +239,8 @@ impl ServerMetrics {
             redirect_ask: AtomicU64::new(0),
             eval_cache_hits: AtomicU64::new(0),
             eval_cache_misses: AtomicU64::new(0),
+            script_key_warnings: AtomicU64::new(0),
+            script_key_rejects: AtomicU64::new(0),
             pubsub_published: AtomicU64::new(0),
             cmd_stats,
             error_counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -322,6 +328,14 @@ impl ServerMetrics {
         self.eval_cache_misses.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_script_key_warning(&self) {
+        self.script_key_warnings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_script_key_reject(&self) {
+        self.script_key_rejects.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_pubsub_published(&self) {
         self.pubsub_published.fetch_add(1, Ordering::Relaxed);
     }
@@ -371,6 +385,8 @@ impl ServerMetrics {
             redirect_ask: self.redirect_ask.load(Ordering::Relaxed),
             eval_cache_hits: self.eval_cache_hits.load(Ordering::Relaxed),
             eval_cache_misses: self.eval_cache_misses.load(Ordering::Relaxed),
+            script_key_warnings: self.script_key_warnings.load(Ordering::Relaxed),
+            script_key_rejects: self.script_key_rejects.load(Ordering::Relaxed),
             pubsub_published: self.pubsub_published.load(Ordering::Relaxed),
             instantaneous_ops_per_sec,
             instantaneous_input_kbps,

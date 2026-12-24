@@ -142,6 +142,7 @@ pubsub_clients:2
 | `pubsub_published` | counter | 累计发布的消息总数 | — |
 | `total_error_replies` | counter | 累计返回的 RESP 错误响应总数 | — |
 | `eval_cache_hits` / `eval_cache_misses` | counter | **`EVALSHA`/`EVALSHA_RO`** 脚本缓存命中与 `NOSCRIPT` 未命中次数 | 不含 `EVAL` |
+| `script_key_warnings` / `script_key_rejects` | counter | `ScriptConfig::key_validation` 为 `warn` 时的未声明 key 告警次数与 `reject` 时的 fatal 拒绝次数 | — |
 | `cross_slot_rejects` | counter | 集群跨槽请求被拒绝次数 (`CROSSSLOT`) | — |
 | `redirect_moved` / `redirect_ask` | counter | 集群返回的 `MOVED` 与 `ASK` 重定向次数 | — |
 

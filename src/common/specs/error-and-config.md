@@ -124,6 +124,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ScriptConfig::timeout_ms` | `u64` | `5_000` | `>= 1` |
 | `ScriptConfig::memory_limit_bytes` | `usize` | `64 MiB` | `>= 1 MiB` |
 | `ScriptConfig::cache_max_scripts` | `usize` | `4_096` | `>= 1` |
+| `ScriptConfig::key_validation` | `ScriptKeyValidation` | `warn` | `allow`/`warn`/`reject`; `warn` 灰度观测未声明 key, `reject` 严格 fatal 中止 |
 | `ClusterConfig::enabled` | `bool` | `false` | - |
 | `ClusterConfig::node_id` | `u16` | `1` | `<= 1023` (10-bit `CollectionVersion` 节点标识) |
 | `ClusterConfig::data_group_count` | `u16` | `16` | `1..=16_384` |

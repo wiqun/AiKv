@@ -196,7 +196,7 @@ impl StandaloneCoalescer {
                 is_write: true,
             };
             let res = {
-                let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
+                let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]).await;
                 exec_standalone_single(&self.db, &self.engine, route, meta, &args, self.sync_wal)
             };
             drop(slot_guard);
@@ -211,7 +211,7 @@ impl StandaloneCoalescer {
             txs.push(p.tx);
         }
         let exec_res = {
-            let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]);
+            let _key_guard = self.locks.lock_sync_keys_only(&[key.as_ref()]).await;
             Ok(run_write_batch(
                 &self.db,
                 &self.engine,
@@ -243,7 +243,7 @@ impl StandaloneCoalescer {
             let (items, txs): (Vec<BatchItem>, Vec<oneshot::Sender<Result<RespValue>>>) =
                 batch.into_iter().map(|p| ((p.meta, p.args), p.tx)).unzip();
             let exec_res = {
-                let _key_guard = self.locks.lock_sync_keys_only(&[first_key.as_ref()]);
+                let _key_guard = self.locks.lock_sync_keys_only(&[first_key.as_ref()]).await;
                 Ok(run_write_batch(
                     &self.db,
                     &self.engine,

@@ -160,6 +160,8 @@ pub(super) fn write_stats_section(out: &mut String, ctx: &ServerContext, snap: &
          total_error_replies:{}\r\n\
          eval_cache_hits:{}\r\n\
          eval_cache_misses:{}\r\n\
+         script_key_warnings:{}\r\n\
+         script_key_rejects:{}\r\n\
          cross_slot_rejects:{}\r\n\
          redirect_moved:{}\r\n\
          redirect_ask:{}\r\n",
@@ -177,6 +179,8 @@ pub(super) fn write_stats_section(out: &mut String, ctx: &ServerContext, snap: &
         snap.total_errors,
         snap.eval_cache_hits,
         snap.eval_cache_misses,
+        snap.script_key_warnings,
+        snap.script_key_rejects,
         snap.cross_slot_rejects,
         snap.redirect_moved,
         snap.redirect_ask,

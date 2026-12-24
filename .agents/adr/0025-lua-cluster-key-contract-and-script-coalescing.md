@@ -1,5 +1,5 @@
 ---
-status: Proposed
+status: Accepted
 date: 2026-12-24
 components: [script, server, cluster, engine]
 related:
@@ -79,6 +79,10 @@ reason:
   - **放弃原因**: 当前 AiKv 命令表仅 146 个命令且已裁剪 `SORT`/`ZUNIONSTORE`/`XREAD`/`GEORADIUS` 等; 应按 `COMMAND_TABLE` 真实集合做分类与白盒门禁.
 
 ## 4. 影响与妥协代价
+
+- 已落点: `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn`) 与 sticky fatal key 校验, `ClusterScriptCoalescer` 跨连接按 DataGroup 合批, 单机/集群 `KeyLock` 统一锁域与 `reject` 模式单机 key 级写型 Lua 锁; 详见 T18/T19/T20 与组件 specs.
+- 遗留边界: 批内 per-script 取消/独立 deadline/实际写集动态字节上限与极慢单脚本抢占仍受当前共享批 `req_id`/统一 `timeout_ms` 约束, 后续按压测与生产故障注入再细分; 当前批上限为 `64` 条与 `512 KiB` 输入估计, 不修改 Raft payload 格式与 `raft_sync_log` 强一致默认.
+
 
 - **正面收益**: 集群 Lua 未声明 key 从静默丢更新变为显式失败; 声明契约统一后跨连接合批安全可行; 热点写型 Lua 从单脚本 fsync 串行提升为单批多数派 fsync, 单机热点 `{}` 也可在 P2 后恢复不同 key 并发.
 - **妥协与限制**: P0 会增加每 `redis.call` key 提取/集合校验开销 (需热路径测试); 业务需清理并补齐 `KEYS`; P1 增加批管理, per-script deadline/写集上限/取消复杂度与延迟权衡; per-script 写集过大将显式失败; P2 需要锁表重构. 落地前默认行为不变, 按 T18 -> T19 -> T20 分阶段实施与 116 回归.

@@ -122,12 +122,23 @@ pub struct StorageConfig {
     pub io_alignment_bytes: usize,
 }
 
+/// Lua 脚本访问 key 的校验策略; 默认 Warn 用于灰度观测, 严格模式设为 Reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptKeyValidation {
+    Allow,
+    #[default]
+    Warn,
+    Reject,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScriptConfig {
     pub timeout_ms: u64,
     pub memory_limit_bytes: usize,
     pub cache_max_scripts: usize,
+    pub key_validation: ScriptKeyValidation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +241,7 @@ impl Default for ScriptConfig {
             timeout_ms: 5_000,
             memory_limit_bytes: 64 * 1024 * 1024,
             cache_max_scripts: 4_096,
+            key_validation: ScriptKeyValidation::Warn,
         }
     }
 }
@@ -525,6 +537,7 @@ mod tests {
         assert_eq!(cfg.storage.hot_cache_max_entry_bytes, 4096);
         assert!(!cfg.cluster.disable_data_wal);
         assert_eq!(cfg.cluster.raft_wal_preallocate_bytes, 0);
+        assert_eq!(cfg.script.key_validation, ScriptKeyValidation::Warn);
         assert_eq!(cfg.storage.bottommost_compression, CompressionType::Lz4);
         cfg.storage.hot_cache_bytes = 1024 * 1024;
         cfg.storage.hot_cache_max_entry_bytes = 32;
@@ -671,6 +684,14 @@ mod tests {
         assert_eq!(parsed.storage.hot_cache_bytes, 0);
         assert_eq!(parsed.storage.hot_cache_max_entry_bytes, 4096);
         assert_eq!(parsed.storage.bottommost_compression, CompressionType::Lz4);
+        assert_eq!(parsed.script.key_validation, ScriptKeyValidation::Warn);
+        let strict_cfg: AiKvConfig =
+            serde_json::from_str(r#"{"script":{"key_validation":"reject"}}"#)
+                .expect("strict script key validation json");
+        assert_eq!(
+            strict_cfg.script.key_validation,
+            ScriptKeyValidation::Reject
+        );
         let zstd_cfg: AiKvConfig =
             serde_json::from_str(r#"{"storage":{"bottommost_compression":"zstd"}}"#)
                 .expect("bottommost config json");

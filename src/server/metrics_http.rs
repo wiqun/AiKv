@@ -291,6 +291,10 @@ fn write_server_and_traffic(out: &mut String, ctx: &ServerContext, snap: &Metric
          aikv_eval_cache_hits_total {}\n\
          # TYPE aikv_eval_cache_misses_total counter\n\
          aikv_eval_cache_misses_total {}\n\
+         # TYPE aikv_script_key_warnings_total counter\n\
+         aikv_script_key_warnings_total {}\n\
+         # TYPE aikv_script_key_rejects_total counter\n\
+         aikv_script_key_rejects_total {}\n\
          # TYPE aikv_redirect_total counter\n\
          aikv_redirect_total{{type=\"moved\"}} {}\n\
          aikv_redirect_total{{type=\"ask\"}} {}\n\
@@ -311,6 +315,8 @@ fn write_server_and_traffic(out: &mut String, ctx: &ServerContext, snap: &Metric
         snap.keyspace_misses,
         snap.eval_cache_hits,
         snap.eval_cache_misses,
+        snap.script_key_warnings,
+        snap.script_key_rejects,
         snap.redirect_moved,
         snap.redirect_ask,
         snap.cross_slot_rejects,
