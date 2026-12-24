@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "aidb"
 version = "2.0.0-rc.1"
-source = "git+https://github.com/wiqun/AiDb?branch=main#427dff1b3e16ce866c8344380a7aaea660b0b1c0"
+source = "git+https://github.com/wiqun/AiDb?branch=main#558ba601127cb8d3d90ed7aff09a47423dc8978c"
 dependencies = [
  "arc-swap",
  "bytes",

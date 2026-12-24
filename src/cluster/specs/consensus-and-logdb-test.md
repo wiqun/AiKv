@@ -27,6 +27,7 @@ cargo test --lib cluster::
 | [W] `MembershipReconciler` 在线扩缩容 3->4->3 | 4 节点加入后触发均衡扩容, 随后排空第 4 节点并摘除 | 并发写入下 6 个 `DataGroup` 均保持 3 副本均衡分布, 排空后第 4 节点副本归零且数据零丢失 |
 | [W] 合批窗口内多条独立 `Signal` 回调完整确认 | 设置 `raft_log_coalesce_us = 20_000` 后连续追加 8 条日志并等待全部独立 `Signal` 回调 | 8 条日志回调全部成功且关库重开后索引与提交位点完整恢复 |
 | [W] `RaftLogDB` 微秒合批, 异步日志开关与非阻塞 `Purge` | 设置 `raft_log_coalesce_us = 3_000` 与 `raft_sync_log = false`, 并发多组 `append` 与 `save_committed`, 并穿插 `purge` 与邻组追加后重开 | 合并刷盘与非阻塞异步物理文件回收互不阻塞邻组追加, 重开后两组索引与提交位点完整恢复 |
+| [W] 快照构建发布最新水位供复制使用 | 分别对 `DataStateMachine` 与 `MetaStateMachine` 连续构建两个快照并读取 `get_current_snapshot()` | 每次构建后 `get_current_snapshot()` 的 `last_log_id` 与最新构建快照一致, 不返回旧缓存 |
 | [W] `DataStateMachine` 零拷贝流式应用与元信息拆键恢复 | 分别写入 `Membership` 变更与含跨组过滤键的 `DataBatch(Bytes)`, 删除后验证 `DataBatch` 不重写成员键并重开状态机 | 本组键正常落盘, 异组过期键被无锁围栏跳过, `data:{gid}:meta` 与 `data:{gid}:membership` 重开准确恢复 |
 | [W] 无本地 WAL 状态机应用在持久化屏障后重开恢复 | 以 `open_with_wal_mode(..., true)` 打开 `DataDB` 并经 `DataStateMachine::open_with_barrier` 应用批次, 断言本地 WAL 字节为 `0` 后执行屏障再重开 | 普通应用不写本地 WAL; 屏障前仅内存可见, 屏障后业务数据与 `data:{gid}:meta` 位点完整恢复 |
 | [W] 日志裁剪屏障先刷盘业务数据与位点 [Regression] | 在无 WAL `DataDB` 写入键并注册组应用位点后经 `RaftLogDB::open_with_barrier` 的 `GroupLogStore::purge` 执行裁剪并等待延迟回收完成 | 物理日志裁剪前先完成业务列族刷盘与位点持久化, 重开后业务键与应用位点均可见 |

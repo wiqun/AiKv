@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures_util::{Stream, TryStreamExt};
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
+use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::migration::SlotOwnerFence;
@@ -35,7 +36,7 @@ pub(crate) struct MetaStateMachine {
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
     snapshot: RouteSnapshot,
-    current_snap: Option<(ClusterSnapshotMeta, StagedSnapshot)>,
+    current_snap: Arc<SyncMutex<Option<(ClusterSnapshotMeta, StagedSnapshot)>>>,
 }
 
 impl MetaStateMachine {
@@ -65,7 +66,7 @@ impl MetaStateMachine {
             last_applied,
             last_membership,
             snapshot,
-            current_snap: None,
+            current_snap: Arc::new(SyncMutex::new(None)),
         })
     }
 
@@ -106,7 +107,7 @@ impl RaftSnapshotBuilder<ClusterTypeConfig> for MetaStateMachine {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
         };
-        self.current_snap = Some((meta.clone(), staged.clone()));
+        *self.current_snap.lock() = Some((meta.clone(), staged.clone()));
         Ok(Snapshot {
             meta,
             snapshot: staged,
@@ -168,7 +169,7 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
             last_applied: self.last_applied,
             last_membership: self.last_membership.clone(),
             snapshot: self.snapshot.clone(),
-            current_snap: self.current_snap.clone(),
+            current_snap: Arc::clone(&self.current_snap),
         }
     }
 
@@ -188,7 +189,7 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
         self.last_applied = meta.last_log_id;
         self.last_membership = meta.last_membership.clone();
         self.snapshot = route;
-        self.current_snap = Some((meta.clone(), snapshot));
+        *self.current_snap.lock() = Some((meta.clone(), snapshot));
         self.persist_state().await?;
         self.slot_fence.sync_from_route(&self.snapshot);
         self.route_store.publish(self.snapshot.clone());
@@ -198,10 +199,10 @@ impl RaftStateMachine<ClusterTypeConfig> for MetaStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<ClusterSnapshot>, io::Error> {
-        if let Some((m, s)) = &self.current_snap {
+        if let Some((m, s)) = self.current_snap.lock().clone() {
             return Ok(Some(Snapshot {
-                meta: m.clone(),
-                snapshot: s.clone(),
+                meta: m,
+                snapshot: s,
             }));
         }
         if self.last_applied.is_some() {
@@ -225,6 +226,44 @@ mod tests {
     use crate::cluster::route::MetaCommand;
     use crate::cluster::types::{ClusterLeaderId, NodeEndpoint};
     use crate::common::StorageConfig;
+
+    #[tokio::test]
+    async fn meta_sm_snapshot_builder_publishes_current_snapshot() {
+        let dir = tempdir().expect("tmp");
+        let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open"));
+        let route_store = RouteStore::new(RouteSnapshot::new_empty());
+        let fence = Arc::new(SlotOwnerFence::new());
+        let mut sm = MetaStateMachine::open(Arc::clone(&db), route_store, Arc::clone(&fence))
+            .expect("open sm");
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            NodeEndpoint {
+                node_id: 1,
+                client_addr: "127.0.0.1:7001".into(),
+                raft_addr: "127.0.0.1:17001".into(),
+            },
+        );
+        let route = RouteSnapshot::new_uniform(nodes, 2);
+        let entry = Entry {
+            log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 1),
+            payload: EntryPayload::Normal(RaftPayload::Meta(MetaCommand::InitTopology(
+                route.clone(),
+            ))),
+        };
+        sm.apply(futures_util::stream::iter(vec![Ok((entry, None))]))
+            .await
+            .expect("apply");
+        let mut builder = sm.get_snapshot_builder().await;
+        let built = builder.build_snapshot().await.expect("build snapshot");
+        let current = sm
+            .get_current_snapshot()
+            .await
+            .expect("get current")
+            .expect("snapshot must be published");
+        assert_eq!(current.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(current.meta.last_log_id.map(|id| id.index()), Some(1));
+    }
 
     #[test]
     fn meta_sm_apply_and_install_snapshot_offload_to_blocking_pool() {

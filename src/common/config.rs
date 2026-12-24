@@ -160,6 +160,8 @@ pub struct ClusterConfig {
     pub raft_log_coalesce_us: u64,
     /// 正常日志追加是否在 `RaftLogDB` 落盘时调用 `sync_data` (`SaveVote`/`TruncateAfter`/`Purge` 控制屏障始终强制刷盘).
     pub raft_sync_log: bool,
+    /// `RaftLogDB` 活跃 WAL 预分配并零填充的字节数 (`0` 禁用). 非 0 时同时作为活跃 WAL 轮转阈值 (`max_wal_size`), 通过后台预构造下一文件避免轮转停顿.
+    pub raft_wal_preallocate_bytes: u64,
     /// 集群模式是否关闭 `DataDB` 本地 WAL, 由 `DurableApplyBarrier` 在后台持久化屏障推进水位; 默认关闭, 仅实验验证通过后显式开启.
     pub disable_data_wal: bool,
     /// 集群共识运行时线程数 (`0` 表示按可用核数自动伸缩到 `2..=8`).
@@ -250,6 +252,7 @@ impl Default for ClusterConfig {
             raft_log_coalesce_ms: 0,
             raft_log_coalesce_us: 0,
             raft_sync_log: true,
+            raft_wal_preallocate_bytes: 32 * 1024 * 1024,
             disable_data_wal: false,
             consensus_threads: 0,
             auto_balance_leaders: true,
@@ -278,6 +281,7 @@ impl AiKvConfig {
         cfg.script.cache_max_scripts = 64;
         cfg.cluster.raft_write_buffer_bytes = 2 * 1024 * 1024;
         cfg.cluster.raft_block_cache_bytes = 2 * 1024 * 1024;
+        cfg.cluster.raft_wal_preallocate_bytes = 0;
         cfg.cluster.snapshot_logs_threshold = 500;
         cfg.cluster.consensus_threads = 2;
         cfg.cluster.auto_balance_leaders = false;
@@ -418,6 +422,14 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     if cl.snapshot_logs_threshold == 0 {
         return Err(cfg_err("cluster.snapshot_logs_threshold must be >= 1"));
     }
+    const WAL_PREALLOC_MIB: u64 = 1024 * 1024;
+    if cl.raft_wal_preallocate_bytes != 0
+        && !(WAL_PREALLOC_MIB..=64 * WAL_PREALLOC_MIB).contains(&cl.raft_wal_preallocate_bytes)
+    {
+        return Err(cfg_err(
+            "cluster.raft_wal_preallocate_bytes must be 0 or in 1..=64 MiB",
+        ));
+    }
     if cl.raft_log_coalesce_ms > 100 {
         return Err(cfg_err("cluster.raft_log_coalesce_ms must be <= 100"));
     }
@@ -506,6 +518,7 @@ mod tests {
         assert_eq!(cfg.storage.hot_cache_bytes, 0);
         assert_eq!(cfg.storage.hot_cache_max_entry_bytes, 4096);
         assert!(!cfg.cluster.disable_data_wal);
+        assert_eq!(cfg.cluster.raft_wal_preallocate_bytes, 0);
         cfg.storage.hot_cache_bytes = 1024 * 1024;
         cfg.storage.hot_cache_max_entry_bytes = 32;
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
@@ -555,6 +568,14 @@ mod tests {
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.election_timeout_max_ms = cfg.cluster.election_timeout_min_ms;
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_wal_preallocate_bytes = 512 * 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.cluster.raft_wal_preallocate_bytes = 65 * 1024 * 1024;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.cluster.raft_wal_preallocate_bytes = 32 * 1024 * 1024;
+        assert!(cfg.validate().is_ok());
 
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.raft_bind = String::new();
@@ -631,6 +652,7 @@ mod tests {
         assert_eq!(parsed.cluster.consensus_threads, 0);
         assert_eq!(parsed.cluster.raft_log_coalesce_us, 0);
         assert!(parsed.cluster.raft_sync_log);
+        assert_eq!(parsed.cluster.raft_wal_preallocate_bytes, 32 * 1024 * 1024);
         assert!(!parsed.cluster.disable_data_wal);
         assert_eq!(parsed.storage.hot_cache_bytes, 0);
         assert_eq!(parsed.storage.hot_cache_max_entry_bytes, 4096);

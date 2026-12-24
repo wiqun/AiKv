@@ -628,3 +628,86 @@ async fn data_sm_split_meta_and_zero_copy_apply_reopen_and_fence() {
     assert_eq!(applied.map(|id| id.index()), Some(3));
     assert_eq!(membership, StoredMembership::new(Some(mem2_log_id), mem2));
 }
+
+#[tokio::test]
+async fn snapshot_builder_updates_current_snapshot_for_replication() {
+    let dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let cfg = AiKvConfig::for_testing().storage;
+    let db = Arc::new(DataDB::open(dir.path(), &cfg).unwrap());
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        1,
+        NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: "127.0.0.1:17001".into(),
+        },
+    );
+    let route = RouteSnapshot::new_uniform(nodes, 1);
+    let route_store = RouteStore::new(route.clone());
+    let fence = Arc::new(SlotOwnerFence::new());
+    fence.sync_from_route(&route);
+    let receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().to_path_buf()));
+    let pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+    let mut sm = DataStateMachine::open(
+        1,
+        1,
+        Arc::clone(&db),
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        receiver,
+        pool,
+    )
+    .unwrap();
+
+    let apply_key = |idx: u64, data: &[u8]| {
+        let log_id = ClusterLogId::new(ClusterLeaderId::new(1, 1), idx);
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(b"{snap_publish}:k"),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: data.to_vec(),
+            }
+            .encode(),
+        });
+        openraft::Entry {
+            log_id,
+            payload: EntryPayload::Normal(RaftPayload::DataBatch(batch.encode_bytes())),
+        }
+    };
+
+    let entry1 = apply_key(5, b"v1");
+    sm.apply(futures_util::stream::iter(vec![Ok((entry1, None))]))
+        .await
+        .expect("apply entry1");
+    let mut builder1 = sm.get_snapshot_builder().await;
+    let snap1 = builder1.build_snapshot().await.expect("build snapshot1");
+    let current1 = sm
+        .get_current_snapshot()
+        .await
+        .expect("get current1")
+        .expect("snapshot1 must be published");
+    assert_eq!(current1.meta.last_log_id, snap1.meta.last_log_id);
+    assert_eq!(current1.meta.last_log_id.map(|id| id.index()), Some(5));
+
+    let entry2 = apply_key(6, b"v2");
+    sm.apply(futures_util::stream::iter(vec![Ok((entry2, None))]))
+        .await
+        .expect("apply entry2");
+    let mut builder2 = sm.get_snapshot_builder().await;
+    let snap2 = builder2.build_snapshot().await.expect("build snapshot2");
+    let current2 = sm
+        .get_current_snapshot()
+        .await
+        .expect("get current2")
+        .expect("snapshot2 must be published");
+    assert_eq!(current2.meta.last_log_id, snap2.meta.last_log_id);
+    assert_eq!(current2.meta.last_log_id.map(|id| id.index()), Some(6));
+}
