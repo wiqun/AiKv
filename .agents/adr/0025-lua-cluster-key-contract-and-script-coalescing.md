@@ -81,6 +81,7 @@ reason:
 ## 4. 影响与妥协代价
 
 - 已落点: `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn`) 与 sticky fatal key 校验, `ClusterScriptCoalescer` 跨连接按 DataGroup 合批, 单机/集群 `KeyLock` 统一锁域与 `reject` 模式单机 key 级写型 Lua 锁; 详见 T18/T19/T20 与组件 specs.
+- 116 复测 (3 节点 RF3, 2C, 热点声明 key RMW `EVAL`, `raft_sync_log=true`): redis-benchmark c=1 `501.9 -> 486.6 ops/s` (P99 `3.007 -> 2.687ms`), c=32 `589.2 -> 6775.1 ops/s` (P99 `60.671 -> 7.871ms`), c=128 `640.1 -> 17123.3 ops/s` (`26.8x`, P99 `236.543 -> 17.919ms`), 0 协议错误; `reject` 下 16000 次未声明派生 key 全部显式报错且 0 写入.
 - 遗留边界: 批内 per-script 取消/独立 deadline/实际写集动态字节上限与极慢单脚本抢占仍受当前共享批 `req_id`/统一 `timeout_ms` 约束, 后续按压测与生产故障注入再细分; 当前批上限为 `64` 条与 `512 KiB` 输入估计, 不修改 Raft payload 格式与 `raft_sync_log` 强一致默认.
 
 
