@@ -10,7 +10,9 @@ use bytes::Bytes;
 use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 use rustc_hash::FxHashMap;
 
-use crate::common::{CommandFlags, CommandMeta, Error, Result, ScriptConfig, lookup_bytes};
+use crate::common::{
+    CommandFlags, Error, Result, ScriptConfig, ScriptKeyValidation, ServerMetrics,
+};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
 use crate::script::cache::{CachedScript, sha1_hex};
@@ -19,6 +21,7 @@ use crate::script::convert::{
     resp_to_lua_interned,
 };
 use crate::script::pool::{SlotActiveGuard, WorkerActiveSlot};
+use crate::script::validate::{resolve_script_cmd, validate_command_access};
 use crate::script::{bit, cjson};
 use crate::storage::{StorageBatch, StoreView, TxOverlay};
 
@@ -90,6 +93,9 @@ struct ActiveExec {
     slot: Arc<WorkerActiveSlot>,
     started: Instant,
     args_buf: Vec<Bytes>,
+    declared_keys: Vec<Bytes>,
+    fatal: Option<String>,
+    warned: bool,
 }
 
 struct ActiveGuardReset(Rc<RefCell<Option<ActiveExec>>>);
@@ -151,7 +157,11 @@ pub(crate) fn freeze_table(lua: &Lua, backing: Table) -> Result<Table> {
 }
 
 impl LuaSandbox {
-    pub(crate) fn new(cfg: &ScriptConfig, engine: Arc<CommandEngine>) -> Result<Self> {
+    pub(crate) fn new(
+        cfg: &ScriptConfig,
+        engine: Arc<CommandEngine>,
+        metrics: Option<Arc<ServerMetrics>>,
+    ) -> Result<Self> {
         let lua = Lua::new_with(
             StdLib::TABLE | StdLib::STRING | StdLib::MATH,
             LuaOptions::default(),
@@ -165,7 +175,14 @@ impl LuaSandbox {
         let interned =
             InternedStrings::new(&lua).map_err(|e| map_lua_err("intern lua strings", e))?;
         let active: Rc<RefCell<Option<ActiveExec>>> = Rc::new(RefCell::new(None));
-        let frozen_redis = build_frozen_redis(&lua, engine, Rc::clone(&active), &interned)?;
+        let frozen_redis = build_frozen_redis(
+            &lua,
+            engine,
+            Rc::clone(&active),
+            &interned,
+            cfg.key_validation,
+            metrics,
+        )?;
         let globals = lua.globals();
         let frozen_globals = freeze_table(&lua, globals.clone())?;
         globals
@@ -257,6 +274,9 @@ impl LuaSandbox {
             slot: Arc::clone(slot),
             started: Instant::now(),
             args_buf: std::mem::take(&mut self.scratch_args),
+            declared_keys: req.keys.clone(),
+            fatal: None,
+            warned: false,
         });
         let _reset = ActiveGuardReset(Rc::clone(&self.active));
 
@@ -278,14 +298,19 @@ impl LuaSandbox {
         let call_res = func.call::<Value>(());
         self.clear_invocation_env();
         let exec_state = self.active.borrow_mut().take();
+        let fatal = exec_state.as_ref().and_then(|st| st.fatal.clone());
         let mut batch = StorageBatch::new();
         if let Some(mut st) = exec_state {
             st.args_buf.clear();
             self.scratch_args = st.args_buf;
-            if call_res.is_ok() {
+            if call_res.is_ok() && fatal.is_none() {
                 batch = st.overlay.into_batch();
             }
         }
+        let call_res = match (fatal, call_res) {
+            (Some(msg), _) => Err(mlua::Error::RuntimeError(msg)),
+            (None, res) => res,
+        };
 
         let lua_val = match call_res {
             Ok(v) => v,
@@ -320,6 +345,9 @@ impl LuaSandbox {
             slot: Arc::clone(slot),
             started: Instant::now(),
             args_buf: std::mem::take(&mut self.scratch_args),
+            declared_keys: Vec::new(),
+            fatal: None,
+            warned: false,
         });
         let _reset = ActiveGuardReset(Rc::clone(&self.active));
 
@@ -341,6 +369,9 @@ impl LuaSandbox {
                     st.read_only = item.read_only;
                     st.resp3 = false;
                     st.started = Instant::now();
+                    st.declared_keys = item.keys.clone();
+                    st.fatal = None;
+                    st.warned = false;
                     if !item.read_only {
                         st.overlay.begin_savepoint();
                     }
@@ -370,6 +401,20 @@ impl LuaSandbox {
                 }
             };
             self.clear_invocation_env();
+            let fatal = self
+                .active
+                .borrow_mut()
+                .as_mut()
+                .and_then(|st| st.fatal.take());
+            if let Some(msg) = fatal {
+                if !item.read_only
+                    && let Some(st) = self.active.borrow_mut().as_mut()
+                {
+                    st.overlay.rollback_savepoint();
+                }
+                results.push(Err(Error::Script(msg)));
+                continue;
+            }
             match call_res {
                 Ok(lua_val) => match lua_to_resp_interned(&self.interned, lua_val) {
                     Ok(resp) => {
@@ -504,6 +549,8 @@ fn build_frozen_redis(
     engine: Arc<CommandEngine>,
     active: Rc<RefCell<Option<ActiveExec>>>,
     interned: &InternedStrings,
+    policy: ScriptKeyValidation,
+    metrics: Option<Arc<ServerMetrics>>,
 ) -> Result<Table> {
     let redis = lua
         .create_table_with_capacity(0, 11)
@@ -511,16 +558,35 @@ fn build_frozen_redis(
     let call_eng = Arc::clone(&engine);
     let call_st = Rc::clone(&active);
     let call_int = interned.clone();
+    let call_metrics = metrics.clone();
     let call_fn = lua
         .create_function(move |lua, args: MultiValue| {
-            redis_dispatch(lua, &call_eng, &call_st, &call_int, args, false)
+            redis_dispatch(
+                lua,
+                &call_eng,
+                &call_st,
+                &call_int,
+                args,
+                false,
+                policy,
+                call_metrics.as_deref(),
+            )
         })
         .map_err(|e| map_lua_err("redis.call", e))?;
     let pcall_st = Rc::clone(&active);
     let pcall_int = interned.clone();
     let pcall_fn = lua
         .create_function(move |lua, args: MultiValue| {
-            redis_dispatch(lua, &engine, &pcall_st, &pcall_int, args, true)
+            redis_dispatch(
+                lua,
+                &engine,
+                &pcall_st,
+                &pcall_int,
+                args,
+                true,
+                policy,
+                metrics.as_deref(),
+            )
         })
         .map_err(|e| map_lua_err("redis.pcall", e))?;
     let setresp_fn = lua
@@ -561,6 +627,9 @@ fn install_exec_hook(lua: &Lua, active: &Rc<RefCell<Option<ActiveExec>>>, timeou
             let Some(st) = guard.as_ref() else {
                 return Ok(VmState::Continue);
             };
+            if let Some(fatal) = &st.fatal {
+                return Err(mlua::Error::RuntimeError(fatal.clone()));
+            }
             if st.slot.is_cancelled(st.req_id) {
                 return Err(mlua::Error::RuntimeError(
                     "Script killed by user with SCRIPT KILL.".into(),
@@ -626,25 +695,7 @@ fn install_redis_helpers(lua: &Lua, redis: &Table, interned: &InternedStrings) -
     Ok(())
 }
 
-fn resolve_script_cmd(cmd_bytes: &[u8], read_only: bool) -> Result<&'static CommandMeta> {
-    let Some(meta) = lookup_bytes(cmd_bytes) else {
-        return Err(Error::Script(
-            "Unknown Redis command called from script".into(),
-        ));
-    };
-    if meta.flags.contains(CommandFlags::NOSCRIPT) || meta.flags.contains(CommandFlags::ADMIN) {
-        return Err(Error::Script(
-            "This Redis command is not allowed from script".into(),
-        ));
-    }
-    if read_only && !meta.flags.contains(CommandFlags::READONLY) {
-        return Err(Error::ReadOnly(
-            "Write commands are not allowed from read-only scripts.".into(),
-        ));
-    }
-    Ok(meta)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn redis_dispatch(
     lua: &Lua,
     engine: &CommandEngine,
@@ -652,6 +703,8 @@ fn redis_dispatch(
     interned: &InternedStrings,
     args: MultiValue,
     is_pcall: bool,
+    policy: ScriptKeyValidation,
+    metrics: Option<&ServerMetrics>,
 ) -> mlua::Result<Value> {
     let mut iter = args.into_iter();
     let Some(cmd_val) = iter.next() else {
@@ -667,6 +720,11 @@ fn redis_dispatch(
     let Some(st) = guard.as_mut() else {
         return Err(mlua::Error::runtime("No active script execution"));
     };
+    if let Some(fatal) = &st.fatal {
+        let msg = fatal.clone();
+        drop(guard);
+        return Err(mlua::Error::RuntimeError(msg));
+    }
     let meta = match &cmd_val {
         Value::String(s) => match resolve_script_cmd(&s.as_bytes(), st.read_only) {
             Ok(m) => m,
@@ -683,6 +741,18 @@ fn redis_dispatch(
     st.args_buf.clear();
     for v in iter {
         st.args_buf.push(lua_arg_to_bytes(&v)?);
+    }
+    if let Err(msg) = validate_command_access(
+        meta,
+        &st.args_buf,
+        &st.declared_keys,
+        policy,
+        metrics,
+        &mut st.warned,
+    ) {
+        st.fatal = Some(msg.clone());
+        drop(guard);
+        return Err(mlua::Error::RuntimeError(msg));
     }
     let resp3 = st.resp3;
     let res = engine.execute_meta_in_overlay(&mut st.overlay, meta, &st.args_buf);

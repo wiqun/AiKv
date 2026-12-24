@@ -33,9 +33,13 @@ mod info;
 mod locks;
 mod metrics_http;
 mod script_batch;
+mod script_coalescer;
 mod slowlog;
 mod worker;
 
+#[cfg(test)]
+#[path = "script_cluster_tests.rs"]
+mod script_cluster_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -229,6 +233,12 @@ impl AiKvServer {
         } else {
             LockManager::new_standalone(cfg.server.key_lock_buckets)
         });
+        let scripts = Arc::new(ScriptRuntime::with_metrics(
+            Arc::clone(&engine),
+            &cfg.script,
+            cfg.server.script_worker_threads,
+            Some(Arc::clone(&metrics)),
+        )?);
         if cfg.cluster.enabled {
             return start_cluster_server(
                 cfg,
@@ -239,6 +249,7 @@ impl AiKvServer {
                 pubsub,
                 engine,
                 metrics,
+                scripts,
                 locks,
             )
             .await;
@@ -250,6 +261,7 @@ impl AiKvServer {
             Arc::clone(&engine),
             locks,
             cfg.storage.sync_wal,
+            cfg.script.key_validation,
         )));
         let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
         Self::start_with_listeners(ServerStartup {
@@ -261,6 +273,7 @@ impl AiKvServer {
             pubsub,
             engine,
             metrics,
+            scripts,
             backend,
             local_addr,
             listeners,
@@ -278,6 +291,7 @@ impl AiKvServer {
         let dispatcher = build_dispatcher(
             &startup.cfg,
             startup.engine,
+            startup.scripts,
             startup.backend,
             &startup.io_pool,
             startup.pubsub,
@@ -382,6 +396,7 @@ impl AiKvServer {
 fn build_dispatcher(
     cfg: &AiKvConfig,
     engine: Arc<CommandEngine>,
+    scripts: Arc<ScriptRuntime>,
     backend: ExecutionBackend,
     io_pool: &Arc<StorageWorkerPool>,
     pubsub: Arc<PubSubHub>,
@@ -389,12 +404,6 @@ fn build_dispatcher(
     runtime: &Arc<ServerRuntimeInfo>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<Arc<Dispatcher>> {
-    let scripts = Arc::new(ScriptRuntime::with_metrics(
-        Arc::clone(&engine),
-        &cfg.script,
-        cfg.server.script_worker_threads,
-        Some(Arc::clone(metrics)),
-    )?);
     let slowlog_instance = std::env::var("AIKV_INSTANCE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -432,6 +441,7 @@ struct ServerStartup {
     pubsub: Arc<PubSubHub>,
     engine: Arc<CommandEngine>,
     metrics: Arc<ServerMetrics>,
+    scripts: Arc<ScriptRuntime>,
     backend: ExecutionBackend,
     local_addr: SocketAddr,
     listeners: Vec<std::net::TcpListener>,
@@ -506,6 +516,7 @@ async fn start_cluster_server(
     pubsub: Arc<PubSubHub>,
     engine: Arc<CommandEngine>,
     metrics: Arc<ServerMetrics>,
+    scripts: Arc<ScriptRuntime>,
     locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
     let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
@@ -527,6 +538,7 @@ async fn start_cluster_server(
         Arc::clone(&io_pool),
         Arc::clone(&engine),
         locks,
+        Arc::clone(&scripts),
     )));
     AiKvServer::start_with_listeners(ServerStartup {
         cfg,
@@ -537,6 +549,7 @@ async fn start_cluster_server(
         pubsub,
         engine,
         metrics,
+        scripts,
         backend,
         local_addr,
         listeners,

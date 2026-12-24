@@ -62,6 +62,7 @@ pub(crate) async fn execute_standalone_script_pipeline(
     locks: &Arc<LockManager>,
     scripts: &ScriptRuntime,
     sync_wal: bool,
+    strict_keys: bool,
     items: Vec<ScriptPipelineItem>,
 ) -> Result<Vec<Result<RespValue>>> {
     let total = items.len();
@@ -112,7 +113,11 @@ pub(crate) async fn execute_standalone_script_pipeline(
 
     let _guard = if has_write && !write_keys.is_empty() {
         let key_refs: Vec<&[u8]> = write_keys.iter().map(Bytes::as_ref).collect();
-        Some(locks.lock_slots_exclusive(&key_refs).await)
+        if strict_keys {
+            Some(locks.lock_keys_write(&key_refs).await)
+        } else {
+            Some(locks.lock_slots_exclusive(&key_refs).await)
+        }
     } else {
         None
     };

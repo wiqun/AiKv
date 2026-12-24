@@ -1087,3 +1087,54 @@ async fn srv_lua_pipeline_batch_and_error_isolation() {
     );
     srv.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn srv_script_02_strict_standalone_lua_and_normal_write_share_key_locks() {
+    let dir = tempdir().expect("tmp");
+    let mut cfg = AiKvConfig::for_testing();
+    cfg.server.bind = "127.0.0.1:0".into();
+    cfg.server.storage_worker_threads = 2;
+    cfg.server.script_worker_threads = 2;
+    cfg.storage.data_dir = dir.path().to_string_lossy().into_owned();
+    cfg.script.key_validation = crate::common::ScriptKeyValidation::Reject;
+    let srv = AiKvServer::start(cfg)
+        .await
+        .expect("start strict standalone");
+    let addr = srv.local_addr();
+    let key = b"{lua_lock}:counter";
+    let script = b"local v = tonumber(redis.call('GET', KEYS[1]) or '0'); local n = v + 1; redis.call('SET', KEYS[1], tostring(n)); return n";
+
+    let mut tasks = Vec::new();
+    for tid in 0..16 {
+        tasks.push(tokio::spawn(async move {
+            let mut c = TestRespClient::connect(addr).await;
+            for round in 0..10 {
+                let resp = if (tid + round) % 2 == 0 {
+                    c.send_cmd(&[b"EVAL", script, b"1", key]).await
+                } else {
+                    c.send_cmd(&[b"INCR", key]).await
+                };
+                assert!(matches!(resp, RespValue::Integer(_)), "unexpected {resp:?}");
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("task");
+    }
+    let mut c = TestRespClient::connect(addr).await;
+    assert_eq!(
+        c.send_cmd(&[b"GET", key]).await,
+        RespValue::BulkString(Some(Bytes::from_static(b"160")))
+    );
+    assert!(matches!(
+        c.send_cmd(&[b"EVAL", b"return redis.call('SET', 'undeclared', '1')", b"0"])
+            .await,
+        RespValue::Error(ref msg) if msg.contains("undeclared key")
+    ));
+    assert_eq!(
+        c.send_cmd(&[b"GET", b"undeclared"]).await,
+        RespValue::BulkString(None)
+    );
+
+    srv.shutdown().await.expect("shutdown");
+}

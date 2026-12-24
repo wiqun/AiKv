@@ -8,7 +8,7 @@ use bytes::Bytes;
 use crate::common::{Error, Result, ScriptConfig, ServerMetrics};
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
-use crate::script::cache::{CachedScript, ScriptCache};
+use crate::script::cache::ScriptCache;
 use crate::script::pool::{ActiveRegistry, WorkerPool, WorkerTask};
 use crate::script::sandbox::{WorkerBatchInput, WorkerExecInput};
 use crate::storage::StoreView;
@@ -19,10 +19,12 @@ mod cjson;
 mod convert;
 mod pool;
 mod sandbox;
+mod validate;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use cache::CachedScript;
 #[cfg(test)]
 pub(crate) use cache::sha1_hex;
 pub(crate) use sandbox::{BatchEvalItem, ScriptBatchOutput, ScriptOutput};
@@ -63,7 +65,14 @@ impl ScriptRuntime {
         let active = ActiveRegistry::new(worker_threads);
         let epoch_ref = Arc::clone(&cache);
         let epoch_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || epoch_ref.epoch());
-        let pool = WorkerPool::start(worker_threads, cfg, engine, epoch_fn, &active)?;
+        let pool = WorkerPool::start(
+            worker_threads,
+            cfg,
+            engine,
+            epoch_fn,
+            &active,
+            metrics.clone(),
+        )?;
         Ok(Self {
             cache,
             active,

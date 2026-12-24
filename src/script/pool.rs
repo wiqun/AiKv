@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 
-use crate::common::{Error, Result, ScriptConfig};
+use crate::common::{Error, Result, ScriptConfig, ServerMetrics};
 use crate::engine::CommandEngine;
 use crate::script::sandbox::{
     LuaSandbox, ScriptBatchOutput, ScriptOutput, WorkerBatchInput, WorkerExecInput,
@@ -199,6 +199,7 @@ impl WorkerPool {
         engine: Arc<CommandEngine>,
         epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
         active: &Arc<ActiveRegistry>,
+        metrics: Option<Arc<ServerMetrics>>,
     ) -> Result<Self> {
         let count = worker_threads.max(1);
         let shared = Arc::new(PoolShared {
@@ -224,10 +225,11 @@ impl WorkerPool {
             let scfg = cfg.clone();
             let mem = Arc::new(AtomicUsize::new(0));
             let mem_w = Arc::clone(&mem);
+            let metrics_w = metrics.clone();
             worker_mem_bytes.push(mem);
             let handle = thread::Builder::new()
                 .name(format!("aikv-lua-{idx}"))
-                .spawn(move || worker_loop(scfg, sh, eng, ep, slot, mem_w, tx))
+                .spawn(move || worker_loop(scfg, sh, eng, ep, slot, mem_w, metrics_w, tx))
                 .map_err(|e| Error::Script(format!("failed spawning Lua worker thread: {e}")))?;
             handles.push(handle);
         }
@@ -278,6 +280,7 @@ impl Drop for WorkerPool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     cfg: ScriptConfig,
     shared: Arc<PoolShared>,
@@ -285,9 +288,10 @@ fn worker_loop(
     epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
     slot: Arc<WorkerActiveSlot>,
     mem_bytes: Arc<AtomicUsize>,
+    metrics: Option<Arc<ServerMetrics>>,
     init_tx: mpsc::SyncSender<Result<()>>,
 ) {
-    let mut sandbox = match LuaSandbox::new(&cfg, engine) {
+    let mut sandbox = match LuaSandbox::new(&cfg, engine, metrics) {
         Ok(sb) => {
             mem_bytes.store(sb.used_memory(), Ordering::Relaxed);
             let _ = init_tx.send(Ok(()));

@@ -190,6 +190,7 @@ fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
         timeout_ms: 80,
         memory_limit_bytes: 2 * 1024 * 1024,
         cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Warn,
     };
     let rt = Arc::new(ScriptRuntime::new(Arc::clone(&engine), &cfg, 2).expect("rt"));
     let base = Arc::new(MemStoreView::default());
@@ -225,6 +226,7 @@ fn scr_sbx_06_timeout_oom_recovery_and_concurrent_script_kill() {
         timeout_ms: 5_000,
         memory_limit_bytes: 4 * 1024 * 1024,
         cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Warn,
     };
     let rt2 = Arc::new(
         ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("e")), &cfg_long, 2).expect("rt2"),
@@ -531,6 +533,7 @@ fn scr_sbx_07_batch_execution_rollback_and_dirty_unkillable() {
         timeout_ms: 120,
         memory_limit_bytes: 4 * 1024 * 1024,
         cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Warn,
     };
     let rt = Arc::new(ScriptRuntime::new(Arc::clone(&engine), &cfg, 2).expect("rt"));
     let base = Arc::new(MemStoreView::default());
@@ -650,6 +653,7 @@ fn scr_sbx_07_batch_execution_rollback_and_dirty_unkillable() {
         timeout_ms: 150,
         memory_limit_bytes: 4 * 1024 * 1024,
         cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Warn,
     };
     let rt_spin = Arc::new(
         ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("e")), &cfg_spin, 1)
@@ -683,4 +687,149 @@ fn scr_sbx_07_batch_execution_rollback_and_dirty_unkillable() {
         rt_spin.dispatch_script_command(&[Bytes::from_static(b"KILL")]),
         Ok(RespValue::Error(ref m)) if m.starts_with("NOTBUSY ")
     ));
+}
+
+#[test]
+fn scr_sbx_08_key_validation_modes_and_fatal_pcall_rollback() {
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let base = Arc::new(MemStoreView::default());
+    let metrics = Arc::new(ServerMetrics::new());
+    let cfg = ScriptConfig {
+        timeout_ms: 500,
+        memory_limit_bytes: 2 * 1024 * 1024,
+        cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Reject,
+    };
+    let strict =
+        ScriptRuntime::with_metrics(Arc::clone(&engine), &cfg, 1, Some(Arc::clone(&metrics)))
+            .expect("strict rt");
+
+    // 声明 key 正常执行
+    assert_eq!(
+        eval_mem(
+            &strict,
+            &base,
+            b"return redis.call('SET', KEYS[1], 'v')",
+            &[b"k_ok"],
+            &[]
+        )
+        .expect("declared"),
+        RespValue::SimpleString("OK".into())
+    );
+
+    // redis.pcall 也不能吞掉未声明 key 错误, 且整个脚本覆盖层回滚
+    let undeclared_pcall =
+        b"redis.call('SET', KEYS[1], 'dirty'); redis.pcall('SET', 'k_bad', 'x'); return 1";
+    assert!(eval_mem(&strict, &base, undeclared_pcall, &[b"k_clean"], &[]).is_err());
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"k_clean"]).expect("get clean"),
+        RespValue::BulkString(None)
+    );
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"k_bad"]).expect("get bad"),
+        RespValue::BulkString(None)
+    );
+    assert!(metrics.snapshot().script_key_rejects >= 1);
+
+    // Lua 原生 pcall 捕获后仍然由 sticky fatal 中止并回滚
+    let caught = b"redis.call('SET', KEYS[1], 'dirty2'); local ok = pcall(function() return redis.pcall('SET', 'k_bad2', 'x') end); return ok";
+    assert!(eval_mem(&strict, &base, caught, &[b"k_clean2"], &[]).is_err());
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"k_clean2"]).expect("get clean2"),
+        RespValue::BulkString(None)
+    );
+
+    // 只读脚本同样校验未声明 key
+    assert!(
+        strict
+            .eval_ro(
+                Arc::clone(&base) as Arc<dyn StoreView>,
+                b"return redis.call('GET', 'undeclared_ro')",
+                vec![],
+                vec![],
+            )
+            .is_err()
+    );
+
+    // 无 key 全局命令与动态 key 命令禁止; 无状态命令放行
+    for script in [
+        b"return redis.call('TIME')" as &[u8],
+        b"return redis.call('PING')",
+    ] {
+        assert!(eval_mem(&strict, &base, script, &[], &[]).is_ok());
+    }
+    for script in [
+        b"return redis.call('KEYS', '*')" as &[u8],
+        b"return redis.call('SCAN', '0')",
+        b"return redis.call('DBSIZE')",
+        b"return redis.call('FLUSHDB')",
+        b"return redis.call('ATOM.EXEC', 'SET k v')",
+    ] {
+        assert!(eval_mem(&strict, &base, script, &[], &[]).is_err());
+    }
+
+    // Warn 模式放行并记录指标, Reject 才拒绝
+    let warn_cfg = ScriptConfig {
+        timeout_ms: 500,
+        memory_limit_bytes: 2 * 1024 * 1024,
+        cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Warn,
+    };
+    let warn_rt = ScriptRuntime::new(Arc::clone(&engine), &warn_cfg, 1).expect("warn rt");
+    assert!(
+        eval_mem(
+            &warn_rt,
+            &base,
+            b"return redis.call('SET', 'k_warn', '1')",
+            &[],
+            &[]
+        )
+        .is_ok()
+    );
+
+    // 批内 fatal 只回滚当前脚本, 后续合法脚本继续执行
+    let e_bad = strict
+        .resolve_script("EVAL", &Bytes::from_static(caught))
+        .expect("e_bad");
+    let e_ok = strict
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"return redis.call('SET', KEYS[1], 'ok2')"),
+        )
+        .expect("e_ok");
+    let items = vec![
+        BatchEvalItem {
+            entry: e_bad,
+            keys: vec![Bytes::from_static(b"k_batch_bad")],
+            argv: vec![],
+            read_only: false,
+        },
+        BatchEvalItem {
+            entry: e_ok,
+            keys: vec![Bytes::from_static(b"k_batch_ok")],
+            argv: vec![],
+            read_only: false,
+        },
+    ];
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    strict
+        .submit_eval_batch(Arc::clone(&base) as Arc<dyn StoreView>, items, move |res| {
+            let _ = tx.send(res);
+        })
+        .expect("submit batch");
+    let out = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("recv")
+        .expect("batch out");
+    assert!(out.results[0].is_err());
+    assert!(out.results[1].is_ok());
+    base.apply_batch(&out.batch);
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"k_batch_bad"]).expect("bad absent"),
+        RespValue::BulkString(None)
+    );
+    assert_eq!(
+        engine_exec_mem(&engine, &base, "GET", &[b"k_batch_ok"]).expect("ok present"),
+        RespValue::BulkString(Some(Bytes::from_static(b"ok2")))
+    );
 }

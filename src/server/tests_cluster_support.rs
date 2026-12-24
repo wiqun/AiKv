@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::common::{AiKvConfig, ClusterPeerConfig};
+use crate::common::{AiKvConfig, ClusterPeerConfig, ScriptKeyValidation};
 use crate::protocol::{ParseLimits, ProtocolVersion, RespParser, RespValue, encode_bytes};
 use crate::server::AiKvServer;
 
@@ -99,6 +99,17 @@ pub(super) fn make_3node_specs(group_count: u16) -> Vec<NodeSpec> {
             }
         })
         .collect()
+}
+
+pub(super) fn make_3node_specs_with_validation(
+    group_count: u16,
+    validation: ScriptKeyValidation,
+) -> Vec<NodeSpec> {
+    let mut specs = make_3node_specs(group_count);
+    for spec in &mut specs {
+        spec.cfg.script.key_validation = validation;
+    }
+    specs
 }
 
 pub(super) async fn start_cluster(specs: &[NodeSpec]) -> Vec<AiKvServer> {

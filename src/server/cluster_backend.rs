@@ -15,6 +15,7 @@ use crate::server::cluster_cmd::dispatch_cluster_cmd;
 use crate::server::cluster_coalescer::ClusterWriteCoalescer;
 use crate::server::locks::LockManager;
 use crate::server::script_batch::{ScriptPipelineItem, execute_cluster_script_pipeline};
+use crate::server::script_coalescer::ClusterScriptCoalescer;
 use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, DataSnapshot, StoreView};
 
@@ -27,6 +28,7 @@ pub(crate) struct ClusterBackend {
     engine: Arc<CommandEngine>,
     locks: Arc<LockManager>,
     coalescer: ClusterWriteCoalescer,
+    script_coalescer: ClusterScriptCoalescer,
 }
 
 impl ClusterBackend {
@@ -35,18 +37,22 @@ impl ClusterBackend {
         io_pool: Arc<StorageWorkerPool>,
         engine: Arc<CommandEngine>,
         locks: Arc<LockManager>,
+        scripts: Arc<ScriptRuntime>,
     ) -> Self {
         let coalescer = ClusterWriteCoalescer::new(
             Arc::clone(&cluster),
             Arc::clone(&locks),
             Arc::clone(&engine),
         );
+        let script_coalescer =
+            ClusterScriptCoalescer::new(Arc::clone(&cluster), Arc::clone(&locks), scripts);
         Self {
             cluster,
             io_pool,
             engine,
             locks,
             coalescer,
+            script_coalescer,
         }
     }
 
@@ -419,6 +425,18 @@ impl ClusterBackend {
         } else {
             None
         };
+        if !read_only
+            && !asking
+            && !readonly_conn
+            && !keys.is_empty()
+            && let (Some(s), Some(gid)) = (slot, pre_gid)
+        {
+            let entry = scripts.resolve_script(cmd_name, head)?;
+            return self
+                .script_coalescer
+                .submit(gid, s, keys, argv, entry)
+                .await;
+        }
         // 集群脚本按 Redis Cluster 规范仅访问 KEYS 声明的键, 用 Key 级写锁代替整 Slot 排他锁以释放并发度
         let _guard = if read_only {
             None
