@@ -35,13 +35,23 @@ def render_markdown(payload: dict[str, Any]) -> str:
     if md := obs.get("metrics_delta"):
         lines.append(
             f"- **服务端 `/metrics` 差值**: CPU `{md.get('cpu_seconds_delta')}s`, "
-            f"RSS `{md.get('rss_mb_end')} MiB`, Commands `{md.get('commands_delta'):,}`, "
+            f"RSS `{md.get('rss_mb_end')} MiB`, cgroup `{_fmt(md.get('cgroup_mb_end'))} MiB`, "
+            f"Commands `{md.get('commands_delta'):,}`, "
             f"Flushes `{md.get('flushes_delta')}`, Compactions `{md.get('compactions_delta')}`, "
-            f"WriteStall `{md.get('write_stall_us_delta')} us`, CacheHit `{_fmt(md.get('block_cache_hit_rate'), '{:.2%}')}`"
+            f"WA `{_fmt(md.get('write_amplification'), '{:.2f}x')}`, "
+            f"WAL `{md.get('wal_written_bytes_delta', 0):,} B`, "
+            f"Compaction `{md.get('compaction_written_bytes_delta', 0):,} B`, "
+            f"WriteStall `{md.get('write_stall_us_delta')} us`, "
+            f"BlockCache `{_fmt(md.get('block_cache_hit_rate'), '{:.2%}')}`, "
+            f"HotCache `{_fmt(md.get('hot_cache_hit_rate'), '{:.2%}')}` "
+            f"(admission reject `{md.get('hot_cache_skipped_admission_delta', 0)}`), "
+            f"DurableBatch/Fail `{md.get('durable_flush_batches_delta', 0)}`/`{md.get('durable_flush_failures_delta', 0)}` "
+            f"Lag `{_fmt(md.get('durable_applied_lag_max_end'))}`"
         )
     elif info := obs.get("info_summary"):
         lines.append(
             f"- **服务端 `INFO` 摘要**: RSS `{info.get('rss_mb', '-')} MiB`, "
+            f"cgroup `{info.get('cgroup_mb', '-')} MiB`, "
             f"总命令数 `{info.get('total_commands_processed', '-')}`"
         )
 

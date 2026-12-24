@@ -139,7 +139,7 @@ impl RaftNetworkV2<ClusterTypeConfig> for GroupNetwork {
                     (expected_last, res)
                 }
             })
-            .buffered(16)
+            .buffered(64)
             .scan(false, |stopped, item| {
                 std::future::ready(advance_stream_ack(stopped, item))
             });

@@ -16,7 +16,7 @@ use crate::server::locks::LockManager;
 use crate::storage::{StorageBatch, TxOverlay};
 
 const MAX_DIRECT_GROUPS: usize = 64;
-const GROUP_LANES: usize = 64;
+const GROUP_LANES: usize = 512;
 const TOTAL_LANES: usize = MAX_DIRECT_GROUPS * GROUP_LANES;
 const MAX_COALESCE_OPS: usize = 128;
 const MAX_COALESCE_BYTES: usize = 512 * 1024;
@@ -325,14 +325,15 @@ impl ClusterWriteCoalescer {
             }
             return Ok(vec![Ok(resp)]);
         }
-        let mut batch_ov = TxOverlay::new(db.as_ref());
+        let mut batch_ov = TxOverlay::new_direct_indexed(db.as_ref());
         let mut replies = Vec::with_capacity(ops.len());
         for (meta, args) in &ops {
-            let mut cmd_ov = TxOverlay::new(&batch_ov);
-            let res = self.engine.execute_meta_in_overlay(&mut cmd_ov, meta, args);
-            let delta = cmd_ov.into_delta();
-            if res.is_ok() {
-                batch_ov.merge_delta(delta);
+            let len_before = batch_ov.op_len();
+            let res = self
+                .engine
+                .execute_meta_in_overlay(&mut batch_ov, meta, args);
+            if res.is_err() {
+                batch_ov.truncate_to(len_before);
             }
             replies.push(res);
         }
@@ -468,16 +469,17 @@ impl ClusterWriteCoalescer {
         valid: &[PendingGroupWrite],
     ) -> (Vec<Vec<Result<RespValue>>>, StorageBatch) {
         let db = self.cluster.data_db();
-        let mut batch_ov = TxOverlay::new(db.as_ref());
+        let mut batch_ov = TxOverlay::new_direct_indexed(db.as_ref());
         let mut all_replies = Vec::with_capacity(valid.len());
         for req in valid {
             let mut req_replies = Vec::with_capacity(req.ops.len());
             for (meta, args) in &req.ops {
-                let mut cmd_ov = TxOverlay::new(&batch_ov);
-                let res = self.engine.execute_meta_in_overlay(&mut cmd_ov, meta, args);
-                let delta = cmd_ov.into_delta();
-                if res.is_ok() {
-                    batch_ov.merge_delta(delta);
+                let len_before = batch_ov.op_len();
+                let res = self
+                    .engine
+                    .execute_meta_in_overlay(&mut batch_ov, meta, args);
+                if res.is_err() {
+                    batch_ov.truncate_to(len_before);
                 }
                 req_replies.push(res);
             }

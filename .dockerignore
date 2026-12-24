@@ -4,3 +4,4 @@
 target
 .cargo
 **/*.md
+!aidb-io/README.md

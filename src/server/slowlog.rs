@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
@@ -16,21 +17,27 @@ const SLOWLOG_MAX_ARGC: usize = 32;
 const SLOWLOG_MAX_ARG_BYTES: usize = 128;
 const SLOWLOG_DEFAULT_GET_COUNT: usize = 10;
 const MAX_ERROR_LOGS_PER_SEC: u64 = 20;
+const MAX_SLOWLOG_EMITS_PER_SEC: u64 = 200;
 const ERROR_MSG_MAX_BYTES: usize = 256;
 const SLOWLOG_IO_QUEUE_CAP: usize = 1024;
 
+enum SlowLogSinkMessage {
+    SlowLog(Arc<SlowLogEntry>),
+    ErrorLine(String),
+}
+
 struct AsyncStderrSink {
-    tx: Option<SyncSender<String>>,
+    tx: Option<SyncSender<SlowLogSinkMessage>>,
     handle: Option<JoinHandle<()>>,
     dropped: AtomicU64,
 }
 
 impl AsyncStderrSink {
-    fn start() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<String>(SLOWLOG_IO_QUEUE_CAP);
+    fn start(instance: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<SlowLogSinkMessage>(SLOWLOG_IO_QUEUE_CAP);
         let handle = thread::Builder::new()
             .name("aikv-slowlog".into())
-            .spawn(move || stderr_writer_loop(rx))
+            .spawn(move || stderr_writer_loop(rx, instance))
             .ok();
         Self {
             tx: handle.is_some().then_some(tx),
@@ -39,16 +46,21 @@ impl AsyncStderrSink {
         }
     }
 
-    fn try_emit(&self, line: String) {
+    fn try_emit(&self, message: SlowLogSinkMessage) -> bool {
         let Some(tx) = &self.tx else {
-            return;
+            return false;
         };
-        match tx.try_send(line) {
-            Ok(()) => {}
+        match tx.try_send(message) {
+            Ok(()) => true,
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
             }
         }
+    }
+
+    fn record_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -66,15 +78,34 @@ impl Drop for AsyncStderrSink {
     }
 }
 
-fn stderr_writer_loop(rx: mpsc::Receiver<String>) {
+fn stderr_writer_loop(rx: mpsc::Receiver<SlowLogSinkMessage>, instance: String) {
+    let mut batch = String::with_capacity(4096);
     while let Ok(first) = rx.recv() {
+        batch.clear();
+        write_sink_message(&mut batch, &instance, first);
+        while batch.len() < 64 * 1024 {
+            match rx.try_recv() {
+                Ok(next) => write_sink_message(&mut batch, &instance, next),
+                Err(_) => break,
+            }
+        }
         let stderr = std::io::stderr();
         let mut writer = BufWriter::new(stderr.lock());
-        let _ = writeln!(writer, "{first}");
-        while let Ok(next) = rx.try_recv() {
-            let _ = writeln!(writer, "{next}");
-        }
+        let _ = writer.write_all(batch.as_bytes());
         let _ = writer.flush();
+    }
+}
+
+fn write_sink_message(out: &mut String, instance: &str, message: SlowLogSinkMessage) {
+    match message {
+        SlowLogSinkMessage::SlowLog(entry) => {
+            entry.write_json_line(instance, out);
+            out.push('\n');
+        }
+        SlowLogSinkMessage::ErrorLine(line) => {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
 }
 
@@ -108,28 +139,67 @@ impl SlowLogEntry {
         ]))
     }
 
-    /// 序列化为单行结构化 JSON, 供外部日志采集器消费.
+    /// 序列化为单行结构化 JSON, 供测试与外部日志采集器消费.
+    #[cfg(test)]
     pub(crate) fn to_json_line(&self, instance: &str) -> String {
-        let argv: Vec<String> = self
-            .argv
-            .iter()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .collect();
-        let cmd = argv.first().cloned().unwrap_or_default();
-        serde_json::json!({
-            "event": "aikv_slowlog",
-            "instance": instance,
-            "id": self.id,
-            "timestamp": self.timestamp_secs,
-            "duration_us": self.duration_us,
-            "cmd": cmd,
-            "argc": argv.len(),
-            "argv": argv,
-            "client_addr": self.client_addr,
-            "client_name": self.client_name,
-        })
-        .to_string()
+        let mut out = String::with_capacity(256);
+        self.write_json_line(instance, &mut out);
+        out
     }
+
+    fn write_json_line(&self, instance: &str, out: &mut String) {
+        use std::fmt::Write as _;
+        out.push_str("{\"event\":\"aikv_slowlog\",\"instance\":");
+        push_json_str(out, instance);
+        out.push_str(",\"id\":");
+        let _ = write!(out, "{}", self.id);
+        out.push_str(",\"timestamp\":");
+        let _ = write!(out, "{}", self.timestamp_secs);
+        out.push_str(",\"duration_us\":");
+        let _ = write!(out, "{}", self.duration_us);
+        out.push_str(",\"cmd\":");
+        let cmd = self.argv.first().map_or(&[][..], Bytes::as_ref);
+        push_json_bytes(out, cmd);
+        out.push_str(",\"argc\":");
+        let _ = write!(out, "{}", self.argv.len());
+        out.push_str(",\"argv\":[");
+        for (idx, arg) in self.argv.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_json_bytes(out, arg);
+        }
+        out.push_str("],\"client_addr\":");
+        push_json_str(out, &self.client_addr);
+        out.push_str(",\"client_name\":");
+        push_json_str(out, &self.client_name);
+        out.push('}');
+    }
+}
+
+fn push_json_bytes(out: &mut String, raw: &[u8]) {
+    push_json_str(out, &String::from_utf8_lossy(raw));
+}
+
+fn push_json_str(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// 并发安全的慢日志环形缓冲区 (`SlowLog`).
@@ -139,7 +209,8 @@ pub(crate) struct SlowLog {
     max_len: AtomicUsize,
     next_id: AtomicU64,
     error_sample_state: AtomicU64,
-    entries: Mutex<VecDeque<SlowLogEntry>>,
+    slowlog_emit_state: AtomicU64,
+    entries: Mutex<VecDeque<Arc<SlowLogEntry>>>,
     sink: AsyncStderrSink,
 }
 
@@ -149,14 +220,17 @@ impl SlowLog {
         max_len: usize,
         instance: impl Into<String>,
     ) -> Self {
+        let instance: String = instance.into();
+        let sink = AsyncStderrSink::start(instance.clone());
         Self {
-            instance: instance.into(),
+            instance,
             slower_than_us: AtomicI64::new(slower_than_us),
             max_len: AtomicUsize::new(max_len),
             next_id: AtomicU64::new(0),
             error_sample_state: AtomicU64::new(0),
+            slowlog_emit_state: AtomicU64::new(0),
             entries: Mutex::new(VecDeque::with_capacity(max_len.min(256))),
-            sink: AsyncStderrSink::start(),
+            sink,
         }
     }
 
@@ -187,7 +261,7 @@ impl SlowLog {
     /// 仅当耗时达到阈值且队列容量大于 0 时才拷贝参数并写入.
     pub(crate) fn maybe_record(
         &self,
-        cmd: &str,
+        cmd: &'static str,
         args: &[Bytes],
         duration_us: u64,
         client_addr: &str,
@@ -201,23 +275,29 @@ impl SlowLog {
         if max_len == 0 {
             return;
         }
-        let entry = SlowLogEntry {
+        let timestamp_secs = unix_now_secs();
+        let entry = Arc::new(SlowLogEntry {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
-            timestamp_secs: unix_now_secs(),
+            timestamp_secs,
             duration_us,
             argv: format_argv(cmd, args),
             client_addr: client_addr.to_owned(),
             client_name: client_name.unwrap_or("").to_owned(),
-        };
-        let line = entry.to_json_line(&self.instance);
+        });
         {
             let mut guard = self.entries.lock();
-            guard.push_front(entry);
+            guard.push_front(Arc::clone(&entry));
             while guard.len() > max_len {
                 guard.pop_back();
             }
         }
-        self.sink.try_emit(line);
+        if self.try_acquire_slowlog_emit(timestamp_secs) {
+            if !self.sink.try_emit(SlowLogSinkMessage::SlowLog(entry)) {
+                self.sink.record_drop();
+            }
+        } else {
+            self.sink.record_drop();
+        }
     }
 
     pub(crate) fn get(&self, count: Option<usize>) -> Vec<SlowLogEntry> {
@@ -226,7 +306,7 @@ impl SlowLog {
             return Vec::new();
         }
         let guard = self.entries.lock();
-        guard.iter().take(limit).cloned().collect()
+        guard.iter().take(limit).map(|e| (**e).clone()).collect()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -235,6 +315,30 @@ impl SlowLog {
 
     pub(crate) fn reset(&self) {
         self.entries.lock().clear();
+    }
+
+    fn try_acquire_slowlog_emit(&self, now_sec: u64) -> bool {
+        let mut cur = self.slowlog_emit_state.load(Ordering::Relaxed);
+        loop {
+            let cur_sec = cur >> 16;
+            let cur_cnt = cur & 0xFFFF;
+            let next = if cur_sec != now_sec {
+                (now_sec << 16) | 1
+            } else if cur_cnt >= MAX_SLOWLOG_EMITS_PER_SEC {
+                return false;
+            } else {
+                (now_sec << 16) | (cur_cnt + 1)
+            };
+            match self.slowlog_emit_state.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     pub(crate) fn try_acquire_error_sample(&self, now_sec: u64) -> bool {
@@ -295,7 +399,7 @@ impl SlowLog {
             return;
         }
         let line = self.format_error_json_line(now_sec, kind, cmd, error_msg, client_addr);
-        self.sink.try_emit(line);
+        let _ = self.sink.try_emit(SlowLogSinkMessage::ErrorLine(line));
     }
 }
 
@@ -316,15 +420,21 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn format_argv(cmd: &str, args: &[Bytes]) -> Vec<Bytes> {
+fn format_argv(cmd: &'static str, args: &[Bytes]) -> Vec<Bytes> {
     let total_argc = 1 + args.len();
     let keep_args = args.len().min(SLOWLOG_MAX_ARGC.saturating_sub(1));
     let has_more_args = total_argc > SLOWLOG_MAX_ARGC;
     let cap = 1 + keep_args + usize::from(has_more_args);
     let mut out = Vec::with_capacity(cap);
-    out.push(truncate_arg(cmd.as_bytes()));
+    let cmd_bytes = if cmd.len() <= SLOWLOG_MAX_ARG_BYTES {
+        Bytes::from_static(cmd.as_bytes())
+    } else {
+        let raw = Bytes::copy_from_slice(cmd.as_bytes());
+        truncate_arg_bytes(&raw)
+    };
+    out.push(cmd_bytes);
     for arg in args.iter().take(keep_args) {
-        out.push(truncate_arg(arg));
+        out.push(truncate_arg_bytes(arg));
     }
     if has_more_args {
         let omitted = total_argc - SLOWLOG_MAX_ARGC;
@@ -333,9 +443,9 @@ fn format_argv(cmd: &str, args: &[Bytes]) -> Vec<Bytes> {
     out
 }
 
-fn truncate_arg(raw: &[u8]) -> Bytes {
+fn truncate_arg_bytes(raw: &Bytes) -> Bytes {
     if raw.len() <= SLOWLOG_MAX_ARG_BYTES {
-        return Bytes::copy_from_slice(raw);
+        return raw.clone();
     }
     let omitted = raw.len() - SLOWLOG_MAX_ARG_BYTES;
     let suffix = format!("... ({omitted} more bytes)");

@@ -94,6 +94,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `slowlog_log_slower_than` | `i64` | `5_000` | 微秒阈值 (`< 0` 禁用, `0` 全量记录; 支持 `CONFIG SET`) |
 | `slowlog_max_len` | `usize` | `2048` | 环形队列最大条数 (`0` 不保留; 支持 `CONFIG SET`) |
 | `dbsize_cache_ttl_ms` | `u64` | `10_000` | `DBSIZE` 缓存冷却毫秒 (`0` 表示每次同步全扫) |
+| `metrics_bind` | `Option<String>` | `None` | 可选只读 HTTP `/metrics` 与 `/healthz` 监听地址 (`None` 关闭) |
 
 ### `StorageConfig`
 
@@ -109,6 +110,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `compression` | `CompressionType` | `Lz4` | `Zstd` 仅在启用 `zstd` feature 时允许 |
 | `periodic_compaction_secs` | `u64` | `86_400` | `0` 表示禁用周期压实 |
 | `tombstone_grace_secs` | `u64` | `300` | `>= 0` (`Subkey` 过期宽限期秒数) |
+| `hot_cache_bytes` | `usize` | `0` | 存储语义层有界热点缓存总字节上限 (`0` 禁用) |
+| `hot_cache_max_entry_bytes` | `usize` | `4096` | 单条热缓存条目最大键值字节数; `hot_cache_bytes > 0` 时须 `>= 64` |
+| `io_backend` | `IoBackend` | `Posix` | `posix`/`direct`/`io_uring`; 仅 `direct`/`io_uring` 对 `.sst` 只读句柄启用 Direct I/O |
+| `io_queue_depth` | `usize` | `32` | `1..=4096` (`io_uring` 队列深度与单批提交上限) |
+| `io_alignment_bytes` | `usize` | `0` | `0` 表示按 `STATX_DIOALIGN` 自动探测; 非零须为 `512..=65536` 的 2 的幂 |
 
 ### `ScriptConfig` 与 `ClusterConfig`
 
@@ -137,6 +143,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::raft_log_coalesce_ms` | `u64` | `0` | `<= 100` (`RaftLogDB` 追加合批窗口毫秒, `0` 表示不等待, 收到即刻排空队列已有跨组条目并刷盘) |
 | `ClusterConfig::raft_log_coalesce_us` | `u64` | `0` | `<= 100_000` (`RaftLogDB` 微秒合批窗口, 非 `0` 时优先于 `raft_log_coalesce_ms`) |
 | `ClusterConfig::raft_sync_log` | `bool` | `true` | - (普通 `Append` 写入是否调用 `sync_data`; 投票与裁剪屏障始终强制刷盘) |
+| `ClusterConfig::disable_data_wal` | `bool` | `false` | 实验开关: 集群模式关闭 `DataDB` 本地 WAL 并由 `DurableApplyBarrier` 后台协调器推进持久化水位与延迟日志回收 (`false` 回退本地 WAL, 默认关闭) |
 | `ClusterConfig::consensus_threads` | `usize` | `0` | `0` 表示按可用 CPU 核数自动伸缩到 `2..=8` 驱动 `ConsensusRuntime` |
 | `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |
 | `ClusterConfig::replication_factor` | `u16` | `3` | `>= 1` (每个 `DataGroup` 目标副本数) |

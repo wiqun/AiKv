@@ -6,6 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 
 use crate::common::Result;
 use crate::storage::batch::{CfKind, StorageBatch, StorageOp};
@@ -100,6 +101,10 @@ impl OverlayBase<'_> {
 enum OverlayStorage {
     Map([BTreeMap<Vec<u8>, OverlayEntry>; 3]),
     Direct(StorageBatch),
+    DirectIndexed {
+        batch: StorageBatch,
+        index: [FxHashMap<Vec<u8>, usize>; 3],
+    },
 }
 
 type UndoLog = Vec<(CfKind, Vec<u8>, Option<OverlayEntry>)>;
@@ -125,6 +130,44 @@ impl<'a> TxOverlay<'a> {
             base: OverlayBase::Borrowed(base),
             storage: OverlayStorage::Direct(StorageBatch::new()),
             undo: None,
+        }
+    }
+
+    /// 构造带轻量索引的直写覆盖层: 写操作直接追加 `StorageBatch`, 同时维护键到最新操作下标的索引,
+    /// 使同批后续命令可读到自己之前的写入而不必复制整份 `BTreeMap` 覆盖层.
+    pub fn new_direct_indexed(base: &'a dyn StoreView) -> Self {
+        Self {
+            base: OverlayBase::Borrowed(base),
+            storage: OverlayStorage::DirectIndexed {
+                batch: StorageBatch::new(),
+                index: std::array::from_fn(|_| FxHashMap::default()),
+            },
+            undo: None,
+        }
+    }
+
+    /// 当前已累积的写入操作数 (仅直写模式精确统计; `Map` 模式按去重键数近似).
+    pub fn op_len(&self) -> usize {
+        match &self.storage {
+            OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => {
+                batch.len()
+            }
+            OverlayStorage::Map(cfs) => cfs.iter().map(BTreeMap::len).sum(),
+        }
+    }
+
+    /// 截断到此前记录的操作数, 并重建直写索引 (用于批内单条命令报错回滚).
+    pub fn truncate_to(&mut self, len: usize) {
+        if let OverlayStorage::DirectIndexed { batch, index } = &mut self.storage {
+            batch.truncate(len);
+            for map in index.iter_mut() {
+                map.clear();
+            }
+            for (idx, op) in batch.ops().iter().enumerate() {
+                if let StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key } = op {
+                    index[*cf as usize].insert(key.clone(), idx);
+                }
+            }
         }
     }
 
@@ -167,6 +210,12 @@ impl<'a> TxOverlay<'a> {
             OverlayStorage::Direct(batch) => {
                 batch.push(StorageOp::Put { cf, key, value });
             }
+            OverlayStorage::DirectIndexed { batch, index } => {
+                let idx = batch.len();
+                let key_idx = key.clone();
+                batch.push(StorageOp::Put { cf, key, value });
+                index[cf as usize].insert(key_idx, idx);
+            }
         }
     }
 
@@ -183,13 +232,21 @@ impl<'a> TxOverlay<'a> {
             OverlayStorage::Direct(batch) => {
                 batch.push(StorageOp::Delete { cf, key });
             }
+            OverlayStorage::DirectIndexed { batch, index } => {
+                let idx = batch.len();
+                let key_idx = key.clone();
+                batch.push(StorageOp::Delete { cf, key });
+                index[cf as usize].insert(key_idx, idx);
+            }
         }
     }
 
     pub fn is_empty(&self) -> bool {
         match &self.storage {
             OverlayStorage::Map(cfs) => cfs.iter().all(BTreeMap::is_empty),
-            OverlayStorage::Direct(batch) => batch.is_empty(),
+            OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => {
+                batch.is_empty()
+            }
         }
     }
 
@@ -197,7 +254,7 @@ impl<'a> TxOverlay<'a> {
     pub fn into_delta(self) -> OverlayDelta {
         match self.storage {
             OverlayStorage::Map(cfs) => OverlayDelta { cfs },
-            OverlayStorage::Direct(batch) => {
+            OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => {
                 let mut cfs = [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()];
                 for op in batch.into_ops() {
                     match op {
@@ -226,7 +283,7 @@ impl<'a> TxOverlay<'a> {
 
     pub fn into_batch(self) -> StorageBatch {
         match self.storage {
-            OverlayStorage::Direct(batch) => batch,
+            OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => batch,
             OverlayStorage::Map(cfs) => {
                 let mut batch = StorageBatch::new();
                 for (idx, map) in cfs.into_iter().enumerate() {
@@ -259,20 +316,53 @@ impl<'a> TxOverlay<'a> {
         visitor: ScanVisitor<'_>,
     ) -> Result<()> {
         let base = self.base.as_view();
-        let OverlayStorage::Map(cfs) = &self.storage else {
-            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
-        };
-        let map = &cfs[cf as usize];
-        if map.is_empty() {
-            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+        match &self.storage {
+            OverlayStorage::Direct(_) => {
+                scan_base(base, cf, start, end, reverse, fill_cache, visitor)
+            }
+            OverlayStorage::Map(cfs) => {
+                let map = &cfs[cf as usize];
+                if map.is_empty() {
+                    return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+                }
+                let ov_items: Vec<(&[u8], &OverlayEntry)> =
+                    collect_overlay_range(map, start, end, reverse);
+                if ov_items.is_empty() {
+                    return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+                }
+                merge_scan_with_overlay(
+                    base, cf, start, end, reverse, fill_cache, &ov_items, visitor,
+                )
+            }
+            OverlayStorage::DirectIndexed { batch, index } => {
+                let map = &index[cf as usize];
+                if map.is_empty() {
+                    return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+                }
+                if end.is_some_and(|e| e <= start) {
+                    return Ok(());
+                }
+                let end_bound = end.map_or(Bound::Unbounded, Bound::Excluded);
+                let mut ov_items: Vec<(&[u8], &StorageOp)> = map
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.as_slice() >= start
+                            && !matches!(end_bound, Bound::Excluded(e) if k.as_slice() >= e)
+                    })
+                    .map(|(k, &idx)| (k.as_slice(), &batch.ops()[idx]))
+                    .collect();
+                if ov_items.is_empty() {
+                    return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
+                }
+                ov_items.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                if reverse {
+                    ov_items.reverse();
+                }
+                merge_direct_scan_with_overlay(
+                    base, cf, start, end, reverse, fill_cache, &ov_items, visitor,
+                )
+            }
         }
-        let ov_items: Vec<(&[u8], &OverlayEntry)> = collect_overlay_range(map, start, end, reverse);
-        if ov_items.is_empty() {
-            return scan_base(base, cf, start, end, reverse, fill_cache, visitor);
-        }
-        merge_scan_with_overlay(
-            base, cf, start, end, reverse, fill_cache, &ov_items, visitor,
-        )
     }
 }
 
@@ -304,21 +394,38 @@ impl TxOverlay<'static> {
 
 impl StoreView for TxOverlay<'_> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
-        if let OverlayStorage::Map(cfs) = &self.storage
-            && let Some(entry) = cfs[cf as usize].get(key)
-        {
-            return match entry {
-                OverlayEntry::Put(v) => Ok(Some(Bytes::copy_from_slice(v))),
-                OverlayEntry::Delete => Ok(None),
-            };
+        match &self.storage {
+            OverlayStorage::Map(cfs) => {
+                if let Some(entry) = cfs[cf as usize].get(key) {
+                    return match entry {
+                        OverlayEntry::Put(v) => Ok(Some(Bytes::copy_from_slice(v))),
+                        OverlayEntry::Delete => Ok(None),
+                    };
+                }
+            }
+            OverlayStorage::DirectIndexed { batch, index } => {
+                if let Some(&idx) = index[cf as usize].get(key) {
+                    match &batch.ops()[idx] {
+                        StorageOp::Put { value, .. } => {
+                            return Ok(Some(Bytes::copy_from_slice(value)));
+                        }
+                        StorageOp::Delete { .. } => return Ok(None),
+                        StorageOp::DeleteRange { .. } => {}
+                    }
+                }
+            }
+            OverlayStorage::Direct(_) => {}
         }
         self.base.as_view().get_pinned(cf, key)
     }
 
     fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
-        if let OverlayStorage::Map(cfs) = &self.storage
-            && !cfs[cf as usize].is_empty()
-        {
+        let has_overlay = match &self.storage {
+            OverlayStorage::Map(cfs) => !cfs[cf as usize].is_empty(),
+            OverlayStorage::DirectIndexed { index, .. } => !index[cf as usize].is_empty(),
+            OverlayStorage::Direct(_) => false,
+        };
+        if has_overlay {
             let mut out = Vec::with_capacity(keys.len());
             for key in keys {
                 out.push(self.get_pinned(cf, key)?);
@@ -405,6 +512,57 @@ fn merge_scan_with_overlay(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn merge_direct_scan_with_overlay(
+    base: &dyn StoreView,
+    cf: CfKind,
+    start: &[u8],
+    end: Option<&[u8]>,
+    reverse: bool,
+    fill_cache: bool,
+    ov_items: &[(&[u8], &StorageOp)],
+    visitor: ScanVisitor<'_>,
+) -> Result<()> {
+    let mut ov_idx = 0usize;
+    let mut stopped = false;
+    scan_base(base, cf, start, end, reverse, fill_cache, &mut |bk, bv| {
+        while ov_idx < ov_items.len() {
+            let (ok, op) = ov_items[ov_idx];
+            let ord = if reverse {
+                ok.cmp(bk).reverse()
+            } else {
+                ok.cmp(bk)
+            };
+            if ord == Ordering::Greater {
+                break;
+            }
+            ov_idx += 1;
+            if let StorageOp::Put { value, .. } = op
+                && !visitor(ok, value)?
+            {
+                stopped = true;
+                return Ok(false);
+            }
+            if ord == Ordering::Equal {
+                return Ok(true);
+            }
+        }
+        let cont = visitor(bk, bv)?;
+        stopped = !cont;
+        Ok(cont)
+    })?;
+    if !stopped {
+        for &(ok, op) in &ov_items[ov_idx..] {
+            if let StorageOp::Put { value, .. } = op
+                && !visitor(ok, value)?
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn step_overlay(
     ov_items: &[(&[u8], &OverlayEntry)],
     ov_idx: &mut usize,
@@ -438,222 +596,5 @@ fn step_overlay(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::collections::BTreeMap;
-
-    use parking_lot::RwLock;
-
-    use super::*;
-    use crate::storage::batch::StorageOp;
-
-    #[derive(Default)]
-    pub(crate) struct MemStoreView {
-        cfs: [RwLock<BTreeMap<Vec<u8>, Vec<u8>>>; 3],
-    }
-
-    impl MemStoreView {
-        pub(crate) fn insert(&self, cf: CfKind, key: &[u8], val: &[u8]) {
-            self.cfs[cf as usize]
-                .write()
-                .insert(key.to_vec(), val.to_vec());
-        }
-
-        pub(crate) fn apply_batch(&self, batch: &crate::storage::batch::StorageBatch) {
-            for op in batch.ops() {
-                match op {
-                    StorageOp::Put { cf, key, value } => {
-                        self.cfs[*cf as usize]
-                            .write()
-                            .insert(key.clone(), value.clone());
-                    }
-                    StorageOp::Delete { cf, key } => {
-                        self.cfs[*cf as usize].write().remove(key);
-                    }
-                    StorageOp::DeleteRange { cf, start, end } => {
-                        self.cfs[*cf as usize].write().retain(|k, _| {
-                            k.as_slice() < start.as_slice() || k.as_slice() >= end.as_slice()
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    impl StoreView for MemStoreView {
-        fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
-            Ok(self.cfs[cf as usize]
-                .read()
-                .get(key)
-                .cloned()
-                .map(Bytes::from))
-        }
-
-        fn scan_range(
-            &self,
-            cf: CfKind,
-            start: &[u8],
-            end: Option<&[u8]>,
-            reverse: bool,
-            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
-        ) -> Result<()> {
-            let guard = self.cfs[cf as usize].read();
-            let items: Vec<(Vec<u8>, Vec<u8>)> = guard
-                .iter()
-                .filter(|(k, _)| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)>> = if reverse {
-                Box::new(items.into_iter().rev())
-            } else {
-                Box::new(items.into_iter())
-            };
-            for (k, v) in iter {
-                if !visitor(&k, &v)? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-
-        fn scan_range_uncached(
-            &self,
-            cf: CfKind,
-            start: &[u8],
-            end: Option<&[u8]>,
-            reverse: bool,
-            visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
-        ) -> Result<()> {
-            self.scan_range(cf, start, end, reverse, visitor)
-        }
-    }
-
-    #[test]
-    fn tx_overlay_read_scan_merge_and_drop_rollback() {
-        let base = MemStoreView::default();
-        base.insert(CfKind::Meta, b"k1", b"v1");
-        base.insert(CfKind::Meta, b"k2", b"v2");
-        base.insert(CfKind::Meta, b"k4", b"v4");
-
-        let mut overlay = TxOverlay::new(&base);
-        assert_eq!(
-            overlay.get_pinned(CfKind::Meta, b"k1").expect("k1"),
-            Some(Bytes::from_static(b"v1"))
-        );
-
-        overlay.put(CfKind::Meta, b"k2".to_vec(), b"v2_new".to_vec());
-        overlay.put(CfKind::Meta, b"k3".to_vec(), b"v3".to_vec());
-        overlay.delete(CfKind::Meta, b"k1".to_vec());
-        assert_eq!(overlay.get_pinned(CfKind::Meta, b"k1").expect("del"), None);
-        assert_eq!(
-            overlay.get_pinned(CfKind::Meta, b"k2").expect("mod"),
-            Some(Bytes::from_static(b"v2_new"))
-        );
-
-        let mut fwd = Vec::new();
-        overlay
-            .scan_range(CfKind::Meta, b"k1", Some(b"k5"), false, &mut |k, v| {
-                fwd.push((k.to_vec(), v.to_vec()));
-                Ok(true)
-            })
-            .expect("fwd");
-        assert_eq!(
-            fwd,
-            vec![
-                (b"k2".to_vec(), b"v2_new".to_vec()),
-                (b"k3".to_vec(), b"v3".to_vec()),
-                (b"k4".to_vec(), b"v4".to_vec()),
-            ]
-        );
-
-        let mut rev = Vec::new();
-        overlay
-            .scan_range(CfKind::Meta, b"k1", Some(b"k5"), true, &mut |k, v| {
-                rev.push((k.to_vec(), v.to_vec()));
-                Ok(rev.len() < 2)
-            })
-            .expect("rev");
-        assert_eq!(
-            rev,
-            vec![
-                (b"k4".to_vec(), b"v4".to_vec()),
-                (b"k3".to_vec(), b"v3".to_vec()),
-            ]
-        );
-
-        overlay.put(CfKind::Meta, b"k3".to_vec(), b"v3_final".to_vec());
-        let batch = overlay.into_batch();
-        assert_eq!(batch.len(), 3);
-        assert!(matches!(batch.ops()[0], StorageOp::Delete { .. }));
-        assert_eq!(
-            base.get_pinned(CfKind::Meta, b"k1").expect("base"),
-            Some(Bytes::from_static(b"v1"))
-        );
-    }
-
-    #[test]
-    fn tx_overlay_delta_merge_and_drop_isolation() {
-        let base = MemStoreView::default();
-        base.insert(CfKind::Meta, b"k1", b"v1");
-        let mut batch_ov = TxOverlay::new(&base);
-
-        // 第一条命令成功并合入
-        let mut cmd1 = TxOverlay::new(&batch_ov);
-        cmd1.put(CfKind::Meta, b"k1".to_vec(), b"v1_next".to_vec());
-        cmd1.put(CfKind::Subkey, b"s1".to_vec(), b"sv1".to_vec());
-        let d1 = cmd1.into_delta();
-        batch_ov.merge_delta(d1);
-
-        // 第二条命令读取到前一条的修改, 但随后丢弃 delta 模拟报错回滚
-        let mut cmd2 = TxOverlay::new(&batch_ov);
-        assert_eq!(
-            cmd2.get_pinned(CfKind::Meta, b"k1").expect("read1"),
-            Some(Bytes::from_static(b"v1_next"))
-        );
-        cmd2.put(CfKind::Meta, b"k1".to_vec(), b"bad".to_vec());
-        let d2 = cmd2.into_delta();
-        drop(d2);
-
-        assert_eq!(
-            batch_ov.get_pinned(CfKind::Meta, b"k1").expect("still1"),
-            Some(Bytes::from_static(b"v1_next"))
-        );
-        let batch = batch_ov.into_batch();
-        assert_eq!(batch.len(), 2);
-    }
-
-    #[test]
-    fn tx_overlay_savepoint_commit_and_rollback() {
-        let base = MemStoreView::default();
-        base.insert(CfKind::Meta, b"k3", b"v3_base");
-        let mut ov = TxOverlay::new(&base);
-
-        // 先写入 k1 并提交保存点
-        ov.begin_savepoint();
-        ov.put(CfKind::Meta, b"k1".to_vec(), b"v1".to_vec());
-        ov.commit_savepoint();
-
-        // 开启新保存点: 覆写 k1, 新增 k2, 删除 k3, 再整组回滚
-        ov.begin_savepoint();
-        ov.put(CfKind::Meta, b"k1".to_vec(), b"v1_bad".to_vec());
-        ov.put(CfKind::Meta, b"k2".to_vec(), b"v2_bad".to_vec());
-        ov.delete(CfKind::Meta, b"k3".to_vec());
-        assert_eq!(
-            ov.get_pinned(CfKind::Meta, b"k1").expect("in-sp k1"),
-            Some(Bytes::from_static(b"v1_bad"))
-        );
-        assert_eq!(ov.get_pinned(CfKind::Meta, b"k3").expect("in-sp k3"), None);
-
-        ov.rollback_savepoint();
-        assert_eq!(
-            ov.get_pinned(CfKind::Meta, b"k1").expect("after k1"),
-            Some(Bytes::from_static(b"v1"))
-        );
-        assert_eq!(ov.get_pinned(CfKind::Meta, b"k2").expect("after k2"), None);
-        assert_eq!(
-            ov.get_pinned(CfKind::Meta, b"k3").expect("after k3"),
-            Some(Bytes::from_static(b"v3_base"))
-        );
-        let batch = ov.into_batch();
-        assert_eq!(batch.len(), 1);
-    }
-}
+#[path = "view_tests.rs"]
+pub(crate) mod tests;

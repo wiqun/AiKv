@@ -12,7 +12,8 @@ pub(crate) use command::{
     extract_keys, lookup_bytes,
 };
 pub use config::{
-    AiKvConfig, ClusterConfig, ClusterPeerConfig, ScriptConfig, ServerConfig, StorageConfig,
+    AiKvConfig, ClusterConfig, ClusterPeerConfig, IoBackend, ScriptConfig, ServerConfig,
+    StorageConfig,
 };
 pub(crate) use config::{
     CHUNKED_STRING_SEGMENT_BYTES, COLLECTION_KEY_FORBIDDEN_BYTE, DEFAULT_DB_INDEX,

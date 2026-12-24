@@ -2,7 +2,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::codec::{MetaValue, SubkeyTag, encode_meta_key, encode_subkey};
-use crate::common::AiKvConfig;
+use crate::common::{AiKvConfig, IoBackend};
 use crate::storage::batch::StorageOp;
 
 #[test]
@@ -70,6 +70,247 @@ fn data_db_three_cf_batch_snapshot_reopen_and_cache() {
         Some(Bytes::from_static(b"fv1"))
     );
     assert!(db2.block_cache_stats().lookups > 0);
+}
+
+#[test]
+fn data_db_wal_disabled_mode_skips_local_wal_and_requires_explicit_flush() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = AiKvConfig::for_testing().storage;
+    {
+        let db = DataDB::open_with_wal_mode(dir.path(), &cfg, true).expect("open");
+        assert!(db.wal_disabled());
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: encode_meta_key(b"{nowal}:k1"),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"v1".to_vec(),
+            }
+            .encode(),
+        });
+        batch.push(StorageOp::Put {
+            cf: CfKind::Subkey,
+            key: encode_subkey(b"{nowal}:k1", 1, SubkeyTag::Hash, b"f1"),
+            value: b"fv1".to_vec(),
+        });
+        batch.push(StorageOp::Put {
+            cf: CfKind::RaftMeta,
+            key: b"marker".to_vec(),
+            value: b"9".to_vec(),
+        });
+        db.apply_batch(&batch, false).expect("apply");
+        assert_eq!(
+            db.statistics_snapshot().wal_written_bytes,
+            0,
+            "cluster no-WAL DataDB must not append local WAL"
+        );
+        assert_eq!(
+            db.raw_db().storage_metrics().total_wal_bytes,
+            0,
+            "no-WAL DataDB must not expose live WAL bytes"
+        );
+        db.flush_data_cfs().expect("flush data cfs");
+    }
+    {
+        let reopened = DataDB::open_with_wal_mode(dir.path(), &cfg, true).expect("reopen data");
+        assert!(
+            reopened
+                .get_pinned(CfKind::Meta, &encode_meta_key(b"{nowal}:k1"))
+                .expect("meta")
+                .is_some()
+        );
+        assert!(
+            reopened
+                .get_pinned(
+                    CfKind::Subkey,
+                    &encode_subkey(b"{nowal}:k1", 1, SubkeyTag::Hash, b"f1")
+                )
+                .expect("sub")
+                .is_some()
+        );
+        assert_eq!(
+            reopened
+                .get_pinned(CfKind::RaftMeta, b"marker")
+                .expect("marker before flush"),
+            None
+        );
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::RaftMeta,
+            key: b"marker".to_vec(),
+            value: b"9".to_vec(),
+        });
+        reopened.apply_batch(&batch, false).expect("apply marker");
+        reopened.flush_raft_meta_cf().expect("flush raft meta");
+    }
+    let reopened = DataDB::open_with_wal_mode(dir.path(), &cfg, true).expect("reopen2");
+    assert_eq!(
+        reopened
+            .get_pinned(CfKind::RaftMeta, b"marker")
+            .expect("marker"),
+        Some(Bytes::from_static(b"9"))
+    );
+}
+
+#[test]
+fn data_db_hot_cache_read_through_precise_invalidation_multi_get_and_snapshot_bypass() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut cfg = AiKvConfig::for_testing().storage;
+    cfg.hot_cache_bytes = 64 * 1024;
+    cfg.hot_cache_max_entry_bytes = 4096;
+    let db = DataDB::open(dir.path(), &cfg).expect("open");
+    assert!(db.hot_cache_enabled());
+    let meta_key = encode_meta_key(b"{hotcache}:k1");
+    let meta_val = |v: &[u8]| {
+        MetaValue::InlineString {
+            expire_ms: 0,
+            data: v.to_vec(),
+        }
+        .encode()
+    };
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: meta_key.clone(),
+        value: meta_val(b"v1"),
+    });
+    db.apply_batch(&batch, false).expect("apply v1");
+
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("get miss"),
+        Some(Bytes::from(meta_val(b"v1")))
+    );
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("second miss"),
+        Some(Bytes::from(meta_val(b"v1")))
+    );
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("get hit"),
+        Some(Bytes::from(meta_val(b"v1")))
+    );
+    let stats = db.hot_cache_stats();
+    assert!(stats.enabled);
+    assert!(stats.hits >= 1 && stats.misses >= 1 && stats.entries >= 1);
+
+    // 本地提交后精确失效, 读到新值
+    let mut update = StorageBatch::new();
+    update.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: meta_key.clone(),
+        value: meta_val(b"v2"),
+    });
+    db.apply_batch(&update, false).expect("apply v2");
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("get v2"),
+        Some(Bytes::from(meta_val(b"v2")))
+    );
+    assert!(db.hot_cache_stats().invalidations >= 1);
+
+    // apply_batch_owned 路径同样失效
+    let mut update_owned = StorageBatch::new();
+    update_owned.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: meta_key.clone(),
+        value: meta_val(b"v3"),
+    });
+    db.apply_batch_owned(update_owned, false).expect("v3");
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("get v3"),
+        Some(Bytes::from(meta_val(b"v3")))
+    );
+
+    // multi_get 混合命中与未命中保持顺序
+    let k2 = encode_meta_key(b"{hotcache}:k2");
+    let mut batch2 = StorageBatch::new();
+    batch2.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k2.clone(),
+        value: meta_val(b"other"),
+    });
+    db.apply_batch(&batch2, false).expect("apply k2");
+    assert!(
+        db.get_pinned(CfKind::Meta, &meta_key)
+            .expect("refresh hot entry")
+            .is_some()
+    );
+    let got = db
+        .multi_get_pinned(CfKind::Meta, &[&meta_key, &k2, b"{hotcache}:missing"])
+        .expect("multi get");
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[0], Some(Bytes::from(meta_val(b"v3"))));
+    assert_eq!(got[1], Some(Bytes::from(meta_val(b"other"))));
+    assert_eq!(got[2], None);
+
+    // 快照读绕过实时缓存并保持历史版本隔离
+    let snap = db.snapshot();
+    let mut delete = StorageBatch::new();
+    delete.push(StorageOp::Delete {
+        cf: CfKind::Meta,
+        key: meta_key.clone(),
+    });
+    db.apply_batch(&delete, false).expect("delete");
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &meta_key).expect("deleted"),
+        None
+    );
+    assert_eq!(
+        snap.get_pinned(CfKind::Meta, &meta_key).expect("snapshot"),
+        Some(Bytes::from(meta_val(b"v3")))
+    );
+    drop(snap);
+
+    // DeleteRange 清空对应列族缓存
+    let mut range = StorageBatch::new();
+    range.push(StorageOp::DeleteRange {
+        cf: CfKind::Meta,
+        start: encode_meta_key(b"{hotcache}:a"),
+        end: encode_meta_key(b"{hotcache}:z"),
+    });
+    db.apply_batch(&range, false).expect("delete range");
+    assert_eq!(db.get_pinned(CfKind::Meta, &k2).expect("k2 gone"), None);
+    assert_eq!(db.hot_cache_stats().entries, 0);
+
+    // 大值跳过缓存
+    let large_key = encode_meta_key(b"{hotcache}:large");
+    let mut large_batch = StorageBatch::new();
+    large_batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: large_key.clone(),
+        value: meta_val(&vec![b'L'; 5000]),
+    });
+    db.apply_batch(&large_batch, false).expect("large");
+    let before = db.hot_cache_stats();
+    assert!(
+        db.get_pinned(CfKind::Meta, &large_key)
+            .expect("large get")
+            .is_some()
+    );
+    let after = db.hot_cache_stats();
+    assert_eq!(after.entries, before.entries);
+    assert!(after.skipped_large > before.skipped_large);
+
+    // raw batch 回退保护: 未知变更保守清空缓存
+    let k3 = encode_meta_key(b"{hotcache}:k3");
+    let mut b3 = StorageBatch::new();
+    b3.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k3.clone(),
+        value: meta_val(b"raw"),
+    });
+    db.apply_batch(&b3, false).expect("k3");
+    assert!(
+        db.get_pinned(CfKind::Meta, &k3)
+            .expect("cache k3")
+            .is_some()
+    );
+    let mut wb = db.new_write_batch(1);
+    wb.put_cf(db.cf_handle(CfKind::Meta), &k3, &meta_val(b"raw2"));
+    db.write_raw_batch(wb, false).expect("raw");
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &k3).expect("raw value"),
+        Some(Bytes::from(meta_val(b"raw2")))
+    );
 }
 
 #[test]
@@ -295,4 +536,76 @@ fn datadb_scan_range_uncached_skips_block_cache_fill() {
     assert_eq!(count_scan(db.as_ref(), false), 64);
     assert!(db.block_cache_stats().insertions >= ins_before + 10);
     assert!(db.block_cache_usage_bytes() > usage_before);
+}
+
+#[test]
+fn data_db_direct_and_io_uring_backends_read_sst_multi_get() {
+    for backend in [IoBackend::Direct, IoBackend::IoUring] {
+        let dir = TempDir::new().expect("tempdir");
+        let mut cfg = AiKvConfig::for_testing().storage;
+        cfg.data_dir = dir.path().to_string_lossy().into_owned();
+        cfg.io_backend = backend;
+        cfg.io_queue_depth = 8;
+        cfg.block_cache_bytes = 1024 * 1024;
+        cfg.meta_cf_write_buffer_bytes = 64 * 1024;
+        cfg.subkey_cf_write_buffer_bytes = 64 * 1024;
+        let keys: Vec<Vec<u8>> = (0..128)
+            .map(|i| {
+                encode_subkey(
+                    b"{io}:hash",
+                    1,
+                    SubkeyTag::Hash,
+                    format!("f{i:03}").as_bytes(),
+                )
+            })
+            .collect();
+        let values: Vec<Bytes> = (0..128)
+            .map(|i| Bytes::from(vec![(i as u8).wrapping_mul(7); 512 + i]))
+            .collect();
+        {
+            let db = DataDB::open(dir.path(), &cfg).expect("open");
+            let mut batch = StorageBatch::new();
+            for (k, v) in keys.iter().zip(values.iter()) {
+                batch.push(StorageOp::Put {
+                    cf: CfKind::Subkey,
+                    key: k.clone(),
+                    value: v.to_vec(),
+                });
+            }
+            db.apply_batch(&batch, true).expect("apply");
+            db.flush_all().expect("flush");
+        }
+        let db = DataDB::open(dir.path(), &cfg).expect("reopen");
+        let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let got = db
+            .multi_get_pinned(CfKind::Subkey, &key_refs)
+            .expect("multi get");
+        assert_eq!(got.len(), values.len());
+        for (idx, (got, expected)) in got.iter().zip(values.iter()).enumerate() {
+            assert_eq!(
+                got.as_ref(),
+                Some(expected),
+                "backend {backend:?} key {idx}"
+            );
+        }
+        let io = db.io_runtime();
+        assert_eq!(io.backend_name(), backend.as_str());
+        let stats = io.stats();
+        assert_eq!(
+            stats.direct_open_successes + stats.direct_open_fallbacks,
+            1,
+            "one SST should be opened through the adapter for {backend:?}"
+        );
+        assert!(stats.batch_read_calls >= 1, "multi_get should batch reads");
+        assert!(stats.batch_read_requests >= 2);
+        if backend == IoBackend::IoUring {
+            if io.effective_name() == "io_uring" {
+                assert!(stats.io_uring_batches >= 1);
+                assert!(stats.io_uring_requests >= 1);
+            } else {
+                assert_eq!(io.effective_name(), "direct_sync");
+                assert!(stats.io_uring_fallbacks >= 1);
+            }
+        }
+    }
 }

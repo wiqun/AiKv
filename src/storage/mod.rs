@@ -3,12 +3,15 @@
 mod batch;
 mod data_db;
 mod filters;
+mod hot_cache;
+mod io;
 mod segment_cache;
 mod slot_snapshot;
 mod view;
 
 pub(crate) use batch::{CfKind, EncodedStorageOp, StorageBatch, StorageOp};
 pub(crate) use data_db::{DataDB, DataSnapshot, OwnedDataSnapshot};
+pub(crate) use hot_cache::CacheInvalidation;
 pub(crate) use segment_cache::SegmentCache;
 pub(crate) use slot_snapshot::{
     append_slot_range_deletes, export_slot_ranges_staged, install_slot_range_from_ssts,

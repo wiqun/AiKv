@@ -7,13 +7,13 @@ use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use aidb::{ColumnFamilyHandle, DB, WriteBatch, WriteOptions};
+use aidb::{ColumnFamilyHandle, DB, ReadOptions, WriteBatch, WriteOptions};
 use openraft::storage::IOFlushed;
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashMap;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::cluster::types::{ClusterTypeConfig, GroupId};
+use crate::cluster::types::{ClusterLogId, ClusterTypeConfig, GroupId, decode_bin};
 use crate::common::Result;
 
 use super::{CacheMap, GroupCacheHandle, TAG_ENTRY, encode_entry_key, encode_meta_key, io_err};
@@ -151,9 +151,20 @@ impl LogIoWorker {
                 "LogIoWorker closed",
             ));
         };
-        tx.send(cmd)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "LogIoWorker closed"))?;
+        match tx.try_send(cmd) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                tx.send(cmd)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "LogIoWorker closed"))?;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "LogIoWorker closed",
+                ));
+            }
+        }
         if self.has_coalesce {
             notify_worker(&self.wake);
         }
@@ -338,6 +349,15 @@ fn exec_barrier(
             meta_val,
             done,
         } => {
+            let active = caches
+                .read()
+                .get(&group_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &cache));
+            if !active {
+                // 延迟回收与离组清理竞争时, 旧缓存句柄不再是当前组实例, 跳过写墓碑避免复活已清理元数据.
+                let _ = done.send(Ok(()));
+                return;
+            }
             let res = run_purge(
                 db, cf, &cache, gc_tx, group_id, upto_idx, &meta_key, &meta_val,
             );
@@ -362,6 +382,15 @@ fn exec_barrier(
     }
 }
 
+struct CoalescedGroup {
+    cache: GroupCacheHandle,
+    max_index: Option<u64>,
+    /// `Notify` 回调共享 openraft 完成水位 watch, 同批仅需回调最新一条.
+    notify: Option<IOFlushed<ClusterTypeConfig>>,
+    /// `Signal` 回调各自对应独立 oneshot, 必须逐条完成, 不得丢弃合并.
+    signal_callbacks: Vec<IOFlushed<ClusterTypeConfig>>,
+}
+
 fn exec_coalesced_writes(
     db: &DB,
     cf: &ColumnFamilyHandle,
@@ -370,9 +399,14 @@ fn exec_coalesced_writes(
     cmds: Vec<LogIoCmd>,
     sync_log: bool,
 ) {
-    let mut wb = WriteBatch::new();
-    let mut callbacks = Vec::new();
-    let mut persisted_max: Vec<(GroupCacheHandle, u64)> = Vec::new();
+    let kv_cap = cmds.iter().fold(0usize, |acc, cmd| {
+        acc.saturating_add(match cmd {
+            LogIoCmd::Append { kvs, .. } => kvs.len(),
+            _ => 0,
+        })
+    });
+    let mut wb = WriteBatch::with_capacity(kv_cap.max(1));
+    let mut groups: Vec<CoalescedGroup> = Vec::new();
     let mut has_append = false;
 
     for cmd in cmds {
@@ -387,17 +421,31 @@ fn exec_coalesced_writes(
                 for (k, v) in kvs {
                     wb.put_cf(cf, &k, &v);
                 }
-                if let Some(idx) = max_index {
-                    if let Some((_, cur)) = persisted_max
-                        .iter_mut()
-                        .find(|(c, _)| Arc::ptr_eq(c, &cache))
-                    {
-                        *cur = (*cur).max(idx);
-                    } else {
-                        persisted_max.push((cache, idx));
+                let group_idx = match groups
+                    .iter()
+                    .position(|group| Arc::ptr_eq(&group.cache, &cache))
+                {
+                    Some(idx) => idx,
+                    None => {
+                        groups.push(CoalescedGroup {
+                            cache,
+                            max_index,
+                            notify: None,
+                            signal_callbacks: Vec::new(),
+                        });
+                        groups.len().saturating_sub(1)
+                    }
+                };
+                if let Some(group) = groups.get_mut(group_idx) {
+                    if let Some(idx) = max_index {
+                        group.max_index = Some(group.max_index.map_or(idx, |cur| cur.max(idx)));
+                    }
+                    match callback {
+                        IOFlushed::Notify(_) => group.notify = Some(callback),
+                        IOFlushed::Signal(_) => group.signal_callbacks.push(callback),
+                        IOFlushed::Noop => {}
                     }
                 }
-                callbacks.push(callback);
             }
             LogIoCmd::FlushCommitted
             | LogIoCmd::SaveVote { .. }
@@ -413,25 +461,30 @@ fn exec_coalesced_writes(
     } else {
         write_batch(db, wb, has_append && sync_log)
     };
-    finish_coalesced_writes(persisted_max, callbacks, write_res);
-}
-
-fn finish_coalesced_writes(
-    persisted_max: Vec<(GroupCacheHandle, u64)>,
-    callbacks: Vec<IOFlushed<ClusterTypeConfig>>,
-    write_res: io::Result<()>,
-) {
+    let res = match &write_res {
+        Ok(()) => Ok(()),
+        Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+    };
     if write_res.is_ok() {
-        for (cache, max_idx) in persisted_max {
-            cache.write().on_persisted(max_idx);
+        for group in &groups {
+            if let Some(max_idx) = group.max_index {
+                group.cache.write().on_persisted(max_idx);
+            }
         }
     }
-    for cb in callbacks {
-        let res = match &write_res {
-            Ok(()) => Ok(()),
-            Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
-        };
-        cb.io_completed(res);
+    for group in groups {
+        if let Some(cb) = group.notify {
+            cb.io_completed(match &res {
+                Ok(()) => Ok(()),
+                Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+            });
+        }
+        for cb in group.signal_callbacks {
+            cb.io_completed(match &res {
+                Ok(()) => Ok(()),
+                Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+            });
+        }
     }
 }
 
@@ -462,6 +515,14 @@ fn run_purge(
     meta_key: &[u8],
     meta_val: &[u8],
 ) -> io::Result<()> {
+    if let Some(raw) = db
+        .get_cf(&ReadOptions::default(), cf, meta_key)
+        .map_err(io_err)?
+        && let Ok(prev) = decode_bin::<ClusterLogId>(&raw)
+        && prev.index() >= upto_idx
+    {
+        return Ok(());
+    }
     let start_key = encode_entry_key(group_id, 0);
     let end_exclusive = encode_entry_end_exclusive(group_id, upto_idx);
     let mut wb = WriteBatch::with_capacity(2);

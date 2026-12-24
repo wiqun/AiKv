@@ -145,7 +145,11 @@ impl SlotWriteGate {
         }
         if count == 1 {
             let idx = mask.trailing_zeros() as usize;
-            return SlotGateGuard::One(self.stripes[idx].read().await);
+            let stripe = &self.stripes[idx];
+            return match stripe.try_read() {
+                Ok(guard) => SlotGateGuard::One(guard),
+                Err(_) => SlotGateGuard::One(stripe.read().await),
+            };
         }
         let mut guards = Vec::with_capacity(count);
         while mask != 0 {

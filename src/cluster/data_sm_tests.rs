@@ -294,6 +294,204 @@ async fn apply_install_slot_range_fetches_missing_staged_sst_without_fatal() {
 }
 
 #[tokio::test]
+async fn data_sm_no_wal_apply_survives_reopen_after_durable_barrier() {
+    use crate::cluster::durable_barrier::DurableApplyBarrier;
+
+    let dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let cfg = AiKvConfig::for_testing().storage;
+    let db = Arc::new(DataDB::open_with_wal_mode(dir.path(), &cfg, true).unwrap());
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        1,
+        NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: "127.0.0.1:17001".into(),
+        },
+    );
+    let route = RouteSnapshot::new_uniform(nodes, 1);
+    let route_store = RouteStore::new(route.clone());
+    let fence = Arc::new(SlotOwnerFence::new());
+    fence.sync_from_route(&route);
+    let receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().to_path_buf()));
+    let pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+    let barrier = DurableApplyBarrier::new(Arc::clone(&db), true);
+    let mut sm = DataStateMachine::open_with_barrier(
+        1,
+        1,
+        Arc::clone(&db),
+        route_store.clone(),
+        Arc::clone(&fence),
+        snap_dir.path().to_path_buf(),
+        Arc::clone(&receiver),
+        Arc::clone(&pool),
+        Some(barrier.clone()),
+    )
+    .unwrap();
+
+    let key = b"{nowal_sm}:k1";
+    let log_id = ClusterLogId::new(ClusterLeaderId::new(1, 1), 9);
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(key),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"wal-free".to_vec(),
+        }
+        .encode(),
+    });
+    let entry = openraft::Entry {
+        log_id,
+        payload: EntryPayload::Normal(RaftPayload::DataBatch(batch.encode_bytes())),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((entry, None))]))
+        .await
+        .expect("apply no-wal batch");
+    assert_eq!(
+        db.statistics_snapshot().wal_written_bytes,
+        0,
+        "DataSM apply must not write local DataDB WAL"
+    );
+    // 未触发持久化屏障前, RaftMetaCF 位点不应因普通 apply 被刷盘到独立 SST;
+    // 触发屏障后数据与位点一并持久化.
+    barrier
+        .flush_group_until(1, log_id.index())
+        .expect("flush durable barrier");
+    drop(sm);
+    drop(barrier);
+    drop(db);
+
+    let reopened = Arc::new(DataDB::open_with_wal_mode(dir.path(), &cfg, true).unwrap());
+    let barrier2 = DurableApplyBarrier::new(Arc::clone(&reopened), true);
+    let mut reopened_sm = DataStateMachine::open_with_barrier(
+        1,
+        1,
+        Arc::clone(&reopened),
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        receiver,
+        pool,
+        Some(barrier2),
+    )
+    .unwrap();
+    let (applied, _) = reopened_sm.applied_state().await.unwrap();
+    assert_eq!(applied.map(|id| id.index()), Some(9));
+    assert_eq!(
+        reopened
+            .get_pinned(CfKind::Meta, &encode_meta_key(key))
+            .unwrap(),
+        Some(Bytes::from(
+            MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"wal-free".to_vec(),
+            }
+            .encode()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn data_sm_cluster_apply_invalidates_enabled_hot_cache() {
+    let dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let mut cfg = AiKvConfig::for_testing().storage;
+    cfg.hot_cache_bytes = 64 * 1024;
+    cfg.hot_cache_max_entry_bytes = 4096;
+    let db = Arc::new(DataDB::open(dir.path(), &cfg).unwrap());
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        1,
+        NodeEndpoint {
+            node_id: 1,
+            client_addr: "127.0.0.1:7001".into(),
+            raft_addr: "127.0.0.1:17001".into(),
+        },
+    );
+    let route = RouteSnapshot::new_uniform(nodes, 1);
+    let route_store = RouteStore::new(route.clone());
+    let fence = Arc::new(SlotOwnerFence::new());
+    fence.sync_from_route(&route);
+    let receiver = Arc::new(SnapshotReceiver::new(snap_dir.path().to_path_buf()));
+    let pool = Arc::new(RpcClientPool::new(
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    ));
+    let mut sm = DataStateMachine::open(
+        1,
+        1,
+        Arc::clone(&db),
+        route_store,
+        fence,
+        snap_dir.path().to_path_buf(),
+        receiver,
+        pool,
+    )
+    .unwrap();
+    let key = encode_meta_key(b"{cache_apply}:k1");
+    let make_batch = |val: &[u8]| {
+        let mut batch = StorageBatch::new();
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: key.clone(),
+            value: MetaValue::InlineString {
+                expire_ms: 0,
+                data: val.to_vec(),
+            }
+            .encode(),
+        });
+        batch
+    };
+    let entry1 = openraft::Entry {
+        log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 1),
+        payload: EntryPayload::Normal(RaftPayload::DataBatch(make_batch(b"v1").encode_bytes())),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((entry1, None))]))
+        .await
+        .expect("apply v1");
+    // 预热缓存并确认命中
+    let first = db
+        .get_pinned(CfKind::Meta, &key)
+        .expect("get miss")
+        .expect("present");
+    let second = db
+        .get_pinned(CfKind::Meta, &key)
+        .expect("second miss")
+        .expect("present");
+    let third = db
+        .get_pinned(CfKind::Meta, &key)
+        .expect("get hit")
+        .expect("present");
+    assert_eq!(first, second);
+    assert_eq!(first, third);
+    assert!(db.hot_cache_stats().hits >= 1);
+
+    let entry2 = openraft::Entry {
+        log_id: ClusterLogId::new(ClusterLeaderId::new(1, 1), 2),
+        payload: EntryPayload::Normal(RaftPayload::DataBatch(make_batch(b"v2").encode_bytes())),
+    };
+    sm.apply(futures_util::stream::iter(vec![Ok((entry2, None))]))
+        .await
+        .expect("apply v2");
+    assert_eq!(
+        db.get_pinned(CfKind::Meta, &key).expect("get v2"),
+        Some(Bytes::from(
+            MetaValue::InlineString {
+                expire_ms: 0,
+                data: b"v2".to_vec(),
+            }
+            .encode()
+        ))
+    );
+    assert!(db.hot_cache_stats().invalidations >= 1);
+}
+
+#[tokio::test]
 async fn data_sm_split_meta_and_zero_copy_apply_reopen_and_fence() {
     let dir = tempdir().unwrap();
     let snap_dir = tempdir().unwrap();

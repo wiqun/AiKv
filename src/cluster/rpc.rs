@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use openraft::EntryPayload;
 use openraft::raft::{
     AppendEntriesRequest, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
@@ -24,8 +25,8 @@ use tokio::task::JoinHandle;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
 use crate::cluster::snapshot_transfer::SnapshotTransferHeader;
 use crate::cluster::types::{
-    AppendReply, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId, NodeEndpoint,
-    NodeId, StagedMigrationManifest, decode_bin, encode_bin,
+    AppendReply, ClusterEntry, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId,
+    NodeEndpoint, NodeId, RaftPayload, StagedMigrationManifest, decode_bin,
 };
 use crate::common::{Error, Result};
 
@@ -144,6 +145,45 @@ pub(crate) enum RpcResponse {
 pub(crate) type RpcFuture = Pin<Box<dyn Future<Output = RpcResponse> + Send>>;
 pub(crate) type RpcDispatchFn = Arc<dyn Fn(RpcRequest) -> RpcFuture + Send + Sync>;
 
+fn entry_encode_capacity(entry: &ClusterEntry) -> usize {
+    match &entry.payload {
+        EntryPayload::Normal(RaftPayload::DataBatch(raw)) => raw.len().saturating_add(64),
+        _ => 128,
+    }
+}
+
+fn encode_rpc_request(req: &RpcRequest) -> Result<Vec<u8>> {
+    let cap = match req {
+        RpcRequest::AppendEntries { rpc, .. } => {
+            64 + rpc.entries.iter().map(entry_encode_capacity).sum::<usize>()
+        }
+        RpcRequest::AppendBatch { items } => {
+            64 + items
+                .iter()
+                .map(|(_, rpc)| 32 + rpc.entries.iter().map(entry_encode_capacity).sum::<usize>())
+                .sum::<usize>()
+        }
+        RpcRequest::Vote { rpc, .. } | RpcRequest::PreVote { rpc, .. } => {
+            128 + rpc.last_log_id.as_ref().map_or(0, |_| 32)
+        }
+        _ => 256,
+    };
+    postcard::to_extend(req, Vec::with_capacity(cap))
+        .map_err(|e| Error::Codec(format!("postcard encode error: {e}")))
+}
+
+fn encode_rpc_response(resp: &RpcResponse) -> Result<Vec<u8>> {
+    let cap = match resp {
+        RpcResponse::AppendEntries(_) | RpcResponse::SnapshotAck(_) | RpcResponse::PubSubAck(_) => {
+            128
+        }
+        RpcResponse::AppendBatch(items) => 32 + items.len().saturating_mul(64),
+        _ => 256,
+    };
+    postcard::to_extend(resp, Vec::with_capacity(cap))
+        .map_err(|e| Error::Codec(format!("postcard encode error: {e}")))
+}
+
 struct PeerCmd {
     payload: Vec<u8>,
     tx: oneshot::Sender<Result<Bytes>>,
@@ -261,7 +301,7 @@ impl RpcClientPool {
         channel: ChannelKind,
         req: &RpcRequest,
     ) -> Result<RpcResponse> {
-        let payload = encode_bin(req)?;
+        let payload = encode_rpc_request(req)?;
         let ch = self.get_or_spawn_channel(target, channel);
         let (tx, rx) = oneshot::channel();
         ch.tx
@@ -586,7 +626,7 @@ async fn serve_rpc_conn(
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             Some((req_id, resp)) = inflight.next(), if !inflight.is_empty() => {
-                if let Ok(bytes) = encode_bin(&resp)
+                if let Ok(bytes) = encode_rpc_response(&resp)
                     && resp_tx.send((req_id, bytes)).await.is_err()
                 {
                     break;
@@ -600,7 +640,7 @@ async fn serve_rpc_conn(
                         inflight.push(drive_rpc_future(req_id, fut));
                     }
                     Err(e) => {
-                        if let Ok(bytes) = encode_bin(&RpcResponse::Err(e.to_string()))
+                        if let Ok(bytes) = encode_rpc_response(&RpcResponse::Err(e.to_string()))
                             && resp_tx.send((req_id, bytes)).await.is_err()
                         {
                             break;

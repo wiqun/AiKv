@@ -15,6 +15,7 @@ zstd = ["aidb/zstd"]
 
 [dependencies]
 aidb = { git = "https://github.com/wiqun/AiDb", branch = "main" }
+aidb-io = { path = "aidb-io" }
 arc-swap = "1"
 bytes = { version = "1", features = ["serde"] }
 crc32c = "0.6"
