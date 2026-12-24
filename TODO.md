@@ -15,27 +15,29 @@
 - **AiKv 集群强一致写路径优化**: 在保持 `raft_sync_log=true` 与强屏障默认语义不变的前提下, 完成每 `DataGroup` `512` 通道条带合批与直写索引覆盖层 (`TxOverlay::new_direct_indexed`/`truncate_to`), 复制 RPC 流水线 `buffered(64)` 与请求/响应预分配编码, `LogIoWorker` `try_send` 快路径/预分配 `WriteBatch`/顺序缓存追加/组 `Notify` 回调水位合并 (保留全部 `Signal` 回调), `DataStateMachine` 小容量批写与栈上元信息编码, 以及慢日志后台 JSON 卸载/限速与静态命令字节复用; 6 节点 RF=3 116 同会话 `opt15` vs 基线 (n=240k P1 / n=400k P16) SET P1 `21.77k` (avg `5.703ms`, p99 `11.327ms`) vs `18.07k` (p99 `16.319ms`, 旧未均衡口径 `13.2k`), SET P16 `113.83k` (avg `8.581ms`, p99 `24.959ms`) vs `113.86k` (p99 `26.111ms`) 且高于 Kvrocks 6 节点异步 `97.5k`, GET P1 `106.1k`/0 协议错误; tmpfs 下 SET P1 达 `39.8k`, 证明 116 ext4 `fdatasync` 延迟为主要 P1 瓶颈. 注意 116 同配置跨轮 P1 波动约 `±10-20%`, 因此 `21.77k vs 18.07k` 不能单独作为严格收益结论; P16 基本持平可确认无退化; 多主机 SSD 复测待可访问环境.
 - **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
 - **AiKv DataDB 分层压缩评估**: 2026-12-24 完成 T11. 支持 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost_compression`, 默认 `bottommost_compression=Lz4` (默认 feature 开启 `zstd` 支持, 可显式设为 `Zstd`). 116 对比 Lmax 压实输出 `8.35 MB -> 5.80 MB` (`-30.5%`) 但冷 L6 GET P1 `42.4k -> 28.1k` / P99 `1.43 -> 2.13ms`, 因冷读回退未切换默认; Zstd 保留为显式 opt-in.
+- **AiKv RaftLogDB 关闭 Bloom 并保留 Lz4**: 2026-12-24 完成 T14. 关闭 RaftLogDB SST Bloom Filter 并保留快速 Lz4 压缩; 116 六节点 RF3 实测关闭压缩会使 RaftLog SST 字节膨胀 `3.8x-6.2x` (`32 MiB` 写缓冲 `28.2 MB -> 106.7 MB`, `4 MiB` 写缓冲 `22.5 MB -> 143.2 MB`) 且无稳定吞吐/CPU 收益, 因此否决关闭 Lz4; 仅关闭 Bloom 后 6 节点写压测无吞吐/P99 回退, 0 协议错误, 白盒/恢复测试通过.
 - **AiDb Zstd 块编解码优化**: 2026-12-24 合入 AiDb `4c435fe` (`perf(sstable): 复用 Zstd 块编解码上下文并预分配缓冲`). `format.rs` 使用线程局部懒复用 `zstd::bulk::Compressor/Decompressor`, 解压按帧头 `content_size` 精确预分配并调用 `decompress_to_buffer`, 保留无 content size 回退与先验 CRC 校验; 4 KiB 块微基准解压约 `-9%`, 压缩约 `-5~8%`, 磁盘格式与默认 `Lz4` 不变.
 - **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
 - **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
 
 ## 2. Current Priorities
 
-### [T14] RaftLogDB 关闭压缩与 Bloom P0-1
+### [T14] RaftLogDB 关闭 Bloom 并验证压缩取舍 P0-1
 
 - ID: T14
-- Status: Pending
+- Status: Completed
 - Priority: High
 - Owner: AiKv `cluster` / AiDb `sstable` / benchmark
-- Description: `RaftLogDB::open` 当前直接使用 `ColumnFamilyOptions::default()`, 使 RaftLog SST 刷盘/压实默认启用 `Lz4` 压缩与 1% Bloom Filter. Raft 日志为顺序追加, 短生命周期数据, 热尾由 `GroupCache` 覆盖, 读路径以范围迭代为主, 压缩与 Bloom 主要是后台刷盘 CPU/内存浪费. 将 `src/cluster/raft_log_db.rs` CF 配置显式改为 `compression=None` 与 `bloom_false_positive_rate=0.0`, 保持 RaftLogDB WAL 强刷, 预零预分配, 持久化屏障与共识语义不变; 旧 Lz4/Bloom SST 保持可读.
-- Plan:
-  - 修改 `RaftLogDB` CF options, 同步 `consensus-and-logdb.md`, 测试说明与白盒用例
-  - 116 对比 RaftLogDB 刷盘 CPU, SST 字节数/磁盘写入, 重启恢复与 6 节点 RF3 写路径吞吐/P99, 确认无反向 I/O 回退
+- Outcome (2026-12-24):
+  - 实现 `RaftLogDB` 默认列族显式 `compression=CompressionType::Lz4`, `bloom_false_positive_rate=0.0`, 新增白盒用例断言 SST 属性 `compression_name=lz4`, `filter_policy_name` 为空且 `filter_size=0`; 同步 `consensus-and-logdb.md` 与测试说明.
+  - 116 六节点 RF3 对照 (`raft_sync_log=true`, `disable_data_wal=true`, 16 groups, 240k SET P1 + 400k SET P16):
+    - 先试 `compression=None` + Bloom off: `4 MiB` Raft 写缓冲 SST 字节 `22.5-24.0 MB -> 143.2-146.1 MB` (`6.2x`), P1 吞吐 `28.2k -> 29.9-30.9k` 但 P16 `132.5-144.7k -> 122.5k` 且 CPU 约 `+7%`; `32 MiB` 默认写缓冲 SST 字节 `28.2-28.4 MB -> 106.7-106.8 MB` (`3.8x`), P1 `34.2k -> 33.0k` 且集群 CPU `73.4s -> 75.7s`; 关闭压缩无稳定收益且增加写放大, 否决并保留 Lz4.
+    - 最终 Bloom off + Lz4 (`32 MiB` 写缓冲): P1 `31.9k -> 31.9-34.2k`, 集群 CPU `76.7-77.4s -> 72.3-77.0s`; P16 `158.9-176.4k -> 176.5-176.6k`, CPU `23.4-24.4s -> 22.8-23.4s`; write stall `0`, 仅探测 `MOVED:1`, 0 协议/lease 错误; 6 节点写路径无明显回退.
 - Acceptance:
-  - [ ] RaftLogDB 新 SST 无压缩且无 Bloom Filter, 白盒/恢复/故障测试通过
-  - [ ] 116 上 RaftLogDB 刷盘 CPU/内存下降或至少无回退, 6 节点写延迟/吞吐不劣化, 0 协议/lease 错误
-  - [ ] 仅影响 RaftLogDB, DataDB/RaftMetaCF 与默认强一致配置不变, specs 更新
-- Related: `src/cluster/raft_log_db.rs`, `src/cluster/specs/consensus-and-logdb.md`, `../AiDb/src/common/options.rs`
+  - [x] RaftLogDB 新 SST 保留 Lz4 且无 Bloom Filter, 白盒/恢复/故障测试通过 (`194 passed --all-features`)
+  - [x] 116 验证仅关闭 Bloom 无吞吐/P99 回退, 0 协议错误; 关闭压缩因 SST 膨胀 `3.8x-6.2x` 且无稳定收益被否决, 保留 Lz4
+  - [x] 仅影响 RaftLogDB, DataDB/RaftMetaCF 与默认强一致配置不变, specs 与 ADR 更新
+- Related: `.agents/adr/0024-raft-logdb-bloom-off-keep-lz4.md`, `src/cluster/raft_log_db.rs`, `src/cluster/specs/consensus-and-logdb.md`, `../AiDb/src/common/options.rs`
 
 ### [T15] 内部模板 Lmax Zstd 分级启用与成本验证
 
@@ -322,8 +324,8 @@
 ```text
 已完成: T5 无本地 WAL 故障矩阵与集群模板默认开启 / T9 强一致写路径 / T10 RaftLogDB WAL 预零预分配 (116 P1 30.9-34.2k, P16 159-177k) / T4 / T6
 已完成: T11 DataDB 分层压缩 (默认 LZ4, Zstd opt-in) / AiDb Zstd 块编解码上下文复用 (4c435fe)
-短期最高 ROI: T14 RaftLogDB 关闭压缩与 Bloom
-其次 (配置/运营兑现): T15 内部模板 Lmax Zstd 分级启用与成本验证 / T17 T5 内存红利兑现与容器/缓存预算重配
+已完成: T14 RaftLogDB 关闭 Bloom 并保留 Lz4 (关闭压缩经 116 实测因 SST 膨胀 3.8x-6.2x 否决)
+当前 (配置/运营兑现): T15 内部模板 Lmax Zstd 分级启用与成本验证 / T17 T5 内存红利兑现与容器/缓存预算重配
 中优先级 (profile 驱动): T1 集群读路径 CPU 优化 (Blocked, 结构性网络/协议改造)
 低优先级 (条件触发): T12 HotKeyCache 自适应旁路 (仅实测冷工作集回退后)
 预研/Backlog: T16 Lmax LZ4-HC 预研, T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)

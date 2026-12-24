@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aidb::{
-    BlockCache, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
-    DBSharedResources, DEFAULT_CF_NAME, DbOptions, FileSystem, ReadOptions, TableCache,
+    BlockCache, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompressionType,
+    DB, DBSharedResources, DEFAULT_CF_NAME, DbOptions, FileSystem, ReadOptions, TableCache,
     WriteBufferManager,
 };
 use openraft::EntryPayload;
@@ -124,6 +124,10 @@ impl RaftLogDB {
         };
         let cf_opts = ColumnFamilyOptions {
             write_buffer_size: cfg.raft_write_buffer_bytes,
+            // Raft 日志是顺序追加且短生命周期的数据, Bloom 主要服务点查, 这里无收益.
+            // 保留快速 Lz4: 116 实测关闭压缩会使 RaftLog SST 字节膨胀 3.8x-6.2x 且无稳定吞吐收益.
+            compression: CompressionType::Lz4,
+            bloom_false_positive_rate: 0.0,
             ..ColumnFamilyOptions::default()
         };
         let default_opts = DbOptions::default();
