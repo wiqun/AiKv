@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::common::{ALL_ERROR_KINDS, MetricsSnapshot, all_commands, is_bitfield_lsb_first};
 use crate::server::dispatcher::ServerContext;
 use crate::server::info::sys::{
-    format_bytes_human, mem_allocator_name, multiplexing_api_name, read_executable_path,
-    read_os_string, read_process_cpu_times, read_process_rss_bytes, read_process_rss_peak_bytes,
-    read_total_system_memory_bytes,
+    format_bytes_human, mem_allocator_name, multiplexing_api_name, read_cgroup_memory_bytes,
+    read_executable_path, read_os_string, read_process_cpu_times, read_process_rss_bytes,
+    read_process_rss_peak_bytes, read_total_system_memory_bytes,
 };
 
 const REDIS_COMPAT_VERSION: &str = "8.12.0";
@@ -87,6 +87,7 @@ pub(super) fn write_memory_section(out: &mut String, ctx: &ServerContext) {
     let lua_mem = ctx.scripts.used_memory_bytes() as u64;
     let cached_scripts = ctx.scripts.cached_script_count();
     let total_sys = read_total_system_memory_bytes();
+    let cgroup_mem = read_cgroup_memory_bytes();
 
     let _ = write!(
         out,
@@ -98,6 +99,8 @@ pub(super) fn write_memory_section(out: &mut String, ctx: &ServerContext) {
          used_memory_startup:{}\r\n\
          used_memory_lua:{lua_mem}\r\n\
          used_memory_lua_human:{}\r\n\
+         used_memory_cgroup:{cgroup_mem}\r\n\
+         used_memory_cgroup_human:{}\r\n\
          number_of_cached_scripts:{cached_scripts}\r\n\
          total_system_memory:{total_sys}\r\n\
          total_system_memory_human:{}\r\n\
@@ -106,6 +109,7 @@ pub(super) fn write_memory_section(out: &mut String, ctx: &ServerContext) {
         format_bytes_human(peak),
         ctx.runtime.startup_rss_bytes,
         format_bytes_human(lua_mem),
+        format_bytes_human(cgroup_mem),
         format_bytes_human(total_sys),
         mem_allocator_name(),
     );

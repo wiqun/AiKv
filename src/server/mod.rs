@@ -42,6 +42,8 @@ mod tests;
 mod tests_cluster;
 #[cfg(test)]
 mod tests_cluster_migration;
+#[cfg(test)]
+mod tests_cluster_support;
 
 use backend::{ExecutionBackend, StandaloneBackend};
 use cluster_backend::ClusterBackend;
@@ -204,7 +206,17 @@ impl AiKvServer {
         let state = Arc::new(AtomicU8::new(ServerState::Initializing as u8));
         state.store(ServerState::Recovering as u8, Ordering::Release);
 
-        let db = Arc::new(DataDB::open(&cfg.storage.data_dir, &cfg.storage)?);
+        let disable_wal = cfg.cluster.enabled && cfg.cluster.disable_data_wal;
+        if disable_wal {
+            warn!(
+                "cluster.disable_data_wal=true 为实验模式: 依赖后台持久化屏障与延迟日志回收, 请关注持久化水位指标"
+            );
+        }
+        let db = Arc::new(if disable_wal {
+            DataDB::open_with_wal_mode(&cfg.storage.data_dir, &cfg.storage, true)?
+        } else {
+            DataDB::open(&cfg.storage.data_dir, &cfg.storage)?
+        });
         let io_pool = Arc::new(StorageWorkerPool::start(cfg.server.storage_worker_threads)?);
         let pubsub = Arc::new(PubSubHub::new());
         let metrics = Arc::new(ServerMetrics::new());

@@ -54,6 +54,46 @@ pub(crate) fn read_total_system_memory_bytes() -> u64 {
     }
 }
 
+pub(crate) fn read_cgroup_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        read_cgroup_file_u64("/sys/fs/cgroup/memory.current")
+            .or_else(read_cgroup_v2_nested_memory_bytes)
+            .or_else(|| read_cgroup_file_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_file_u64(path: &str) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_v2_nested_memory_bytes() -> Option<u64> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in raw.lines() {
+        let Some(rel) = line.strip_prefix("0::") else {
+            continue;
+        };
+        let rel = rel.trim().trim_start_matches('/');
+        let path = if rel.is_empty() {
+            "/sys/fs/cgroup/memory.current".to_string()
+        } else {
+            format!("/sys/fs/cgroup/{rel}/memory.current")
+        };
+        if let Some(v) = read_cgroup_file_u64(&path) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn read_proc_meminfo_total_bytes() -> u64 {
     let Ok(meminfo) = fs::read_to_string("/proc/meminfo") else {

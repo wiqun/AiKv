@@ -99,7 +99,7 @@ pubsub_clients:2
 
 ## 3. `# Memory`
 
-> 在 `#![forbid(unsafe_code)]` 下基于 `/proc/self/status` (`VmRSS`), `/proc/meminfo` (`MemTotal`) 与 `ScriptRuntime` 采集, 不伪造逻辑 `used_memory` 与碎片率.
+> 在 `#![forbid(unsafe_code)]` 下基于 `/proc/self/status` (`VmRSS`), `/proc/meminfo` (`MemTotal`), `/sys/fs/cgroup` 当前值与 `ScriptRuntime` 采集, 不伪造逻辑 `used_memory` 与碎片率.
 
 | 字段名 | 类型/单位 | 精确语义与计算口径 | 备注 |
 | :--- | :--- | :--- | :--- |
@@ -107,6 +107,7 @@ pubsub_clients:2
 | `used_memory_peak` / `*_human` | gauge (bytes) | 运行期进程 RSS 历史峰值 (`VmHWM` 与进程内峰值取大) | — |
 | `used_memory_startup` | int (bytes) | 服务启动完成时刻记录的初始 RSS | — |
 | `used_memory_lua` / `*_human` | gauge (bytes) | Lua VM 沙箱当前占用内存 (`ScriptRuntime::used_memory_bytes`) | — |
+| `used_memory_cgroup` / `*_human` | gauge (bytes) | 当前 cgroup 内存用量 (`memory.current` / cgroup v1 `memory.usage_in_bytes`, 不可读时为 `0`) | — |
 | `number_of_cached_scripts` | gauge | 当前缓存的 Lua 脚本数量 | — |
 | `total_system_memory` / `*_human` | int (bytes) | 宿主机物理内存总量 (`MemTotal`) | `/proc/meminfo` |
 | `mem_allocator` | string | 当前内存分配器名称 | — |
@@ -240,6 +241,17 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
 | `table_cache_hits` | counter | `TableCache` SST Reader 缓存命中次数 | — |
 | `table_cache_misses` | counter | `TableCache` SST Reader 缓存未命中次数 | — |
 | `table_cache_entries` | gauge | `TableCache` 当前缓存的 SST Reader 数量 | — |
+| `hot_cache_bytes` | gauge (bytes) | 语义层热键缓存当前占用字节数 (`0` 表示禁用或空) | 纳入 `2C/2G` 内存账本 |
+| `hot_cache_entries` | gauge | 语义层热键缓存当前条目数 | — |
+| `hot_cache_hits` / `hot_cache_misses` | counter | 点查与批量点查的热键缓存命中与未命中次数 | — |
+| `hot_cache_evictions` / `hot_cache_invalidations` | counter | 容量淘汰条目数与提交后失效移除条目数 | — |
+| `hot_cache_skipped_large` / `hot_cache_skipped_epoch` / `hot_cache_skipped_admission` | counter | 超过条目阈值跳过次数/并发失效导致的回填拒绝次数与二次命中/频率准入拒绝次数 | — |
+| `io_backend` / `io_effective_backend` | string | 配置的 I/O 后端 (`posix`/`direct`/`io_uring`) 与实际生效后端 (`posix`/`direct`/`io_uring`/`direct_sync`) | `io_uring` 不可用时降级 `direct_sync` |
+| `io_queue_depth` | gauge | `io_uring` 队列深度配置 | — |
+| `io_batch_read_calls` / `io_batch_read_requests` / `io_batch_read_max_spans` | counter / counter / gauge | 适配器批量读调用次数, 总请求跨度数与最大单批跨度数 | 仅非 `posix` 后端累计 |
+| `io_direct_open_successes` / `io_direct_open_fallbacks` / `io_direct_read_fallbacks` | counter | `O_DIRECT` 打开成功数, 打开降级数, 读阶段降级数 | 用于诊断 overlayfs/不支持 Direct I/O 环境 |
+| `io_uring_fallbacks` / `io_uring_batches` / `io_uring_requests` | counter | `io_uring` 初始化或执行降级次数, 批量提交批次数与请求跨度数 | 未启用或降级时为 0/累计降级 |
+| `io_read_requested_bytes` / `io_read_aligned_bytes` / `io_read_amplification` | counter / counter / float | Direct I/O 请求字节数, 对齐读取字节数与放大比 (`aligned / requested`, 无请求为 `0.000`) | 用于评估 4 KiB 块跨扇区放大 |
 | `bloom_useful` | counter | Bloom Filter 成功过滤掉不存在键的点查次数 | — |
 | `bloom_false_positive` | counter | Bloom Filter 假阳性 (穿透到磁盘但实际不存在) 次数 | — |
 
@@ -319,3 +331,5 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
 | `raft_log_wal_bytes` | gauge (bytes) | `RaftLogDB` 当前存活 WAL 总字节数 | — |
 | `raft_log_wal_files` | gauge | `RaftLogDB` 当前存活 WAL 文件个数 | — |
 | `raft_log_write_stall_count` | counter | `RaftLogDB` 累计触发的 Write Stall 次数 | — |
+| `raft_durable_flush_batches` / `raft_durable_flush_failures` | counter | 持久化应用屏障批量刷盘次数与失败次数 | 无 WAL 实验模式有效 |
+| `raft_durable_pending_purges` / `raft_durable_applied_lag_max` | gauge | 屏障待回收日志组数与最大已应用未持久化位点差 | — |

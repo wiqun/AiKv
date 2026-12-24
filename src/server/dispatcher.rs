@@ -66,8 +66,12 @@ impl Dispatcher {
         args: Vec<Bytes>,
     ) -> DispatchOutcome {
         let started = Instant::now();
-        let cmd_id = lookup_bytes(&raw_cmd).map(|m| m.id);
-        match self.dispatch_inner(conn, raw_cmd, args, started).await {
+        let meta = lookup_bytes(&raw_cmd);
+        let cmd_id = meta.map(|m| m.id);
+        match self
+            .dispatch_inner(conn, raw_cmd, meta, args, started)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 let msg = err.to_resp_error();
@@ -87,10 +91,11 @@ impl Dispatcher {
         &self,
         conn: &mut ConnMeta,
         raw_cmd: Bytes,
+        meta: Option<&'static CommandMeta>,
         args: Vec<Bytes>,
         started: Instant,
     ) -> Result<DispatchOutcome> {
-        let Some(meta) = lookup_bytes(&raw_cmd) else {
+        let Some(meta) = meta else {
             return Err(Error::UnknownCommand(
                 String::from_utf8_lossy(&raw_cmd).into_owned(),
             ));

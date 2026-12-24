@@ -231,8 +231,30 @@ impl CommandEngine {
         meta: &'static CommandMeta,
         args: &[Bytes],
     ) -> Result<RespValue> {
+        let now_ms = self.clock.now_ms();
+        check_arity(meta, args.len() + 1)?;
+        if let Some(metrics) = &self.metrics {
+            // 单层直写覆盖层 + 单层统计视图, 避免只读热路径重复套两层 TxOverlay/动态分发.
+            let tracked = ReadLookupView {
+                base: view,
+                metrics,
+                now_ms,
+            };
+            let mut overlay = TxOverlay::new_direct(&tracked);
+            let mut ctx = ExecCtx {
+                engine: self,
+                overlay: &mut overlay,
+                now_ms,
+            };
+            return dispatch_category(&mut ctx, meta, args);
+        }
         let mut overlay = TxOverlay::new_direct(view);
-        self.execute_meta_in_overlay(&mut overlay, meta, args)
+        let mut ctx = ExecCtx {
+            engine: self,
+            overlay: &mut overlay,
+            now_ms,
+        };
+        dispatch_category(&mut ctx, meta, args)
     }
 }
 

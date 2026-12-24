@@ -72,6 +72,29 @@ pub struct ServerConfig {
     pub dbsize_cache_ttl_ms: u64,
 }
 
+/// 存储文件系统 I/O 后端选择.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IoBackend {
+    /// 默认标准同步 POSIX 缓冲读 (`PosixFs`).
+    #[default]
+    Posix,
+    /// 对齐 `O_DIRECT` 读, 不支持时逐文件降级缓冲读.
+    Direct,
+    /// 对齐 `O_DIRECT` + `io_uring` 批量读, 不可用时降级同步路径.
+    IoUring,
+}
+
+impl IoBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::Direct => "direct",
+            Self::IoUring => "io_uring",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
@@ -85,6 +108,16 @@ pub struct StorageConfig {
     pub compression: CompressionType,
     pub periodic_compaction_secs: u64,
     pub tombstone_grace_secs: u64,
+    /// 存储语义层有界热点点查缓存总字节上限 (`0` 表示禁用).
+    pub hot_cache_bytes: usize,
+    /// 单条热点缓存条目的最大键值字节数上限 (超过时跳过缓存).
+    pub hot_cache_max_entry_bytes: usize,
+    /// 文件系统 I/O 后端, 默认 `posix`; `direct`/`io_uring` 仅作用于 `.sst` 只读句柄.
+    pub io_backend: IoBackend,
+    /// `io_uring` 队列深度与单次批量提交上限.
+    pub io_queue_depth: usize,
+    /// Direct I/O 对齐字节数, `0` 表示按文件系统 `STATX_DIOALIGN` 自动探测.
+    pub io_alignment_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +160,8 @@ pub struct ClusterConfig {
     pub raft_log_coalesce_us: u64,
     /// 正常日志追加是否在 `RaftLogDB` 落盘时调用 `sync_data` (`SaveVote`/`TruncateAfter`/`Purge` 控制屏障始终强制刷盘).
     pub raft_sync_log: bool,
+    /// 集群模式是否关闭 `DataDB` 本地 WAL, 由 `DurableApplyBarrier` 在后台持久化屏障推进水位; 默认关闭, 仅实验验证通过后显式开启.
+    pub disable_data_wal: bool,
     /// 集群共识运行时线程数 (`0` 表示按可用核数自动伸缩到 `2..=8`).
     pub consensus_threads: usize,
     pub auto_balance_leaders: bool,
@@ -175,6 +210,11 @@ impl Default for StorageConfig {
             compression: CompressionType::Lz4,
             periodic_compaction_secs: 86_400,
             tombstone_grace_secs: 300,
+            hot_cache_bytes: 0,
+            hot_cache_max_entry_bytes: 4096,
+            io_backend: IoBackend::Posix,
+            io_queue_depth: 32,
+            io_alignment_bytes: 0,
         }
     }
 }
@@ -210,6 +250,7 @@ impl Default for ClusterConfig {
             raft_log_coalesce_ms: 0,
             raft_log_coalesce_us: 0,
             raft_sync_log: true,
+            disable_data_wal: false,
             consensus_threads: 0,
             auto_balance_leaders: true,
             bootstrap: false,
@@ -310,6 +351,23 @@ fn validate_storage(st: &StorageConfig) -> Result<()> {
     }
     if st.meta_cf_write_buffer_bytes < 64 * 1024 || st.subkey_cf_write_buffer_bytes < 64 * 1024 {
         return Err(cfg_err("CF write buffer sizes must be >= 64 KiB"));
+    }
+    if st.hot_cache_bytes > 0 && st.hot_cache_max_entry_bytes < 64 {
+        return Err(cfg_err(
+            "storage.hot_cache_max_entry_bytes must be >= 64 when hot cache is enabled",
+        ));
+    }
+    if st.io_queue_depth == 0 || st.io_queue_depth > 4096 {
+        return Err(cfg_err("storage.io_queue_depth must be in 1..=4096"));
+    }
+    if st.io_alignment_bytes != 0
+        && (st.io_alignment_bytes < 512
+            || st.io_alignment_bytes > 65536
+            || !st.io_alignment_bytes.is_power_of_two())
+    {
+        return Err(cfg_err(
+            "storage.io_alignment_bytes must be 0 or a power-of-two in 512..=65536",
+        ));
     }
     if st.compression == CompressionType::Zstd && !cfg!(feature = "zstd") {
         return Err(cfg_err(
@@ -443,6 +501,33 @@ mod tests {
         let mut cfg = AiKvConfig::for_testing();
         cfg.storage.meta_cf_write_buffer_bytes = 32 * 1024;
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+
+        let mut cfg = AiKvConfig::for_testing();
+        assert_eq!(cfg.storage.hot_cache_bytes, 0);
+        assert_eq!(cfg.storage.hot_cache_max_entry_bytes, 4096);
+        assert!(!cfg.cluster.disable_data_wal);
+        cfg.storage.hot_cache_bytes = 1024 * 1024;
+        cfg.storage.hot_cache_max_entry_bytes = 32;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.storage.hot_cache_max_entry_bytes = 64;
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = AiKvConfig::for_testing();
+        assert_eq!(cfg.storage.io_backend, IoBackend::Posix);
+        assert_eq!(cfg.storage.io_queue_depth, 32);
+        assert_eq!(cfg.storage.io_alignment_bytes, 0);
+        cfg.storage.io_queue_depth = 0;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.storage.io_queue_depth = 4097;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.storage.io_queue_depth = 64;
+        cfg.storage.io_alignment_bytes = 1000;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.storage.io_alignment_bytes = 256;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.storage.io_alignment_bytes = 512;
+        cfg.storage.io_backend = IoBackend::IoUring;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -546,6 +631,19 @@ mod tests {
         assert_eq!(parsed.cluster.consensus_threads, 0);
         assert_eq!(parsed.cluster.raft_log_coalesce_us, 0);
         assert!(parsed.cluster.raft_sync_log);
+        assert!(!parsed.cluster.disable_data_wal);
+        assert_eq!(parsed.storage.hot_cache_bytes, 0);
+        assert_eq!(parsed.storage.hot_cache_max_entry_bytes, 4096);
+        assert_eq!(parsed.storage.io_backend, IoBackend::Posix);
+        assert_eq!(parsed.storage.io_queue_depth, 32);
+        assert_eq!(parsed.storage.io_alignment_bytes, 0);
+        let io_cfg: AiKvConfig = serde_json::from_str(
+            r#"{"storage":{"io_backend":"io_uring","io_queue_depth":16,"io_alignment_bytes":4096}}"#,
+        )
+        .expect("io config json");
+        assert_eq!(io_cfg.storage.io_backend, IoBackend::IoUring);
+        assert_eq!(io_cfg.storage.io_queue_depth, 16);
+        assert_eq!(io_cfg.storage.io_alignment_bytes, 4096);
 
         let unknown = serde_json::from_str::<AiKvConfig>(r#"{"server":{"bogus":1}}"#);
         assert!(unknown.is_err());

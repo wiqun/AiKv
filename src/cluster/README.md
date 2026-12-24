@@ -6,7 +6,7 @@ MultiRaft 分布式共识与节点间通信组件, 基于 `openraft v0.10.2` 构
 
 - **做什么**:
   - 打开并管理节点级物理隔离 `RaftLogDB` (独占 `BlockCache` 与 `WriteBufferManager`, 仅共享 `DataDB` 的 `TableCache`), 每组独立热尾缓存隔离跨组竞争, 通过专用异步刷盘线程与可配置 `raft_log_coalesce_us` / `raft_sync_log` 合批刷盘后回调 `IOFlushed`, 并把 `Purge` 物理文件回收卸载至异步清理线程;
-  - 维护 `MetaRaft` + `DataGroup` 状态机 (`GroupStateMachine`), 将零拷贝 `RaftPayload::DataBatch(Bytes)` 与拆分后的 `data:{gid}:meta` 位点经无锁归属围栏直落 `DataDB`, 并通过 `storage::export_slot_ranges_staged` / `install_slot_range_from_ssts` 实现在线零关库 `Snapshot` 安装;
+  - 维护 `MetaRaft` + `DataGroup` 状态机 (`GroupStateMachine`), 将零拷贝 `RaftPayload::DataBatch(Bytes)` 经无锁归属围栏直落 `DataDB`, 并在集群无本地 WAL 实验模式下通过 `DurableApplyBarrier` 后台协调线程异步完成业务列族刷盘与 `RaftMetaCF` 水位持久化后再延迟回收日志, 通过 `storage::export_slot_ranges_staged` / `install_slot_range_from_ssts` 实现在线零关库 `Snapshot` 安装;
   - 无锁原子发布唯一权威 `RouteSnapshot`, 提供 `MOVED`/`ASK`/`CLUSTERDOWN` 路由判定, 在线动态 `SlotMigration`, 线性一致 `LeaseRead` 校验与 `PubSubHub` 全节点广播;
   - 提供通道隔离的轻量二进制 TCP `RpcTransport` 与 `AppendBatcher` 批量心跳聚合.
 - **不做什么**:

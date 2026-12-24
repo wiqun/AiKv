@@ -13,6 +13,14 @@ pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
     let sm = db.storage_metrics();
     let bc = db.block_cache_stats();
     let tc = db.table_cache_stats();
+    let hc = db.hot_cache_stats();
+    let io = db.io_runtime();
+    let ios = io.stats();
+    let io_ratio = if ios.requested_bytes > 0 {
+        ios.aligned_bytes as f64 / ios.requested_bytes as f64
+    } else {
+        0.0
+    };
     let (all_mem_tables, cur_mem_tables, num_immutable_tables) = sum_memtable_stats(&sm);
 
     let _ = write!(
@@ -30,6 +38,30 @@ pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
          table_cache_hits:{}\r\n\
          table_cache_misses:{}\r\n\
          table_cache_entries:{}\r\n\
+         hot_cache_bytes:{}\r\n\
+         hot_cache_entries:{}\r\n\
+         hot_cache_hits:{}\r\n\
+         hot_cache_misses:{}\r\n\
+         hot_cache_evictions:{}\r\n\
+         hot_cache_invalidations:{}\r\n\
+         hot_cache_skipped_large:{}\r\n\
+         hot_cache_skipped_epoch:{}\r\n\
+         hot_cache_skipped_admission:{}\r\n\
+         io_backend:{}\r\n\
+         io_effective_backend:{}\r\n\
+         io_queue_depth:{}\r\n\
+         io_batch_read_calls:{}\r\n\
+         io_batch_read_requests:{}\r\n\
+         io_batch_read_max_spans:{}\r\n\
+         io_direct_open_successes:{}\r\n\
+         io_direct_open_fallbacks:{}\r\n\
+         io_direct_read_fallbacks:{}\r\n\
+         io_uring_fallbacks:{}\r\n\
+         io_uring_batches:{}\r\n\
+         io_uring_requests:{}\r\n\
+         io_read_requested_bytes:{}\r\n\
+         io_read_aligned_bytes:{}\r\n\
+         io_read_amplification:{io_ratio:.3}\r\n\
          all_mem_tables:{all_mem_tables}\r\n\
          cur_mem_tables:{cur_mem_tables}\r\n\
          num_immutable_tables:{num_immutable_tables}\r\n\
@@ -68,6 +100,29 @@ pub(super) fn write_aidb_section(out: &mut String, ctx: &ServerContext) {
         tc.hits,
         tc.misses,
         db.table_cache_entries(),
+        hc.bytes,
+        hc.entries,
+        hc.hits,
+        hc.misses,
+        hc.evictions,
+        hc.invalidations,
+        hc.skipped_large,
+        hc.skipped_epoch,
+        hc.skipped_admission,
+        io.backend_name(),
+        io.effective_name(),
+        io.queue_depth(),
+        ios.batch_read_calls,
+        ios.batch_read_requests,
+        ios.batch_read_max_spans,
+        ios.direct_open_successes,
+        ios.direct_open_fallbacks,
+        ios.direct_read_fallbacks,
+        ios.io_uring_fallbacks,
+        ios.io_uring_batches,
+        ios.io_uring_requests,
+        ios.requested_bytes,
+        ios.aligned_bytes,
         sm.num_snapshots,
         sm.num_running_flushes,
         sm.num_running_compactions,
@@ -217,7 +272,11 @@ fn write_raft_log_metrics(out: &mut String, rl: &crate::cluster::RaftLogMetrics)
          raft_log_wal_written_bytes:{}\r\n\
          raft_log_wal_bytes:{}\r\n\
          raft_log_wal_files:{}\r\n\
-         raft_log_write_stall_count:{}\r\n",
+         raft_log_write_stall_count:{}\r\n\
+         raft_durable_flush_batches:{}\r\n\
+         raft_durable_flush_failures:{}\r\n\
+         raft_durable_pending_purges:{}\r\n\
+         raft_durable_applied_lag_max:{}\r\n",
         rl.storage.total_sst_bytes,
         rl.block_cache_usage_bytes,
         rl.write_buffer_manager_used_bytes,
@@ -225,5 +284,9 @@ fn write_raft_log_metrics(out: &mut String, rl: &crate::cluster::RaftLogMetrics)
         rl.storage.total_wal_bytes,
         rl.storage.wal_file_count,
         rl.write_stall_count,
+        rl.barrier_flush_batches,
+        rl.barrier_flush_failures,
+        rl.barrier_pending_purges,
+        rl.barrier_max_applied_durable_lag,
     );
 }

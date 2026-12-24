@@ -46,6 +46,7 @@ flowchart LR
 | `aikv_connections_received_total` | counter | — | 累计接收连接数 | `total_connections_received` |
 | `aikv_connections_rejected_total` | counter | — | 累计拒绝连接数 | `rejected_connections` |
 | `aikv_memory_rss_bytes` | gauge | — | bytes, 进程 RSS | `used_memory_rss` |
+| `aikv_cgroup_memory_bytes` | gauge | — | bytes, 当前 cgroup 内存用量 | `used_memory_cgroup` |
 | `aikv_memory_lua_bytes` | gauge | — | bytes, Lua VM 内存 | `used_memory_lua` |
 | `aikv_cached_scripts` | gauge | — | 当前缓存 Lua 脚本数 | `number_of_cached_scripts` |
 | `aikv_commands_processed_total` | counter | — | 累计执行命令总数 | `total_commands_processed` |
@@ -91,6 +92,31 @@ flowchart LR
 | `aidb_cf_{sst_bytes,pending_compaction_bytes,estimate_keys}` | gauge | `cf` | 按 CF 统计的 SST 体积, 待压实字节与估算键数 |
 | `aidb_cf_level_files` | gauge | `cf`, `level` | 按 CF 与层级 (`L0`..`L6`) 统计的 SST 文件数 |
 
+### 3.4 语义层热键缓存 (`aikv_hot_cache_*`)
+
+| 指标名 | TYPE | 标签 | 单位/语义 |
+| :--- | :--- | :--- | :--- |
+| `aikv_hot_cache_bytes` | gauge | — | bytes, 热键缓存当前占用字节数 |
+| `aikv_hot_cache_entries` | gauge | — | 当前缓存条目数 |
+| `aikv_hot_cache_hits_total` / `misses_total` | counter | — | 点查与批量点查命中与未命中次数 |
+| `aikv_hot_cache_insertions_total` | counter | — | 回填插入次数 |
+| `aikv_hot_cache_evictions_total` | counter | — | 容量淘汰条目数 |
+| `aikv_hot_cache_invalidations_total` | counter | — | 提交后失效移除条目数 |
+| `aikv_hot_cache_skipped_large_total` / `skipped_epoch_total` / `skipped_admission_total` | counter | — | 超过条目阈值跳过次数/并发失效回填拒绝次数与二次命中/频率准入拒绝次数 |
+
+### 3.5 I/O 适配器 (`aikv_io_*`)
+
+| 指标名 | TYPE | 标签 | 单位/语义 |
+| :--- | :--- | :--- | :--- |
+| `aikv_io_batch_read_calls_total` / `requests_total` | counter | — | 适配器批量读调用次数与请求跨度数 |
+| `aikv_io_batch_read_max_spans` | gauge | — | 单次批量读最大跨度数 |
+| `aikv_io_direct_open_successes_total` / `open_fallbacks_total` / `read_fallbacks_total` | counter | — | `O_DIRECT` 打开成功, 打开降级与读降级次数 |
+| `aikv_io_uring_fallbacks_total` / `batches_total` / `requests_total` | counter | — | `io_uring` 降级次数, 提交批次数与请求跨度数 |
+| `aikv_io_read_requested_bytes_total` / `aligned_bytes_total` | counter | — | Direct I/O 请求字节与对齐读取字节 |
+| `aikv_io_read_amplification_ratio` | gauge | — | 对齐读放大比 (`aligned / requested`, 无请求为 0) |
+| `aikv_io_queue_depth` | gauge | — | `io_uring` 队列深度配置 |
+| `aikv_io_backend` | gauge | `backend`, `effective` | 当前配置与生效 I/O 后端 (值为 1) |
+
 ### 3.3 集群与 `RaftLogDB` (仅集群模式输出)
 
 | 指标名 | TYPE | 标签 | 语义 |
@@ -106,6 +132,8 @@ flowchart LR
 | `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
 | `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `RaftLogDB` 当前存活 WAL 字节数与文件个数 |
 | `aikv_raft_log_group_cache_{entries,bytes}` | gauge | — | `RaftLogDB` 每组热尾缓存条目数与估算数据字节数 |
+| `aidb_raft_durable_flush_batches_total` / `aidb_raft_durable_flush_failures_total` | counter | — | 持久化屏障批量刷盘次数与失败次数 (`disable_data_wal=true`) |
+| `aidb_raft_durable_pending_purges` / `aidb_raft_durable_applied_lag_max` | gauge | — | 待回收日志组数与最大已应用未持久化位点差 |
 
 ---
 

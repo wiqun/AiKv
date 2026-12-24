@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 
 use aidb::{
     BlockCache, CacheStats, ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, DB,
-    DBIterator, DBSharedResources, DEFAULT_CF_ID, DEFAULT_CF_NAME, DbOptions,
+    DBIterator, DBSharedResources, DEFAULT_CF_ID, DEFAULT_CF_NAME, DbOptions, FileSystem,
     IngestExternalFileOptions, ReadOptions, SliceTransform, Snapshot, Statistics, StatsSnapshot,
     TableCache, WriteBatch, WriteBufferManager, WriteOptions,
 };
@@ -15,6 +15,8 @@ use bytes::Bytes;
 use crate::common::{Result, StorageConfig};
 use crate::storage::batch::{CfKind, EncodedStorageOp, StorageBatch, StorageOp};
 use crate::storage::filters::{MetaFilter, SubkeyFilter};
+use crate::storage::hot_cache::{CacheInvalidation, HotCacheLookup, HotCacheStats, HotKeyCache};
+use crate::storage::io::IoRuntime;
 use crate::storage::view::{ScanVisitor, StoreView};
 
 pub const SUBKEY_CF_NAME: &str = "subkey";
@@ -29,6 +31,10 @@ pub struct DataDB {
     table_cache: Arc<TableCache>,
     write_buffer_manager: Arc<WriteBufferManager>,
     sync_wal_default: bool,
+    disable_wal: bool,
+    hot_cache: Option<Arc<HotKeyCache>>,
+    fs: Arc<dyn FileSystem>,
+    io: IoRuntime,
 }
 
 pub struct DataSnapshot<'a> {
@@ -45,7 +51,16 @@ pub struct OwnedDataSnapshot {
 
 impl DataDB {
     pub fn open(dir: impl AsRef<Path>, cfg: &StorageConfig) -> Result<Self> {
-        Self::open_inner(dir, cfg, None)
+        Self::open_inner(dir, cfg, None, false)
+    }
+
+    /// 以指定本地 WAL 模式打开实例; `disable_wal = true` 时关闭 `DataDB` 本地 WAL 与启动 WAL 重放, 由上层持久化屏障负责水位落盘.
+    pub fn open_with_wal_mode(
+        dir: impl AsRef<Path>,
+        cfg: &StorageConfig,
+        disable_wal: bool,
+    ) -> Result<Self> {
+        Self::open_inner(dir, cfg, None, disable_wal)
     }
 
     pub fn open_with_clock(
@@ -53,13 +68,14 @@ impl DataDB {
         cfg: &StorageConfig,
         clock: Arc<AtomicU64>,
     ) -> Result<Self> {
-        Self::open_inner(dir, cfg, Some(clock))
+        Self::open_inner(dir, cfg, Some(clock), false)
     }
 
     fn open_inner(
         dir: impl AsRef<Path>,
         cfg: &StorageConfig,
         clock: Option<Arc<AtomicU64>>,
+        disable_wal: bool,
     ) -> Result<Self> {
         let stats = Arc::new(Statistics::new());
         let block_cache =
@@ -74,9 +90,12 @@ impl DataDB {
             table_cache: Some(Arc::clone(&table_cache)),
             write_buffer_manager: Some(Arc::clone(&wbm)),
         };
+        let (fs, io) = IoRuntime::build(cfg);
         let db_opts = DbOptions {
             max_open_files: cfg.table_cache_capacity,
+            use_wal: !disable_wal,
             statistics: Some(stats),
+            fs: Some(Arc::clone(&fs)),
             ..DbOptions::default()
         };
         let cfs = build_cf_descriptors(cfg, clock);
@@ -84,6 +103,12 @@ impl DataDB {
         let meta_cf = db.default_cf_handle();
         let subkey_cf = require_cf(&db, SUBKEY_CF_NAME)?;
         let raft_meta_cf = require_cf(&db, RAFT_META_CF_NAME)?;
+        let hot_cache = (cfg.hot_cache_bytes > 0).then(|| {
+            Arc::new(HotKeyCache::new(
+                cfg.hot_cache_bytes,
+                cfg.hot_cache_max_entry_bytes,
+            ))
+        });
         Ok(Self {
             db,
             meta_cf,
@@ -93,7 +118,33 @@ impl DataDB {
             table_cache,
             write_buffer_manager: wbm,
             sync_wal_default: cfg.sync_wal,
+            disable_wal,
+            hot_cache,
+            fs,
+            io,
         })
+    }
+
+    pub fn wal_disabled(&self) -> bool {
+        self.disable_wal
+    }
+
+    pub(crate) fn file_system(&self) -> Arc<dyn FileSystem> {
+        Arc::clone(&self.fs)
+    }
+
+    pub(crate) fn io_runtime(&self) -> &IoRuntime {
+        &self.io
+    }
+
+    pub(crate) fn hot_cache_enabled(&self) -> bool {
+        self.hot_cache.is_some()
+    }
+
+    pub(crate) fn hot_cache_stats(&self) -> HotCacheStats {
+        self.hot_cache
+            .as_ref()
+            .map_or_else(HotCacheStats::default, |cache| cache.stats())
     }
 
     pub(crate) fn cf_handle(&self, cf: CfKind) -> &ColumnFamilyHandle {
@@ -122,12 +173,10 @@ impl DataDB {
                 }
             }
         }
-        let wo = WriteOptions {
-            sync: sync || self.sync_wal_default,
-            disable_wal: false,
-            no_slowdown: false,
-        };
-        self.db.write(&wo, wb)?;
+        self.commit_raw_batch(wb, sync)?;
+        if let Some(cache) = &self.hot_cache {
+            invalidate_storage_ops(cache, batch.ops());
+        }
         Ok(())
     }
 
@@ -163,16 +212,37 @@ impl DataDB {
         }
     }
 
-    pub fn write_raw_batch(&self, wb: WriteBatch, sync: bool) -> Result<()> {
+    fn commit_raw_batch(&self, wb: WriteBatch, sync: bool) -> Result<()> {
         if wb.is_empty() {
             return Ok(());
         }
         let wo = WriteOptions {
             sync: sync || self.sync_wal_default,
-            disable_wal: false,
+            disable_wal: self.disable_wal,
             no_slowdown: false,
         };
         self.db.write(&wo, wb)?;
+        Ok(())
+    }
+
+    pub fn write_raw_batch(&self, wb: WriteBatch, sync: bool) -> Result<()> {
+        self.commit_raw_batch(wb, sync)?;
+        if let Some(cache) = &self.hot_cache {
+            cache.clear_all();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_raw_batch_with_invalidation(
+        &self,
+        wb: WriteBatch,
+        sync: bool,
+        invalidations: &[CacheInvalidation],
+    ) -> Result<()> {
+        self.commit_raw_batch(wb, sync)?;
+        if let Some(cache) = &self.hot_cache {
+            cache.apply_invalidations(invalidations);
+        }
         Ok(())
     }
 
@@ -181,11 +251,38 @@ impl DataDB {
         if batch.is_empty() {
             return Ok(());
         }
+        let cache_enabled = self.hot_cache.is_some();
         let mut wb = WriteBatch::with_capacity(batch.len());
+        let mut invalidations = Vec::new();
         for op in batch.into_ops() {
-            self.push_storage_op(&mut wb, op);
+            match op {
+                StorageOp::Put { cf, key, value } => {
+                    let key_bytes = Bytes::from(key);
+                    if cache_enabled {
+                        invalidations.push(CacheInvalidation::Key(cf, key_bytes.clone()));
+                    }
+                    wb.put_cf_bytes(self.cf_handle(cf), key_bytes, Bytes::from(value));
+                }
+                StorageOp::Delete { cf, key } => {
+                    let key_bytes = Bytes::from(key);
+                    if cache_enabled {
+                        invalidations.push(CacheInvalidation::Key(cf, key_bytes.clone()));
+                    }
+                    wb.delete_cf_bytes(self.cf_handle(cf), key_bytes);
+                }
+                StorageOp::DeleteRange { cf, start, end } => {
+                    if cache_enabled {
+                        invalidations.push(CacheInvalidation::ClearCf(cf));
+                    }
+                    wb.delete_range_cf_bytes(
+                        self.cf_handle(cf),
+                        Bytes::from(start),
+                        Bytes::from(end),
+                    );
+                }
+            }
         }
-        self.write_raw_batch(wb, sync)
+        self.write_raw_batch_with_invalidation(wb, sync, &invalidations)
     }
 
     pub fn snapshot(&self) -> DataSnapshot<'_> {
@@ -204,8 +301,23 @@ impl DataDB {
     }
 
     pub fn flush_all(&self) -> Result<()> {
-        self.db.flush_cf(&self.meta_cf)?;
-        self.db.flush_cf(&self.subkey_cf)?;
+        self.db.flush_all_cfs()?;
+        Ok(())
+    }
+
+    pub fn flush_all_cfs(&self) -> Result<()> {
+        self.db.flush_all_cfs()?;
+        Ok(())
+    }
+
+    /// 仅刷盘业务数据列族 (`MetaCF` 与 `SubkeyCF`) 并提交 `Manifest`, 供上层持久化应用屏障先落业务数据.
+    pub fn flush_data_cfs(&self) -> Result<()> {
+        self.db.flush_cfs(&[&self.meta_cf, &self.subkey_cf])?;
+        Ok(())
+    }
+
+    /// 单独刷盘 `RaftMetaCF` 并等待其 `Manifest` 持久化完成.
+    pub fn flush_raft_meta_cf(&self) -> Result<()> {
         self.db.flush_cf(&self.raft_meta_cf)?;
         Ok(())
     }
@@ -223,6 +335,9 @@ impl DataDB {
             &[path.to_path_buf()],
             IngestExternalFileOptions::default(),
         )?;
+        if let Some(cache) = &self.hot_cache {
+            cache.clear_cf(cf);
+        }
         Ok(())
     }
 
@@ -419,8 +534,36 @@ impl SliceTransform for SubkeyPrefixExtractor {
     }
 }
 
+fn invalidate_storage_ops(cache: &HotKeyCache, ops: &[StorageOp]) {
+    for op in ops {
+        match op {
+            StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key } => {
+                cache.invalidate_key(*cf, key);
+            }
+            StorageOp::DeleteRange { cf, .. } => cache.clear_cf(*cf),
+        }
+    }
+}
+
 impl StoreView for DataDB {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+        if let Some(cache) = &self.hot_cache
+            && let Some(lookup) = cache.lookup(cf, key)
+        {
+            match lookup {
+                HotCacheLookup::Hit(value) => return Ok(Some(value)),
+                HotCacheLookup::Miss(token) => {
+                    let slice =
+                        self.db
+                            .get_pinned_cf(&ReadOptions::default(), self.cf_handle(cf), key)?;
+                    let out = slice.map(|s| s.into_bytes());
+                    if let Some(value) = &out {
+                        cache.insert_if_current(cf, key, value.clone(), token);
+                    }
+                    return Ok(out);
+                }
+            }
+        }
         let slice = self
             .db
             .get_pinned_cf(&ReadOptions::default(), self.cf_handle(cf), key)?;
@@ -428,6 +571,45 @@ impl StoreView for DataDB {
     }
 
     fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        if let Some(cache) = &self.hot_cache
+            && matches!(cf, CfKind::Meta | CfKind::Subkey)
+        {
+            let mut out: Vec<Option<Bytes>> = Vec::with_capacity(keys.len());
+            let mut pending: Vec<(
+                usize,
+                Option<crate::storage::hot_cache::HotCacheToken>,
+                &[u8],
+            )> = Vec::new();
+            for (idx, &key) in keys.iter().enumerate() {
+                match cache.lookup(cf, key) {
+                    Some(HotCacheLookup::Hit(value)) => out.push(Some(value)),
+                    Some(HotCacheLookup::Miss(token)) => {
+                        out.push(None);
+                        pending.push((idx, Some(token), key));
+                    }
+                    None => {
+                        out.push(None);
+                        pending.push((idx, None, key));
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let key_refs: Vec<&[u8]> = pending.iter().map(|(_, _, key)| *key).collect();
+                let slices = self.db.multi_get_pinned_cf(
+                    &ReadOptions::default(),
+                    self.cf_handle(cf),
+                    &key_refs,
+                )?;
+                for ((idx, token, key), slice) in pending.into_iter().zip(slices) {
+                    let value = slice.map(|s| s.into_bytes());
+                    if let (Some(value), Some(token)) = (&value, token) {
+                        cache.insert_if_current(cf, key, value.clone(), token);
+                    }
+                    out[idx] = value;
+                }
+            }
+            return Ok(out);
+        }
         let slices =
             self.db
                 .multi_get_pinned_cf(&ReadOptions::default(), self.cf_handle(cf), keys)?;

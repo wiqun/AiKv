@@ -125,8 +125,19 @@ impl StorageBatch {
         self.ops
     }
 
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.ops.truncate(len);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + self.ops.len() * 24);
+        let cap = self.ops.iter().fold(4usize, |acc, op| {
+            acc.saturating_add(match op {
+                StorageOp::Put { key, value, .. } => 10 + key.len() + value.len(),
+                StorageOp::Delete { key, .. } => 6 + key.len(),
+                StorageOp::DeleteRange { start, end, .. } => 10 + start.len() + end.len(),
+            })
+        });
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&(self.ops.len() as u32).to_be_bytes());
         for op in &self.ops {
             encode_op(&mut out, op);
@@ -314,6 +325,33 @@ mod tests {
             StorageBatch::decode(&[0xff]),
             Err(Error::Codec(_))
         ));
+    }
+
+    #[test]
+    fn storage_batch_encode_preallocates_exact_capacity() {
+        let mut batch = StorageBatch::new();
+        let expected_empty = 4usize;
+        assert_eq!(batch.encode().capacity(), expected_empty);
+
+        batch.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: b"key".to_vec(),
+            value: b"value".to_vec(),
+        });
+        batch.push(StorageOp::Delete {
+            cf: CfKind::Subkey,
+            key: b"del".to_vec(),
+        });
+        batch.push(StorageOp::DeleteRange {
+            cf: CfKind::RaftMeta,
+            start: b"a".to_vec(),
+            end: b"zz".to_vec(),
+        });
+        let expected = 4 + (10 + 3 + 5) + (6 + 3) + (10 + 1 + 2);
+        let raw = batch.encode();
+        assert_eq!(raw.len(), expected);
+        assert_eq!(raw.capacity(), expected);
+        assert_eq!(StorageBatch::decode(&raw).expect("decode"), batch);
     }
 
     #[test]

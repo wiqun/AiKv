@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "aidb"
 version = "2.0.0-rc.1"
-source = "git+https://github.com/wiqun/AiDb?branch=main#7d58666d35c5ee738b52233554c32b8e30b30bee"
+source = "git+https://github.com/wiqun/AiDb?branch=main#427dff1b3e16ce866c8344380a7aaea660b0b1c0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -30,10 +30,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aidb-io"
+version = "0.1.0"
+dependencies = [
+ "aidb",
+ "bytes",
+ "libc",
+ "parking_lot",
+]
+
+[[package]]
 name = "aikv"
 version = "2.0.0-rc.1"
 dependencies = [
  "aidb",
+ "aidb-io",
  "arc-swap",
  "bytes",
  "crc32c",

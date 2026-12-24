@@ -21,7 +21,7 @@ flowchart LR
 ## 2. 通道隔离 `RpcTransport` 与 `AppendBatcher`
 
 - **全双工缓冲批写二进制帧**: `[len:4B BE][req_id:8B BE][postcard_body]` 运行在原生 `tokio` TCP 全双工分离读写连接之上, 上限 `64 MiB`; 读端使用可取消安全的连续预读缓冲 (`FrameReader`) 零碎片解析帧并直接向挂起等待者传递 `Bytes` 切片; 客户端与服务端写路径每轮合并最多 `64` 帧 (`256 KiB`) 为单次 `write_all` 系统调用; 服务端单连接使用有限并发在途池 (`1024`) 在当前任务内驱动响应, 消除逐帧任务创建开销并保持断连自动重连.
-- **三通道防队头阻塞与流水线复制**: 按 `(NodeId, ChannelKind)` 隔离 `Replication`, `Heartbeat` 与 `Snapshot` 连接; 复制通道通过 `stream_append` 支持有界并发流水线 (`16` in-flight), 服务端按 `DataGroup` 保序消费.
+- **三通道防队头阻塞与流水线复制**: 按 `(NodeId, ChannelKind)` 隔离 `Replication`, `Heartbeat` 与 `Snapshot` 连接; 复制通道通过 `stream_append` 支持有界并发流水线 (`64` in-flight), 服务端按 `DataGroup` 保序消费.
 - **心跳合批 (`AppendBatcher`)**: 关闭组内独立定时心跳 (`enable_heartbeat = false`), 节点级统一定时器触发全组心跳并经 `AppendBatcher` 按 `1 ms` 窗口合并为单条 `RpcRequest::AppendBatch`, 服务端并发分发各组心跳请求, 消除 MultiRaft 心跳风暴.
 - **集群 `Pub/Sub` 广播**: `ClusterNode::publish_cluster_pubsub` 先本地投递 `PubSubHub`, 并通过 `RpcTransport` 并发广播 `RpcRequest::PubSubBroadcast` 至集群其余节点.
 

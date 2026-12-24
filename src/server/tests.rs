@@ -416,6 +416,10 @@ async fn srv_info_01_default_all_13_sections_and_filtering() {
     let aidb_txt = String::from_utf8_lossy(&aidb_raw);
     assert!(aidb_txt.contains("# AiDb"));
     assert!(!aidb_txt.contains("# Server"));
+    assert!(aidb_txt.contains("io_backend:posix\r\n"));
+    assert!(aidb_txt.contains("io_effective_backend:posix\r\n"));
+    assert!(aidb_txt.contains("io_queue_depth:32\r\n"));
+    assert!(aidb_txt.contains("io_read_amplification:0.000\r\n"));
 
     let RespValue::BulkString(Some(multi_raw)) = cli
         .send_cmd(&[b"INFO", b"COMMANDSTATS", b"errorstats"])

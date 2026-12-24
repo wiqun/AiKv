@@ -1,6 +1,6 @@
 //! `RaftLogDB` 单元测试 (`CLU-LOG-01` ~ `CLU-LOG-06`).
 
-use aidb::{WriteBatch, WriteOptions};
+use aidb::{ReadOptions, WriteBatch, WriteOptions};
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
 use tempfile::tempdir;
@@ -397,5 +397,123 @@ async fn clu_log_07_microsecond_coalesce_async_sync_log_and_nonblocking_purge() 
             .last_log_id
             .map(|l| l.index()),
         Some(21)
+    );
+}
+
+#[tokio::test]
+async fn clu_log_08_purge_meta_watermark_remains_monotonic() {
+    let dir = tempdir().expect("tmp8");
+    let cfg = AiKvConfig::for_testing().cluster;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut g1 = log_db.group_log_store(1);
+    for idx in 1..=20u64 {
+        let entry = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        let (tx, rx) = ClusterTypeConfig::oneshot();
+        g1.append(std::iter::once(entry), IOFlushed::signal(tx))
+            .await
+            .expect("append");
+        rx.await.expect("cb").expect("io ok");
+    }
+    g1.purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), 10))
+        .await
+        .expect("purge 10");
+    g1.purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), 5))
+        .await
+        .expect("stale lower purge");
+    let state = g1.get_log_state().await.expect("state");
+    assert_eq!(
+        state.last_purged_log_id.map(|id| id.index()),
+        Some(10),
+        "out-of-order lower purge must not regress TAG_PURGED"
+    );
+    assert_eq!(
+        g1.try_get_log_entries(11..=20).await.expect("kept").len(),
+        10
+    );
+}
+
+#[tokio::test]
+async fn clu_log_09_stale_deferred_purge_after_group_remove_is_ignored() {
+    let dir = tempdir().expect("tmp9");
+    let cfg = AiKvConfig::for_testing().cluster;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut g1_old = log_db.group_log_store(1);
+    let entry = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), 5));
+    let (tx, rx) = ClusterTypeConfig::oneshot();
+    g1_old
+        .append(std::iter::once(entry), IOFlushed::signal(tx))
+        .await
+        .expect("append");
+    rx.await.expect("cb").expect("io ok");
+    log_db.purge_group_all(1).await.expect("remove group all");
+    g1_old
+        .purge(ClusterLogId::new(ClusterLeaderId::new(1, 1), 5))
+        .await
+        .expect("stale purge skipped");
+    let raw = log_db
+        .db
+        .get_cf(
+            &ReadOptions::default(),
+            &log_db.cf,
+            &encode_meta_key(1, TAG_PURGED),
+        )
+        .expect("read purged meta");
+    assert!(
+        raw.is_none(),
+        "stale cache purge must not recreate TAG_PURGED"
+    );
+}
+
+#[tokio::test]
+async fn clu_log_10_coalesced_signal_callbacks_all_complete_and_persist() {
+    let dir = tempfile::tempdir().expect("tmp10");
+    let mut cfg = crate::common::AiKvConfig::for_testing().cluster;
+    cfg.raft_log_coalesce_us = 20_000;
+    let log_db = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("open"));
+    let mut g1 = log_db.group_log_store(1);
+    let mut rxs = Vec::new();
+    for idx in 1..=8u64 {
+        let entry = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        let (tx, rx) = ClusterTypeConfig::oneshot();
+        g1.append(std::iter::once(entry), IOFlushed::signal(tx))
+            .await
+            .expect("append");
+        rxs.push(rx);
+    }
+    for rx in rxs {
+        rx.await.expect("signal callback").expect("io ok");
+    }
+    g1.save_committed(Some(ClusterLogId::new(ClusterLeaderId::new(1, 1), 8)))
+        .await
+        .expect("commit");
+    g1.save_vote(&ClusterVote::new(1, 1))
+        .await
+        .expect("barrier");
+    drop(g1);
+    drop(log_db);
+
+    let reopened = Arc::new(RaftLogDB::open(dir.path(), &cfg, None).expect("reopen"));
+    let mut g1_r = reopened.group_log_store(1);
+    assert_eq!(
+        g1_r.get_log_state()
+            .await
+            .expect("state")
+            .last_log_id
+            .map(|l| l.index()),
+        Some(8)
+    );
+    assert_eq!(
+        g1_r.read_committed()
+            .await
+            .expect("committed")
+            .map(|l| l.index()),
+        Some(8)
+    );
+    assert_eq!(
+        g1_r.try_get_log_entries(1..=8)
+            .await
+            .expect("entries")
+            .len(),
+        8
     );
 }

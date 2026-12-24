@@ -25,7 +25,7 @@ flowchart LR
 - **单库与运维命令**:
   - `SELECT 0` 返回 `+OK`, 非零库返回越界错误;
   - `CLIENT SETINFO`/`SETNAME`/`GETNAME`/`ID`, `INFO [section ...]`, `CONFIG GET <pattern>`, `CONFIG SET slowlog-*`, `SLOWLOG GET|LEN|RESET`, `COMMAND [COUNT|INFO|DOCS]`, `SAVE`/`BGSAVE`, `SHUTDOWN [SAVE|NOSAVE]`;
-  - `INFO` 支持 `all` / `default` 全量输出或按 `server`, `clients`, `memory`, `stats`, `latency`, `storage`, `cluster`, `keyspace` 过滤, 其中 `# Memory` 暴露进程 `RSS` 内存, `# Latency` 暴露 `ServerMetrics` 各操作微秒分位, `# Storage` 暴露 `DataDB` 存储引擎统计与缓存指标;
+  - `INFO` 支持 `all` / `default` / `everything` 全量输出或按 `server`, `clients`, `memory`, `persistence`, `stats`, `replication`, `cpu`, `commandstats`, `latencystats`, `errorstats`, `cluster`, `keyspace`, `aidb` 过滤, 其中 `# Memory` 暴露进程 `RSS`, cgroup 内存与 Lua 内存, `# LatencyStats` 暴露按命令耗时分位, `# AiDb` 暴露 `DataDB` 存储引擎统计, 缓存指标与热键缓存观测;
   - 单机模式下 `CLUSTER *` 返回 `"ERR This instance has cluster support disabled"`.
 - **`PubSubHub` 实时推送**:
   - 首次 `SUBSCRIBE` 时在 `PubSubHub` 注册连接级有界异步推送通道; 订阅态下仅放行 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`QUIT`;

@@ -170,7 +170,10 @@ impl LockManager {
         stripes.sort_unstable();
         stripes.dedup();
         if stripes.len() == 1 {
-            let key_guard = Arc::clone(&self.key_locks[stripes[0]]).lock_owned().await;
+            let key_guard = match Arc::clone(&self.key_locks[stripes[0]]).try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => Arc::clone(&self.key_locks[stripes[0]]).lock_owned().await,
+            };
             return WriteLockGuard {
                 _key_guards: KeyGuards::One(key_guard),
                 _slot_read_guards: SlotReadGuards::None,

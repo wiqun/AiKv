@@ -83,10 +83,16 @@ impl MetaStateMachine {
             value: raw,
         });
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.apply_batch(&batch, true))
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .map_err(|e| io::Error::other(e.to_string()))
+        tokio::task::spawn_blocking(move || -> crate::common::Result<()> {
+            db.apply_batch(&batch, true)?;
+            if db.wal_disabled() {
+                db.flush_raft_meta_cf()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .map_err(|e| io::Error::other(e.to_string()))
     }
 }
 

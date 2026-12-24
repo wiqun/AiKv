@@ -9,8 +9,8 @@
 1. **Preflight**: `PING`, 自动探测 `CLUSTER SLOTS` 与 `JSON.*`/`ATOM.EXEC` 能力 (不支持的扩展场景自动记 `SKIP` 而不中断全套); 集群模式下按全部独立槽段轮询交错构造覆盖全部 `DataGroup` 的 `(endpoint, tag)` 配对路由表.
 2. **Seed (可选)**: 按场景向去重节点预加载 Lua 脚本并向全部分片标签灌入底库 (`--skip-seed` 可复用已有数据).
 3. **Warmup (可选)**: 支持 `fixed` 固定时长与 `steady` 滑动窗口收敛检测 (`QPS` 极差 `<= 5%`).
-4. **Measure**: 多进程 + `selectors` 非阻塞 raw RESP2 发压, 内置发压端 CPU `>= 80%` 饱和预警.
-5. **Report**: 采集起止 `/metrics` 差值 (无 `/metrics` 时回退 `INFO`) 并生成带精确 `from`/`to` 时间窗的 Grafana 面板直达链接.
+4. **Measure**: 多进程 + `selectors` 非阻塞 raw RESP2 发压, 内置发压端 CPU `>= 80%` 饱和预警; 饱和阶段的 QPS 仅反映压测端上限, 容量对比需扩大发压进程可用 CPU 核数并单独标注新口径.
+5. **Report**: 采集起止 `/metrics` 差值 (含写放大, `WAL`/Flush/Compaction 字节, 进程 RSS 与 cgroup 内存, `BlockCache`/热键缓存命中率与读 `P50/P99/P99.9`; 无 `/metrics` 时回退 `INFO`) 并生成带精确 `from`/`to` 时间窗的 Grafana 面板直达链接.
 6. **Cleanup (可配)**: 默认 `--cleanup prefix` 安全按前缀 `SCAN` + `DEL` 清理 (也支持 `flush` 与 `none`).
 
 ## 2. 执行命令

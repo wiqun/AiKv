@@ -25,5 +25,15 @@ cargo test --lib cluster::
 | [W] `GroupRegistry` 动态启停与离组存储清理 | 动态 `ensure_group` 写入后执行 `remove_group` 卸载组实例 | 共识组停机并摘除 `AppendWorkerPool`, `RaftLogDB` 与 `DataDB` 对应槽位及 `RaftMetaCF` 彻底清空 |
 | [W] `MetaRaft` Voter 上限与 Learner 递补 | 3 节点集群加入第 4 节点后移除 1 个 Voter | 第 4 节点以 `MetaRaft` Learner 加入; 摘除 Voter 时剩余 Learner 自动递补为 Voter |
 | [W] `MembershipReconciler` 在线扩缩容 3->4->3 | 4 节点加入后触发均衡扩容, 随后排空第 4 节点并摘除 | 并发写入下 6 个 `DataGroup` 均保持 3 副本均衡分布, 排空后第 4 节点副本归零且数据零丢失 |
+| [W] 合批窗口内多条独立 `Signal` 回调完整确认 | 设置 `raft_log_coalesce_us = 20_000` 后连续追加 8 条日志并等待全部独立 `Signal` 回调 | 8 条日志回调全部成功且关库重开后索引与提交位点完整恢复 |
 | [W] `RaftLogDB` 微秒合批, 异步日志开关与非阻塞 `Purge` | 设置 `raft_log_coalesce_us = 3_000` 与 `raft_sync_log = false`, 并发多组 `append` 与 `save_committed`, 并穿插 `purge` 与邻组追加后重开 | 合并刷盘与非阻塞异步物理文件回收互不阻塞邻组追加, 重开后两组索引与提交位点完整恢复 |
 | [W] `DataStateMachine` 零拷贝流式应用与元信息拆键恢复 | 分别写入 `Membership` 变更与含跨组过滤键的 `DataBatch(Bytes)`, 删除后验证 `DataBatch` 不重写成员键并重开状态机 | 本组键正常落盘, 异组过期键被无锁围栏跳过, `data:{gid}:meta` 与 `data:{gid}:membership` 重开准确恢复 |
+| [W] 无本地 WAL 状态机应用在持久化屏障后重开恢复 | 以 `open_with_wal_mode(..., true)` 打开 `DataDB` 并经 `DataStateMachine::open_with_barrier` 应用批次, 断言本地 WAL 字节为 `0` 后执行屏障再重开 | 普通应用不写本地 WAL; 屏障前仅内存可见, 屏障后业务数据与 `data:{gid}:meta` 位点完整恢复 |
+| [W] 日志裁剪屏障先刷盘业务数据与位点 [Regression] | 在无 WAL `DataDB` 写入键并注册组应用位点后经 `RaftLogDB::open_with_barrier` 的 `GroupLogStore::purge` 执行裁剪并等待延迟回收完成 | 物理日志裁剪前先完成业务列族刷盘与位点持久化, 重开后业务键与应用位点均可见 |
+| [W] 慢刷盘期间 `purge` 不阻塞 RaftCore [Regression] | 持有屏障刷盘锁模拟慢刷盘后调用 `GroupLogStore::purge` | `purge` 100ms 内返回, 日志在持久化完成后才被回收 |
+| [W] 多组 purge 合批刷盘 | 在刷盘锁保护下同一窗口向两个组入队延迟裁剪请求后释放 | 后台协调器仅执行 1 个刷盘批次并完成两组持久化水位与日志回收 |
+| [W] 屏障刷盘失败保留日志并可重试 [Regression] | 注入首次刷盘失败后执行 `purge`, 随后再次 `purge` | 首次失败不推进持久化位点且不删除日志; 重试成功后日志正常回收 |
+| [W] 屏障拒绝位点落后于裁剪索引 | 向屏障注册较早应用位点后对更晚日志索引执行 `flush_group_until` | 屏障返回错误且不提交 `RaftMetaCF` 位点, 阻止日志提前裁剪 |
+| [W] 乱序日志裁剪水位单调 | 对同一组先 `purge(10)` 再下发较小的 `purge(5)` 并读取日志状态 | 已持久化 `TAG_PURGED` 保持 `10` 不回退, `11..=20` 日志保持完整 |
+| [W] 旧组句柄延迟回收跳过 | 追加组日志后执行 `purge_group_all`, 再从旧组句柄发起 `purge(5)` | 旧缓存句柄不再匹配当前组, 跳过物理回收且不重写 `TAG_PURGED` |
+| [W] 集群状态机应用失效热缓存 | 启用 `hot_cache_bytes` 的 `DataDB` 经 `DataStateMachine::apply` 连续应用同键不同值批次 | 预热缓存命中后应用新批次返回新值, 缓存失效计数递增 |

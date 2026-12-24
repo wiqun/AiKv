@@ -21,6 +21,8 @@
 | `InlineString` | 内联字符串 | 未超过内联阈值, 随 `MetaKey` 同步存放的单值字符串形态 | `ShortString`, `SmallValue` |
 | `ChunkedString` | 分块字符串 | 超过阈值或触发大偏移稀疏写入时拆分为定长稀疏分块按需读写的字符串形态 | `BlobString`, `PagedString` |
 | `SegmentCache` | 脏段缓存 | 单次命令执行期内按需加载并追踪已修改分块的局部工作集 | `ChunkBuffer`, `PageCache` |
+| `HotKeyCache` | 语义热键缓存 | 位于业务存储底座实时点查路径的有界分片缓存, 采用二次命中准入与频率比较淘汰, 按提交后失效与原子代际防回填保持与本地已应用状态一致 | `RowCache`, `KeyCache` |
+| `DurableApplyBarrier` | 持久化应用屏障 | 集群关闭 `DataDB` 本地 WAL 时的节点级后台持久化协调器, 合并日志裁剪请求异步完成业务列族刷盘与 `RaftMetaCF` 水位持久化后再回收日志, 不阻塞 RaftCore | `FlushBarrier`, `ApplyCheckpoint` |
 | `StoreView` | 同步只读存储视图 | 向命令层提供同步点查与有序区间遍历的统一只读存储契约 | `StorageAdapter`, `ScriptIo` |
 | `TxOverlay` | 内存写覆盖层 | 在单次命令, 脚本或原子事务提交前暂存未落盘读写变更的内存视图, 失败可直接丢弃回滚 | `WriteOverlay`, `InFlightBuffer` |
 | `CommandEngine` | 同步命令引擎 | 统一承接普通命令, 脚本回调与原子批的唯一同步命令执行契约 | `ScriptExecutor`, `CommandAdapter` |

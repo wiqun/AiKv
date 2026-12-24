@@ -35,7 +35,12 @@ impl GroupCache {
         };
         let first_idx = first.index();
         let prev_last = self.entries.last_key_value().map(|(&k, _)| k);
-        if let Some(prev) = prev_last
+        let sequential_append = prev_last == Some(first_idx.saturating_sub(1)) && first_idx > 0;
+        if sequential_append {
+            if self.contiguous_from.is_none() {
+                self.contiguous_from = Some(first_idx);
+            }
+        } else if let Some(prev) = prev_last
             && first_idx > prev.saturating_add(1)
         {
             self.entries.clear();

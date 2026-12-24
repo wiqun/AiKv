@@ -13,6 +13,7 @@ use crate::cluster::batcher::AppendBatcher;
 use crate::cluster::data_sm::{
     DataStateMachine, GroupStateMachine, data_membership_key, data_meta_key,
 };
+use crate::cluster::durable_barrier::DurableApplyBarrier;
 use crate::cluster::meta_sm::MetaStateMachine;
 use crate::cluster::migration::SlotOwnerFence;
 use crate::cluster::network::GroupNetworkFactory;
@@ -58,6 +59,7 @@ pub(crate) struct GroupRegistryConfig {
     pub(crate) batcher: AppendBatcher,
     pub(crate) snap_dir: PathBuf,
     pub(crate) snap_receiver: Arc<SnapshotReceiver>,
+    pub(crate) barrier: DurableApplyBarrier,
 }
 
 /// 持有运行中全部共识组句柄与 `AppendWorkerPool` 的动态注册表.
@@ -122,7 +124,7 @@ impl GroupRegistry {
         if gid == META_GROUP_ID {
             return Err(Error::Cluster("MetaRaft already initialized".into()));
         }
-        let data_sm = DataStateMachine::open(
+        let data_sm = DataStateMachine::open_with_barrier(
             self.cfg.node_id,
             gid,
             Arc::clone(&self.cfg.data_db),
@@ -131,6 +133,7 @@ impl GroupRegistry {
             self.cfg.snap_dir.clone(),
             Arc::clone(&self.cfg.snap_receiver),
             Arc::clone(&self.cfg.rpc_pool),
+            Some(self.cfg.barrier.clone()),
         )?;
         let raft = spawn_raft_group(&self.cfg, gid, GroupStateMachine::Data(data_sm)).await?;
         self.append_workers.add_group(gid, raft.clone()).await;
@@ -217,6 +220,9 @@ async fn cleanup_group_data(
         });
         append_slot_range_deletes(&mut batch, &ranges, true);
         db_c.apply_batch(&batch, true)?;
+        if db_c.wal_disabled() {
+            db_c.flush_all_cfs()?;
+        }
         unload_slot_ranges_ssts(&db_c, &ranges);
         Ok(())
     })
@@ -276,11 +282,14 @@ pub(crate) fn init_cluster_infra(
     cfg: &ClusterConfig,
     data_db: &DataDB,
     snapshot_logs: u64,
+    barrier: DurableApplyBarrier,
 ) -> Result<ClusterInfra> {
-    let log_db = Arc::new(RaftLogDB::open(
+    let log_db = Arc::new(RaftLogDB::open_with_barrier_and_fs(
         &cfg.raft_log_dir,
         cfg,
         Some(Arc::clone(data_db.table_cache())),
+        Some(barrier),
+        Some(data_db.file_system()),
     )?);
     let route_store = RouteStore::new(RouteSnapshot::new_empty());
     let rpc_pool = Arc::new(RpcClientPool::with_route_store(
@@ -352,6 +361,7 @@ mod tests {
                 batcher,
                 snap_dir,
                 snap_receiver,
+                barrier: DurableApplyBarrier::new(Arc::clone(&data_db), false),
             },
             srx,
         )

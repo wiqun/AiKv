@@ -57,6 +57,7 @@ docker build -t aikv:dev .   # 单仓拉取 AiDb@main 构建; 联调未推送本
 - 领域术语词典: [GLOSSARY.md](./GLOSSARY.md)
 - 系统架构与组件目录: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - 装配顺序与验收标准: [ROADMAP.md](./ROADMAP.md)
+- 当前优化任务与状态: [TODO.md](./TODO.md)
 - 外部黑盒测试总览: [.agents/tests/README.md](./.agents/tests/README.md)
 - 命令支持矩阵: [src/common/specs/command-matrix.md](./src/common/specs/command-matrix.md)
 - `INFO` 输出字段: [src/server/specs/info-sections.md](./src/server/specs/info-sections.md)
