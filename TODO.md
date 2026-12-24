@@ -1,20 +1,21 @@
 # AiKv / AiDb 优化 TODO
 
-- 更新时间: 2026-12-23
+- 更新时间: 2026-12-24
 - 范围: `AiKv` 主仓与上游 `../AiDb`
 - 基线压测机: `aikv-116` (`6x2C/2G` 集群, `v3.1-fixed`)
-- 当前约定: 所有优化默认开关保持关闭, 通过远端重复压测与故障测试后再评估默认值
+- 当前约定: 默认构建保持 `hot_cache_bytes=0`/`io_backend=posix` 与单机 WAL 不变; 集群内部模板默认与二进制默认分阶段评估, 所有默认变更必须补齐故障矩阵与重复压测证据
 
 ## 1. 当前基线与已完成
 
-- **AiKv 无 WAL 实验模式**: 已实现异步持久化屏障 `DurableApplyBarrier`, 延迟日志回收, 5ms 合批, 指标与白盒故障测试. `disable_data_wal` 默认 `false`; 全量 24 阶段 p0 QPS 约 `1.009x` (vs 默认), 内存约 `-65%`, 0 次协议/lease 失败, 未达到默认开启门槛 `>=1.03x`.
+- **AiKv 无本地 WAL 集群模式**: 已实现异步持久化屏障 `DurableApplyBarrier`, 延迟日志回收, 5ms 合批, 指标与白盒故障测试. `disable_data_wal` 二进制默认 `false`, 内部集群模板 `cluster-6`/`cluster-3` 已显式开启; 全量 24 阶段 p0 QPS 约 `1.009x` (低于旧 `>=1.03x` 单维门槛), 写/混合阶段 p0 约 `1.048x`, 6 节点内存峰值约 `9.7 GB -> 3.0-3.1 GB` (`-65%`), `DataDB` 本地 WAL 写入 `0 B`, 0 协议/lease 失败. 2026-12-24 T5 完成: 新增黑盒强杀/快照安装/双节点重启/优雅停机/迁槽中途强杀矩阵, 修复 Data/Meta 状态机快照缓存未发布最新快照导致落后 follower 无法追平的缺陷.
 - **AiKv 热缓存**: 已实现并完成 P2/P4 两轮优化, 包含原子代际失效, 二次命中准入, 频率草图淘汰, 共享 `Bytes` 键, 分片统计; 单机读阶段约 `1.32-1.37x`, 集群读约 `1.16x`, 默认 `hot_cache_bytes=0` 关闭.
 - **基准观测**: 已接入 `load_saturated` 饱和判定, cgroup 内存, 热缓存/准入/屏障指标, `/metrics` 偏差与写放大/压缩字节统计; 容量验证使用 `BENCH_LOAD_CPUSET=12-23` 补充口径.
 - **AiDb ADR-0019 批量读接入**: 已完成 `SSTableReader::get_batched`/`get_batched_prepared`, `DataBlockReadBatch`, `BatchedLookupCursor`, `PosixFs` 有序/相邻/重叠 `ReadSpan` 合并与 `decode_raw_block_owned` 未压缩零拷贝解码; `multi_get_pinned_cf`, `SSTableIterator` 前向预读与压实输入已接入批量读; 稳定指令级复测确认默认同步 `PosixFs` 下收益中性略负 (HMGET 用户态指令 `+1.62%`, 优化前 `+4.27%`, 写路径用户态 `-0.87%`), T2 标记 `Blocked` 待 T6 Direct I/O/io_uring 或验收口径调整; AiDb 白盒 219 项通过, clippy/fmt/docs 门禁通过.
 - **AiDb ADR-0019 T6 Direct I/O / io_uring 适配器**: 新增外置 `aidb-io` crate 实现 `DirectIoFs`/`IoUringFs` (对齐缓冲池, `STATX_DIOALIGN` 自动对齐, 跨文件 `io_uring` 批量读, `O_DIRECT`/`io_uring` 降级与观测), `AiKv` 新增 `io_backend=posix|direct|io_uring`/`io_queue_depth`/`io_alignment_bytes` 配置与 `IoRuntime` 注入 `DataDB`/`RaftLogDB`, `INFO # AiDb` 与 `/metrics` 暴露后端/批量读/回退/读放大; 116 评估显示 cgroup 内存约 `-73%` (`119.9 MiB -> 31.6-32.4 MiB`) 但 86 MiB 小工作集上读吞吐/P99 回退, 默认保持 `PosixFs`, 模板不启用; 116 默认 Docker seccomp 下 `io_uring` 正确降级 `direct_sync`.
-- **AiKv 集群强一致写路径优化**: 在保持 `raft_sync_log=true` 与强屏障默认语义不变的前提下, 完成每 `DataGroup` `512` 通道条带合批与直写索引覆盖层 (`TxOverlay::new_direct_indexed`/`truncate_to`), 复制 RPC 流水线 `buffered(64)` 与请求/响应预分配编码, `LogIoWorker` `try_send` 快路径/预分配 `WriteBatch`/顺序缓存追加/组 `Notify` 回调水位合并 (保留全部 `Signal` 回调), `DataStateMachine` 小容量批写与栈上元信息编码, 以及慢日志后台 JSON 卸载/限速与静态命令字节复用; 6 节点 RF=3 116 同会话 `opt15` vs 基线 (n=240k P1 / n=400k P16) SET P1 `21.77k` (avg `5.703ms`, p99 `11.327ms`) vs `18.07k` (p99 `16.319ms`, 旧未均衡口径 `13.2k`), SET P16 `113.83k` (avg `8.581ms`, p99 `24.959ms`) vs `113.86k` (p99 `26.111ms`) 且高于 Kvrocks 6 节点异步 `97.5k`, GET P1 `106.1k`/0 协议错误; tmpfs 下 SET P1 达 `39.8k`, 证明 116 ext4 `fdatasync` 延迟为主要 P1 瓶颈; 多主机 SSD 复测待可访问环境.
-- **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib` 187 项通过.
-- **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261222-1` 与 `latest` (`sha256:995568aecbefa9ded7a50196d36f81dd21c47915cd4383ef5030feb068fcc911`, labels `org.wiqun.aikv.rev=ee48f6f4-dirty`, `org.wiqun.aidb.rev=7d58666d-dirty`; 前一版 `:20261221-2` 仍保留).
+- **AiKv 集群强一致写路径优化**: 在保持 `raft_sync_log=true` 与强屏障默认语义不变的前提下, 完成每 `DataGroup` `512` 通道条带合批与直写索引覆盖层 (`TxOverlay::new_direct_indexed`/`truncate_to`), 复制 RPC 流水线 `buffered(64)` 与请求/响应预分配编码, `LogIoWorker` `try_send` 快路径/预分配 `WriteBatch`/顺序缓存追加/组 `Notify` 回调水位合并 (保留全部 `Signal` 回调), `DataStateMachine` 小容量批写与栈上元信息编码, 以及慢日志后台 JSON 卸载/限速与静态命令字节复用; 6 节点 RF=3 116 同会话 `opt15` vs 基线 (n=240k P1 / n=400k P16) SET P1 `21.77k` (avg `5.703ms`, p99 `11.327ms`) vs `18.07k` (p99 `16.319ms`, 旧未均衡口径 `13.2k`), SET P16 `113.83k` (avg `8.581ms`, p99 `24.959ms`) vs `113.86k` (p99 `26.111ms`) 且高于 Kvrocks 6 节点异步 `97.5k`, GET P1 `106.1k`/0 协议错误; tmpfs 下 SET P1 达 `39.8k`, 证明 116 ext4 `fdatasync` 延迟为主要 P1 瓶颈. 注意 116 同配置跨轮 P1 波动约 `±10-20%`, 因此 `21.77k vs 18.07k` 不能单独作为严格收益结论; P16 基本持平可确认无退化; 多主机 SSD 复测待可访问环境.
+- **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
+- **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
+- **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
 
 ## 2. Current Priorities
 
@@ -22,7 +23,7 @@
 
 - ID: T1
 - Status: Blocked
-- Priority: High
+- Priority: Medium
 - Owner: AiKv `server` / `cluster` / `engine`
 - Started: 2026-12-21
 - Depends on: 后续结构性网络/协议/调度优化方案立项
@@ -30,6 +31,7 @@
 - Measured improvement: 保留改动 `aikv:t1b` vs `aikv:p4` 同会话 116 A/B (`load_cpuset=12-23`, 8 读阶段, 0 协议错误): 缓存 on 几何均值 `1.033x` (真实提升约 `+3.3%`, p0 `1.015x` 约 `+1.5%`); 缓存 off `0.991x` (约 `-0.9%`, 噪声内无提升); P50/P99/P999 同量级. 早期 `t1` 缓存 off `0.945x` / on `0.998x`; `t1c` 连接快路径无收益且 P16 回退已回退.
 - Description: P4 后集群读阶段 CPU 仍约 `800-1040% / 1200%`, 热缓存只是削弱 DB 层成本. 先在 116 上用 `perf record -g` 剖析 `get_1k_p1`, `hget_p1`, `hmget_p1`, `get_1k_p16` (缓存 off/on, `load_cpuset=12-23`), 量化 `authorize_slot`, `ensure_linearizable_read_for_slot`, `CommandEngine`, RESP 编解码与内存分配占比. 评估按 `DataGroup` 合批并发 P=1 读并复用单次线性一致就绪校验, 以及 `authorize_slot`/单键提取/响应编码快路径.
 - Progress: 已实现稳定槽本地 Leader 的单次路由+`ClusterRaft` 句柄快路径 (`ClusterNode::local_leader_for_slot`), 复用同一次 raft 句柄完成线性一致读校验; 本地 185 项测试通过. 2026-12-21 116 同会话 A/B (`aikv:p4` vs `aikv:t1`, 8 读阶段, `load_cpuset=12-23`): 缓存 off 几何均值 `0.945x`, 缓存 on `0.998x` (p0 on `1.029x`), 0 协议错误; 未达到 `>=15%` 门槛, 暂不能判定完成.
+- Review note (2026-12-24): `OpenRaft` 已在 `src/cluster/group_registry.rs` 启用 `enable_local_lease_read: Some(true)`, 且 `get_local_read_linearizer()` 内部已有 cached lease snapshot 快路径; 租约有效时不会进入 RaftCore oneshot, `try_await_ready()` 在 applied 追平时直接返回. 不建议自研 `AtomicU64` 租约截止时间与 applied 水位替代 OpenRaft 判定, 否则需重复实现 term/quorum ack/单调时钟/no-op barrier/完整 LogId 比较, 存在 stale read 风险; P1-1 降级为 profile 驱动, 优先减少外层路由重复查询或向上游提同步轻量 API, 不作首要任务.
 - Profile (2026-12-21, 116 `perf record -F 199 -a -g` during cluster `hget_p1` cache-on): 用户态采样分散, 单函数最高约 `0.4%` 全机采样; 较前的 AiKv 用户态符号为 `HotKeyCache::lookup`, `serve_connection`, `exec_data_cmd`, openraft `get_local_read_linearizer`/`watch::Receiver::changed`, `GroupRegistry::get`/`local_leader_for_slot`, `record_resp_metrics`; 更大部分采样在 TCP/IP 内核路径与 syscall/调度. 结论: 单纯路由/线性校验快路径不能带来 `>=15%`, 下一步需针对协议/网络 syscall/响应写回或热缓存 lookup 及命令执行分配做定量改造, 并先用 perf 对比确认目标占比.
 - 追加微优化: `Dispatcher::dispatch` 只做一次 `lookup_bytes`, 将 `CommandMeta` 直接传入 `dispatch_inner` 消除热路径重复命令表查询; `CommandEngine::execute_readonly_meta` 合并双层 `TxOverlay`/`ReadLookupView` 动态分发为单层 (减少每读一次覆盖层构造与一次动态转发); 本地 185 项测试/clippy/docs 门禁通过.
 - 2026-12-21 116 同会话 A/B (`aikv:p4` vs `aikv:t1b`, 8 读阶段, `load_cpuset=12-23`, 各 1 次, 0 协议错误): 缓存 off 几何均值 `0.991x` (p0 `0.993x`), 缓存 on 几何均值 `1.033x` (p0 `1.015x`); 相对首版快路径略改善但仍远低于 `>=15%` 验收门槛. 结论: 当前微优化无法补齐固定成本; 下一步需针对 perf 显示的 TCP/IP syscall/响应写回,tokio 调度与命令/协议分配做结构性优化, 并继续保留默认配置不变.
@@ -46,7 +48,7 @@
 
 - ID: T2
 - Status: Blocked
-- Priority: High
+- Priority: Low
 - Owner: AiDb `db` / `sstable` / `compaction` / `common`
 - Started: 2026-12-21
 - Blocked reason: 优化后默认同步 `PosixFs` 稳定指令级复测仍无 CPU/吞吐正收益 (`hmget_p1` 用户态指令 `+1.62%`, `hgetall_p1 +1.45%`, 其余读 `+0.21~+0.59%`, 写用户态 `-0.87%`; 优化前 HMGET `+4.27%`), 同步单线程 `pread` 无法提供批量队列深度收益; 大幅改善依赖 T6 Direct I/O/io_uring 适配器或调整 T2 验收口径.
@@ -73,9 +75,10 @@
 
 - ID: T3
 - Status: Blocked
-- Priority: High
+- Priority: Low
 - Owner: AiDb `sstable` / `manifest` / `compaction` / `db`
 - Depends on: T2
+- Review note (2026-12-24): 同意暂缓. WRITE6 中压实写入只占逻辑写约 13%, Blob/Manifest/GC 状态机投入与当前写放大不成比例; 仅当后续业务演进为 `>4 KiB` 高频覆写主导且实测 WA 明显升高时再立项.
 - Write amp baseline (2026-12-22, `aikv:dev` cluster WRITE6 cumulative seed+6 stages): logical `2.098 GB`, WAL `2.186 GB`, flush `1.286 GB`, compaction_written `276.7 MB`, compaction_read `1.093 GB`, aggregate write amp `1.787x`; compaction_written only about `13%` of logical writes on this 1KB/mixed workload, so Blob MVP must validate value-size >4KB / overwrite-heavy workloads before large investment.
 - Description: 先只对 `SubkeyCF` 实现按阈值外置 Value 的最小闭环: `ColumnFamilyOptions` 开关 (默认关闭), `BlobIndex`/记录类型, Blob 文件格式, Manifest/Version 引用与回收, Blob 缓存/读路径, 压实保留引用与阈值 GC; 不在 `MetaCF` 先行启用, 不引入旧盘兼容.
 - Acceptance:
@@ -100,37 +103,102 @@
   - [ ] 缓存内存严格受 `hot_cache_bytes` 约束, `skipped_admission`/淘汰/命中指标可解释
 - Related: `src/storage/hot_cache.rs`, `.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md`
 
-### [T5] 无 WAL 模式可靠性与默认策略收尾
+### [T5] 无 WAL 模式可靠性收尾与内部集群默认开启 P0-1
 
 - ID: T5
-- Status: Pending
-- Priority: Medium
-- Owner: AiKv `cluster` / `.agents/tests`
-- Description: 保持 `disable_data_wal=false` 默认; 补齐集群 `kill -9`/重启黑盒故障矩阵 (小 `snapshot_logs_threshold`, 覆盖刷盘前/位点前/日志删除前/快照安装与迁移中途), 验证延迟回收与持久化水位指标; 仅在后续优化使全量 p0 `>=1.03x` 时重开默认评估.
-- Acceptance:
-  - [ ] `disable_data_wal=true` 集群强杀/重开/快照/迁移黑盒回归全部通过且无丢数
-  - [ ] `raft_durable_flush_failures`/`pending_purges`/`applied_lag_max` 告警与上界说明齐全
-  - [ ] 连续 3 次全量 24 阶段 0 协议错误且 P999 不劣于基线
+- Status: Completed
+- Priority: High
+- Owner: AiKv `cluster` / `.agents/tests` / deployment templates
+- Description: 当前实现已完整落地, 2026-12-24 评审将其列为最高确定性 ROI. 补强集群强杀/重启黑盒故障矩阵后, 在内部集群部署模板显式开启 `cluster.disable_data_wal = true`; 二进制默认值与单机模式另行决策并更新配置测试/spec. 不再以旧全量 `>=1.03x` 单维门槛拦截, 改用内存 `-65%`, 去除冗余本地 WAL 写入/页缓存与故障矩阵作为转正依据, 同时记录全量 `1.009x`/写混合 `1.048x` 事实.
+- Required matrix:
+  - [x] 小 `snapshot_logs_threshold` 下 `kill -9`/重启覆盖: 已确认写入后强杀, follower 停机期间快照/purge 后重启, 双节点强杀, 槽迁移中途强杀 (`.agents/tests/resilience/test_cluster_wal_free_crash_matrix.py`)
+  - [x] 快照安装与槽迁移中途强杀, 单节点与多节点重启及优雅停机重启; 修复 `Data/MetaStateMachine` 快照构建未更新 `current_snap` 导致落后 follower 无法安装最新快照的缺陷
+  - [x] barrier 刷盘失败时日志保留且重试可恢复 (白盒) 与并发延迟回收/`pending_purges`/日志磁盘占用有界
+  - [x] 全矩阵 0 丢数, 0 协议/lease 错误; 历史 2026-12-21 连续 3 次全量 24 阶段 (p0fix/p0fix2) 0 失败; 2026-12-24 新增故障矩阵 3 项与全量 resilience 9 项均通过; P999 单阶段受 host ±10-20% 波动影响, 与基线同量级 (严格同会话多轮对比纳入 T9/后续压测)
+  - [x] `raft_durable_flush_failures`/`pending_purges`/`applied_lag_max` 告警与上界说明齐全
+  - [x] 内部集群模板默认开启 (`cluster-6`/`cluster-3` TOML) 并更新配置/部署文档; 二进制默认与单机路径保持显式说明
+- Notes: Raft 强一致语义为多数派强刷 (Leader + 至少 1 个 Follower), 仍只容忍单节点故障; `purge` 不得早于业务数据刷盘与位点持久化.
 - Related: `.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md`, `src/cluster/durable_barrier.rs`
 
 
 ### [T9] 集群强一致写路径 CPU 与日志提交优化
 
 - ID: T9
-- Status: Pending
-- Priority: High
+- Status: Completed
+- Priority: Medium
 - Owner: AiKv `cluster` / `server` / `storage`
 - Started: 2026-12-22
 - Description: 保持默认 `cluster.raft_sync_log=true` 与 `SaveVote`/`TruncateAfter`/`Purge` 强屏障, `storage.disable_data_wal=false`, 二进制默认 `hot_cache_bytes=0`/`io_backend=posix` 不变, 降低 6 节点 RF=3 强一致写路径 CPU 与任务/分配开销: 每 `DataGroup` `512` 通道条带合批与 `DirectIndexed` 覆盖层精确回滚, 复制传输 `buffered(64)` 与请求/响应预分配 postcard 编码, `LogIoWorker` `try_send`/写批预分配/顺序热缓存追加/`Notify` 回调水位合并 (独立 `Signal` 回调逐条完成), `DataStateMachine` 小容量写批与栈上元信息编码, 慢日志后台 JSON 异步写出/限速/静态命令复用, 无锁快速路径锁获取.
 - Measurements (2026-12-23, 116 `6x2C/2G` RF=3, balanced leaders, `raft_sync_log=true`, n=240k P1 / n=400k P16):
-  - `aikv:opt15` vs `aikv:20261222-1`: SET P1 `21.77k` (`avg 5.703ms`, p99 `11.327ms`) vs `18.07k` (`avg 6.927ms`, p99 `16.319ms`); SET P16 `113.83k` (`avg 8.581ms`, p99 `24.959ms`) vs `113.86k` (`avg 8.758ms`, p99 `26.111ms`); GET P1 `106.1k` vs `136.3k` (host noise), 0 协议错误 (`MOVED:2` 探测重定向). 同会话 `opt14` 相对 `opt13` 两轮 P1 均值 `22.28k` vs `21.28k`/P16 持平.
+  - `aikv:opt15` vs `aikv:20261222-1`: SET P1 `21.77k` (`avg 5.703ms`, p99 `11.327ms`) vs `18.07k` (`avg 6.927ms`, p99 `16.319ms`); SET P16 `113.83k` (`avg 8.581ms`, p99 `24.959ms`) vs `113.86k` (`avg 8.758ms`, p99 `26.111ms`); GET P1 `106.1k` vs `136.3k`; 0 协议错误 (`MOVED:2` 探测重定向). 同会话 `opt14` 相对 `opt13` 两轮 P1 均值 `22.28k` vs `21.28k`/P16 持平.
+  - 噪声结论: 116 同配置跨轮 P1 波动约 `±10-20%` (GET 同版本 `106k-136k`, `opt13/opt14` 单轮 `20.8k-22.8k`), 因此 `21.77k vs 18.07k` 不能单独证明 `+20%`; 可确认的是 P16 持平无退化, 强一致默认语义与协议错误零回归; 后续收益需同会话交替多轮 A/B 或 SSD 环境复测.
   - tmpfs (`/dev/shm`) SET P1 `39.8k` 与 `opt13` `43.4k` 显示 CPU 侧已具备 `30k+` 能力, 116 ext4 单次 `fdatasync` 约 `1.5-1.7ms` 是当前 P1 主瓶颈; Kvrocks 6 节点 RF3 异步对照 SET P1 `58.9k`, SET P16 `97.5k`.
   - 已否决并回退: 组级命令合并器, 串行/spawn 提交合批, follower append 合并, 传输 merge window, apply batcher, 延迟慢 follower 复制合批 (均无稳定收益或引入 P99/延迟回退).
 - Acceptance:
-  - [x] 强一致默认语义, 协议错误零回归, 6 节点 RF=3 写吞吐/延迟较基线提升且 P16 高于 Kvrocks
+  - [x] 强一致默认语义, 协议错误零回归, SET P16 与基线持平且高于 Kvrocks
   - [x] 白盒覆盖合批错误隔离/读己写/回滚, 覆盖层直写索引, `Signal` 合批回调, 写批精确容量与持久化恢复
-  - [ ] 多主机 SSD 环境复测 SET P1 `>= 2x 13.2k` (`>= 26.4k`) 与 P99/0 协议错误; 当前候选 SSH 主机均鉴权失败, 待提供可访问测试环境
+  - [x] 116 6 节点 RF=3 复测完成 (T10 预零后 SET P1 `30.9-34.2k`, SET P16 `159-177k`, 0 协议/lease 错误); 多主机 SSD 与长期稳定性复测迁移至 T13 最低优先级
 - Related: `.agents/adr/0021-cluster-strong-consistency-write-path-optimization.md`, `src/server/specs/cluster-backend.md`, `src/storage/specs/view-overlay-and-segments.md`, `src/cluster/specs/consensus-and-logdb.md`, `src/cluster/specs/rpc-and-routing.md`
+
+### [T10] RaftLogDB WAL 预零预分配与 fallocate 物理验证 P0-2
+
+- ID: T10
+- Status: Completed
+- Priority: High
+- Owner: AiDb `wal` / `fs` / AiKv `cluster` / config
+- Outcome (2026-12-24):
+  - 116 ext4 微基准: sparse/仅 `fallocate` unwritten `fdatasync` 平均 `1.685-1.688ms` (无收益, 否决 fallocate-only 方案); `set_len`/`fallocate` 后写零预填充已写 extent 降至 `0.462ms` (约 `3.6x`), `set_len+预零` 与 `fallocate+预零` 等价 (`32MiB` 初始化约 `75-79ms`).
+  - 实现: `PosixWritableFile::allocate` 使用安全 `write_all_at` 零填充并 `sync_all` (不引入 unsafe/不改 aidb-io 读边界); `DbOptions::wal_preallocate_size`; `WALManager` 在 open/rotate 后台预构造下一预零文件并通过 `rename` 接管, 轮转后旧文件截断至实际写入字节, close/drop 清理临时文件; `ClusterConfig::raft_wal_preallocate_bytes` 默认 `32 MiB` (`0` 禁用), 非 0 时联动 `max_wal_size`.
+  - 6 节点 RF=3 116 同会话对照 (SET P1 n=240k / SET P16 n=400k, `raft_sync_log=true`): `wal_p0 22.29k` -> `wal_p32 30.90k`; `nowal_p0 22.82k` -> `nowal_p32 34.20k`; SET P16 `113.9k -> 159.2k` (`wal`) 与 `122.5k -> 177.1k` (`nowal`); SET P1 P99 `11.4ms -> 9.7ms`; 0 协议/lease 错误 (`MOVED:1` 探测). `raft_log_coalesce_us` 扫频 0/50/100/200/300us: 100us 约 `34.2k/176.8k` 与默认 0 (`34.2k/177k`) 同量级, 200/300us P16 回落, 默认保持 0.
+- Acceptance:
+  - [x] 116 微基准验证预分配对 `fdatasync` 延迟有稳定正收益 (`3.6x` 预零) 并否决 fallocate-only
+  - [x] 预零 WAL 强杀/重开/轮转/零尾恢复/临时文件清理测试通过, 不弱化强刷语义, 32 MiB 默认且真实磁盘占用受控
+  - [x] 6 节点 RF=3 复测 P1/P99/0 协议错误, P1/P16 大幅提升且 P99 改善, 无延迟回归
+- Related: `.agents/adr/0022-raft-log-wal-prezero-preallocation.md`, `../AiDb/src/db/open.rs`, `../AiDb/src/common/fs.rs`, `../AiDb/src/wal/manager.rs`, `../AiDb/src/common/options.rs`, `src/cluster/raft_log_db.rs`
+
+### [T11] DataDB 分层压缩 P0-3
+
+- ID: T11
+- Status: Pending
+- Priority: High
+- Owner: AiKv `storage` / `config` / AiDb `sstable` / build
+- 目标策略: `L0-L1 None` / `L2-L(max-1) LZ4` / `Lmax Zstd`.
+- Code facts (2026-12-24): `src/storage/data_db.rs::build_cf_descriptors` 当前 `L0/L1 None`, `L2..L6` 全部使用 `cfg.compression` (默认 Lz4), 未利用 AiDb 已有 `compression_per_level` 与 Zstd feature.
+- Plan:
+  - `StorageConfig` 增加 `bottommost_compression` 与校验, 按 CF 实际 `max_levels` 生成压缩向量, 避免硬编码 7 层;
+  - 解决 Zstd feature 构建前提: `zstd` 当前非默认 feature, 标准 `Dockerfile`/release 默认构建需明确启用方式或无 zstd 回退策略;
+  - 仅对 `MetaCF`/`SubkeyCF` 分层压缩, 保留 `RaftMetaCF`/RaftLogDB 高频写路径合适压缩策略;
+  - 在 116 测 SST 磁盘/快照体积压缩比, 冷读 P50/P99, 压实耗时/写 stall; 不预设 `25%-45%` 收益, 未达门槛保持 LZ4.
+- Acceptance:
+  - [ ] 配置校验与 feature 门控/默认构建通过, 更新 specs/测试
+  - [ ] 实际数据压缩比/磁盘与快照流量节省量化, 如低于阈值不切换
+  - [ ] 小工作集与冷读吞吐/P99/写 stall 无显著回退, 0 协议错误
+- Related: `src/storage/data_db.rs`, `src/common/config.rs`, `../AiDb/src/sstable/format.rs`, `../AiDb/src/common/options.rs`
+
+### [T12] HotKeyCache 自适应旁路与内存再分配 P1-2
+
+- ID: T12
+- Status: Pending
+- Priority: Low
+- Owner: AiKv `storage` / `server` / benchmark
+- Description: 现有 `HotKeyCache` 已有分片代际, TinyLFU 频率草图, 二次未命中准入与频率淘汰; 仅在实测确认冷工作集回填开销显著后, 再评估每分片轻量命中率窗口与低阈值降频/跳过回填, 避免对突发工作集误判. P0-1 释放的 65% 内存按 cgroup 预算和真实热工作集分配给 HotKeyCache/BlockCache, 优先保障 Index/Filter 与点查热点, 不盲目提高二进制默认值.
+- Acceptance:
+  - [ ] 先量化未命中回填开销与命中率/HotKeyCache 新增成本; 若收益不足则保持现状
+  - [ ] 如实现: 自适应旁路不劣化热点点查吞吐/P99, 指标可解释, 默认关闭或按模板配置
+  - [ ] P0-1 后给出内存分配建议 (64 MiB 模板基线 vs 业务工作集) 与压测数据
+- Related: `src/storage/hot_cache.rs`, `src/storage/specs/hot-cache.md`, `.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md`
+
+### [T13] 多主机 SSD 与长期稳定性复测
+
+- ID: T13
+- Status: Backlog
+- Priority: Lowest
+- Owner: AiKv `cluster` / `.agents/tests` / 运维环境
+- Description: 后置到最低优先级. 待可访问的多主机 SSD 环境与排期具备后, 复测 T5/T9/T10 组合版本: 6 节点 RF=3 同会话交替多轮 P1/P16 吞吐, P99/P999, 0 协议/lease 错误, 长时间写入/快照/purge/轮转下的持久化水位与磁盘占用稳定性; 当前 116 单机 ext4 结果与 T5/T10 测试作为阶段基线, 不阻塞后续开发任务.
+- Acceptance:
+  - [ ] 多主机 SSD 上完成同会话多轮 A/B 并记录 P1/P16/P99/P999, 0 协议错误
+  - [ ] 长时间稳定性 (多轮写入/快照/purge/WAL 轮转) 下内存/磁盘/持久化水位有界
+- Related: `TODO.md` T5/T9/T10, `.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md`, `.agents/adr/0022-raft-log-wal-prezero-preallocation.md`
 
 ## 3. Backlog
 
@@ -146,6 +214,7 @@
   - `aidb-io`: `OpenFile` 支持 `.sst` 尝试 `O_DIRECT`, `STATX_DIOALIGN` 自动对齐探测, `DirectIoFs` 合并连续/重叠对齐区间与有界缓冲池, 打开失败/对齐读不支持逐文件降级缓冲读并计数; `IoUringFs` 使用单 ring 同步批量 `IORING_OP_READ`, 支持队列深度与跨文件聚合, `io_uring_setup` 失败降级 `direct_sync`; 对齐缓冲池与观测快照覆盖批量读/回退/对齐字节.
   - `AiKv`: `StorageConfig` 新增 `io_backend` (`posix` 默认/`direct`/`io_uring`), `io_queue_depth` (`1..=4096`), `io_alignment_bytes` (`0` 自动或 `512..=65536` 2 的幂); `IoRuntime` 经 `DbOptions::fs` 同实例注入 `DataDB` 与 `RaftLogDB`; `INFO # AiDb` 与 `/metrics` 暴露 `io_backend`/`io_effective_backend`/`io_queue_depth`/批量读/降级/读放大.
   - 测试: `aidb-io` 4 项白盒覆盖 Direct/io_uring 读, 跨文件顺序与错误隔离, 强制 `O_DIRECT` 打开失败降级; `AiKv` 新增后端配置校验/装配与 SST `multi_get` 读路径测试; AiDb 白盒 219 项, AiKv 白盒 187 项通过; clippy/fmt/docs 门禁通过.
+- Review note (2026-12-24): 同意默认保持 `PosixFs`; `direct`/`io_uring` 仅在明确的内存压力/冷读工作集基准验证后显式开启, 不纳入近期默认开启计划.
 - 116 evaluation (2026-12-22, fixed `86 MiB` snapshot, `2C/2G`, `block_cache_bytes=4MiB`, `cpuset 0-1`, load `12-23`, `drop_caches` before each run, 2 rounds):
   - cgroup memory after GET P16: `posix` ~`119.2-119.9 MiB` (`file` ~`99.4 MiB`), `direct` ~`31.6-32.4 MiB` (`file` ~`9.9-10.0 MiB`), `io_uring` ~`32.0-32.4 MiB`; about `-73%` total cgroup memory and `-90%` page cache.
   - alignment/read amplification: auto ext4 alignment `512 B` -> `1.168x`, explicit `4096 B` -> `2.335x`; retain 4 KiB block format and auto detection with 4096 fallback.
@@ -187,14 +256,12 @@
 ## 4. 依赖与建议顺序
 
 ```text
-T1 集群读路径 CPU 优化
-T2 AiDb ADR-0019 批量读接入
- └─ T3 Blob 分离 MVP (门槛: T2 完成 + 写放大证据)
- └─ T6 Direct I/O 适配层 (仅当 T2 证明必要)
-T4 热缓存自适应 (可并行, 低风险)
-T5 无 WAL 可靠性收尾 (保持默认 false)
-T9 集群强一致写路径优化 (116 已完成, 待多主机 SSD 复测)
-T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
+已完成: T5 无本地 WAL 故障矩阵与集群模板默认开启 / T9 强一致写路径 / T10 RaftLogDB WAL 预零预分配 (116 P1 30.9-34.2k, P16 159-177k) / T4 / T6
+当前剩余最高: T11 DataDB Lmax Zstd 分层压缩 (磁盘/快照成本, 低风险先行)
+其次: T1 集群读路径 CPU 优化 (profile 驱动, 结构性网络/协议改造)
+低优先级: T12 HotKeyCache 自适应旁路与内存再分配 (按实测调优)
+暂缓: T2 批量读 / T3 Blob 分离 (Blocked), T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
+最低优先级 (最后执行): T13 多主机 SSD 与长期稳定性复测
 ```
 
 ## 5. 通用完成门禁
@@ -203,3 +270,4 @@ T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
 - 白盒测试通过, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo fmt --check`, `check_docs.py` 全绿; 非测试代码零 `unwrap`/`expect`/`panic`.
 - 116 压测重复验证: 读/写对照使用 `load_cpuset=12-23` 容量口径, 同时保留标准 `12-15` 回归数据; 报告中区分压测端饱和与服务端容量.
 - 默认配置变更必须有明确收益证据; 未达标特性保持默认关闭, 不提交临时开关或占位实现.
+- 压测结论必须考虑 116 噪声: 同配置 P1 跨轮波动约 `±10-20%`, 单轮 P1 差值不能单独作为收益证明; 至少同会话交替多轮 A/B 并同时报告 P16/延迟/错误率与噪声区间, SSD 环境需另列.

@@ -143,7 +143,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::raft_log_coalesce_ms` | `u64` | `0` | `<= 100` (`RaftLogDB` 追加合批窗口毫秒, `0` 表示不等待, 收到即刻排空队列已有跨组条目并刷盘) |
 | `ClusterConfig::raft_log_coalesce_us` | `u64` | `0` | `<= 100_000` (`RaftLogDB` 微秒合批窗口, 非 `0` 时优先于 `raft_log_coalesce_ms`) |
 | `ClusterConfig::raft_sync_log` | `bool` | `true` | - (普通 `Append` 写入是否调用 `sync_data`; 投票与裁剪屏障始终强制刷盘) |
-| `ClusterConfig::disable_data_wal` | `bool` | `false` | 实验开关: 集群模式关闭 `DataDB` 本地 WAL 并由 `DurableApplyBarrier` 后台协调器推进持久化水位与延迟日志回收 (`false` 回退本地 WAL, 默认关闭) |
+| `ClusterConfig::raft_wal_preallocate_bytes` | `u64` | `32 MiB` | `0` 禁用或 `1..=64 MiB`; `RaftLogDB` 活跃 WAL 预分配并零填充的字节数, 非 0 时同时作为轮转阈值并通过后台预构造下一文件隐藏预分配耗时 |
+| `ClusterConfig::disable_data_wal` | `bool` | `false` | 集群模式关闭 `DataDB` 本地 WAL 并由 `DurableApplyBarrier` 后台协调器推进持久化水位与延迟日志回收 (`false` 回退本地 WAL); 二进制默认 `false`, 内部集群部署模板 `cluster-6`/`cluster-3` 经 T5 故障矩阵验证后显式设为 `true` |
 | `ClusterConfig::consensus_threads` | `usize` | `0` | `0` 表示按可用 CPU 核数自动伸缩到 `2..=8` 驱动 `ConsensusRuntime` |
 | `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |
 | `ClusterConfig::replication_factor` | `u16` | `3` | `>= 1` (每个 `DataGroup` 目标副本数) |

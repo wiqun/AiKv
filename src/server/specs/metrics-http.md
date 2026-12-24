@@ -132,8 +132,8 @@ flowchart LR
 | `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
 | `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `RaftLogDB` 当前存活 WAL 字节数与文件个数 |
 | `aikv_raft_log_group_cache_{entries,bytes}` | gauge | — | `RaftLogDB` 每组热尾缓存条目数与估算数据字节数 |
-| `aidb_raft_durable_flush_batches_total` / `aidb_raft_durable_flush_failures_total` | counter | — | 持久化屏障批量刷盘次数与失败次数 (`disable_data_wal=true`) |
-| `aidb_raft_durable_pending_purges` / `aidb_raft_durable_applied_lag_max` | gauge | — | 待回收日志组数与最大已应用未持久化位点差 |
+| `aidb_raft_durable_flush_batches_total` / `aidb_raft_durable_flush_failures_total` | counter | — | 持久化屏障批量刷盘次数与失败次数 (`disable_data_wal=true`); `flush_failures` 增量 `> 0` 立即告警 |
+| `aidb_raft_durable_pending_purges` / `aidb_raft_durable_applied_lag_max` | gauge | — | 待回收日志组数与最大已应用未持久化位点差; `pending_purges` 持续 `> 0` 超过 `30s` 或超过 `data_group_count` 告警, `applied_lag_max` 持续超过 `snapshot_logs_threshold + 64 + 128` 或长期不下降告警 |
 
 ---
 

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use futures_util::{Stream, TryStreamExt};
 use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, Snapshot, SnapshotMeta, StoredMembership};
+use parking_lot::Mutex as SyncMutex;
 
 use crate::cluster::durable_barrier::DurableApplyBarrier;
 use crate::cluster::meta_sm::MetaStateMachine;
@@ -52,6 +53,7 @@ pub(crate) struct DataSnapshotBuilder {
     last_membership: ClusterMembership,
     db_snap: OwnedDataSnapshot,
     ranges: Vec<(u16, u16)>,
+    current_snap: Arc<SyncMutex<Option<(ClusterSnapshotMeta, StagedSnapshot)>>>,
 }
 
 impl RaftSnapshotBuilder<ClusterTypeConfig> for DataSnapshotBuilder {
@@ -86,6 +88,7 @@ impl RaftSnapshotBuilder<ClusterTypeConfig> for DataSnapshotBuilder {
             last_membership: self.last_membership.clone(),
         };
         let staged = StagedSnapshot::DataDir(Arc::new(staged_ranges));
+        *self.current_snap.lock() = Some((meta.clone(), staged.clone()));
         Ok(Snapshot {
             meta,
             snapshot: staged,
@@ -107,7 +110,7 @@ pub(crate) struct DataStateMachine {
     membership_key: Bytes,
     last_applied: Option<ClusterLogId>,
     last_membership: ClusterMembership,
-    current_snap: Option<(ClusterSnapshotMeta, StagedSnapshot)>,
+    current_snap: Arc<SyncMutex<Option<(ClusterSnapshotMeta, StagedSnapshot)>>>,
     barrier: Option<DurableApplyBarrier>,
 }
 
@@ -176,7 +179,7 @@ impl DataStateMachine {
             membership_key: Bytes::from(membership_key),
             last_applied,
             last_membership,
-            current_snap: None,
+            current_snap: Arc::new(SyncMutex::new(None)),
             barrier,
         })
     }
@@ -543,6 +546,7 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
             last_membership: self.last_membership.clone(),
             db_snap,
             ranges,
+            current_snap: Arc::clone(&self.current_snap),
         }
     }
 
@@ -578,7 +582,7 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
 
         self.last_applied = meta.last_log_id;
         self.last_membership = meta.last_membership.clone();
-        self.current_snap = Some((meta.clone(), snapshot));
+        *self.current_snap.lock() = Some((meta.clone(), snapshot));
         if self.db.wal_disabled() {
             if let Some(barrier) = &self.barrier {
                 barrier.note_group_applied(
@@ -595,16 +599,15 @@ impl RaftStateMachine<ClusterTypeConfig> for DataStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> std::result::Result<Option<ClusterSnapshot>, io::Error> {
-        if let Some((m, s)) = &self.current_snap {
+        if let Some((m, s)) = self.current_snap.lock().clone() {
             return Ok(Some(Snapshot {
-                meta: m.clone(),
-                snapshot: s.clone(),
+                meta: m,
+                snapshot: s,
             }));
         }
         if self.last_applied.is_some() && self.route_store.load().version > 0 {
             let mut builder = self.get_snapshot_builder().await;
             let snap = builder.build_snapshot().await?;
-            self.current_snap = Some((snap.meta.clone(), snap.snapshot.clone()));
             return Ok(Some(snap));
         }
         Ok(None)

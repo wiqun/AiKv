@@ -209,7 +209,7 @@ impl AiKvServer {
         let disable_wal = cfg.cluster.enabled && cfg.cluster.disable_data_wal;
         if disable_wal {
             warn!(
-                "cluster.disable_data_wal=true 为实验模式: 依赖后台持久化屏障与延迟日志回收, 请关注持久化水位指标"
+                "cluster.disable_data_wal=true 已启用: 依赖后台持久化屏障与延迟日志回收, 请关注持久化水位指标"
             );
         }
         let db = Arc::new(if disable_wal {

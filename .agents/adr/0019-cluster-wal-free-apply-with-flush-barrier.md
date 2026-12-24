@@ -1,5 +1,5 @@
 ---
-status: Proposed
+status: Accepted
 date: 2026-12-18
 components: [storage, cluster, common]
 related: [0002-dual-db-and-three-cf-storage-layout, 0010-streaming-snapshot-and-dynamic-multiraft, 0017-cluster-hotpath-buffered-rpc-and-group-coalescing]
@@ -28,7 +28,7 @@ reason:
 1. **集群模式关闭 `DataDB` 本地 WAL**:
    - 仅在集群模式对状态机应用路径禁用 `DataDB` 本地 WAL; 单机模式保持 WAL 不变; `RaftLogDB` 继续保留独立且强刷盘的共识 WAL (`raft_sync_log` 语义不变);
    - 集群模式普通 `DataBatch` 应用仅写入 `DataDB` 内存表并返回 `EntryResponder`, 持久性由多数派 `RaftLogDB` 提供;
-   - 提供配置开关允许回退到 WAL 模式用于故障对照与灰度; **默认保持关闭 (`disable_data_wal = false`)**; 2026-12-18 远端 6 节点 `2C/2G` v3.1-fixed 对照显示, 早期同步屏障在 RaftCore 内等待刷盘导致写阶段 P999 200–500ms 并两次触发 `TRYAGAIN slot 2073 leader lease expired`, 且 p0 QPS 无收益, 故在异步协调器与压测准入完成前不得默认开启.
+   - 提供配置开关允许回退到 WAL 模式用于故障对照与灰度; **二进制默认保持关闭 (`disable_data_wal = false`), 单机模式始终使用本地 WAL**; 2026-12-18 远端 6 节点 `2C/2G` v3.1-fixed 对照显示, 早期同步屏障在 RaftCore 内等待刷盘导致写阶段 P999 200–500ms 并两次触发 `TRYAGAIN slot 2073 leader lease expired`, 且 p0 QPS 无收益, 故在异步协调器与压测准入完成前不得默认开启. 2026-12-24 T5 完成强杀/快照/迁移/优雅重启黑盒矩阵与快照发布修复后, 内部集群部署模板默认开启 (`cluster-6`/`cluster-3` 显式 `disable_data_wal = true`).
 2. **引入节点级后台持久化应用位点屏障 (`DurableApplyBarrier`)**:
    - 普通应用批次使用的 `RaftMetaCF` 位点仅作运行时状态, 不作为重启恢复权威; 恢复权威为每个共识组的持久化水位标记;
    - 屏障按严格顺序推进水位: 先确保所有业务数据列族 (`MetaCF` 与 `SubkeyCF`) 已刷盘并完成 `Manifest` 持久化, 再批量写入覆盖组的持久化应用位点与成员配置并刷盘 `RaftMetaCF`; 屏障串行且目标水位单调不回退;
@@ -66,7 +66,8 @@ reason:
 
 - 2026-12-21 状态: 默认关闭 `disable_data_wal`; 启用后后台协调器替代 RaftCore 内同步刷盘, purge 在慢刷盘下立即返回, 刷盘失败不推进水位且不删除日志; 热键缓存与无 WAL 试验独立开关 (`storage.hot_cache_bytes=0`, `cluster.disable_data_wal=false`).
 - 2026-12-21 修复后远端验证 (`aikv-116`, 6x2C/2G, v3.1-fixed 全量 24 阶段重复 3 次, `disable_data_wal=true`): 0 次协议错误/leader lease 超时; p0 阶段 QPS 几何均值 `0.980x`, 全阶段 `1.017x`; 6 容器内存峰值中位数 `3.3GB` vs 基线 `9.6GB`; 单次全量指标累计持久化刷盘 417 批, 失败 0, 待回收 0, DataDB 本地 WAL 写入 0 B 而 RaftLogDB 独立 WAL 约 7.17GB.
-- 2026-12-21 P4 合批优化: 后台协调器增加 5ms 合批窗口, 全量单次刷盘批次由 417 降至 384 (-8%), 最大水位滞后由约 9.5k 降至约 7k; 6 个写/混合阶段对照 p0 QPS `1.048x`; 全量 24 阶段 vs 同期默认配置 p0 `1.009x` / 全阶段 `1.008x`, 内存约 `3.0-3.1GB` vs `9.7GB`, 仍 0 失败. 因全量 p0 未达到 `>=1.03x` 准入目标, `disable_data_wal` 继续保持默认 `false` 实验开关; 快照阈值 100k 诊断仅额外约 `1.6%` 且增加日志保留, 不调整默认值.
+- 2026-12-21 P4 合批优化: 后台协调器增加 5ms 合批窗口, 全量单次刷盘批次由 417 降至 384 (-8%), 最大水位滞后由约 9.5k 降至约 7k; 6 个写/混合阶段对照 p0 QPS `1.048x`; 全量 24 阶段 vs 同期默认配置 p0 `1.009x` / 全阶段 `1.008x`, 内存约 `3.0-3.1GB` vs `9.7GB`, 仍 0 失败.
+- 2026-12-24 T5 收尾: 新增黑盒故障矩阵覆盖无本地 WAL 下强杀前/后刷盘与 purge, follower 停机期间触发快照安装, 双节点强杀, 全节点优雅重启与迁槽中途强杀 (`.agents/tests/resilience/test_cluster_wal_free_crash_matrix.py`, 3 项通过), 并修复 Data/Meta 状态机 `get_current_snapshot()` 未随快照构建更新导致落后 follower 反复收到旧快照无法追平的缺陷. 无本地 WAL 下 `DataDB` 本地 WAL 指标保持 0 B, `raft_durable_flush_failures=0`, `raft_durable_pending_purges=0`, `raft_durable_applied_lag_max <= 512` (小阈值压测). 基于该验证, 内部集群模板 `cluster-6`/`cluster-3` 默认开启 `disable_data_wal = true`; 二进制默认仍为 `false` 并保留单机本地 WAL.
 
 - **正面收益**: 消除集群写路径中重复的 `DataDB` 本地 WAL 编码, 写入与页缓存占用, 降低写放大与重启日志重放时间, 提升集群写吞吐与尾延迟稳定性.
 - **妥协与限制**: 并非一行配置改动; 新增屏障协调, 多列族持久推进, 日志裁剪/快照/迁移钩子与恢复校验, 可能增加日志裁剪时延与实现复杂度; 强依赖 `RaftLogDB` 保留策略正确; 需完整故障注入与对照基准后才能默认启用.

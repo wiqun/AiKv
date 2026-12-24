@@ -126,9 +126,18 @@ impl RaftLogDB {
             write_buffer_size: cfg.raft_write_buffer_bytes,
             ..ColumnFamilyOptions::default()
         };
+        let default_opts = DbOptions::default();
+        let preallocate = cfg.raft_wal_preallocate_bytes;
+        let max_wal_size = if preallocate > 0 {
+            preallocate
+        } else {
+            default_opts.max_wal_size
+        };
         let db_opts = DbOptions {
             fs,
-            ..DbOptions::default()
+            wal_preallocate_size: preallocate,
+            max_wal_size,
+            ..default_opts
         };
         let db = Arc::new(DB::open_cf_with_resources(
             dir,

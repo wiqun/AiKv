@@ -234,16 +234,22 @@ class ManagedCluster:
         data_group_count: int = 16,
         auto_balance_leaders: bool = True,
         sync_wal: bool = False,
+        disable_data_wal: bool = False,
+        snapshot_logs_threshold: int | None = None,
         rust_log: str = "warn,openraft=warn",
         binary: Path | None = None,
     ) -> None:
         if mode not in {"standalone", "cluster"}:
             raise ValueError(f"unsupported mode: {mode}")
+        if snapshot_logs_threshold is not None and snapshot_logs_threshold <= 0:
+            raise ValueError("snapshot_logs_threshold must be positive")
         self.mode = mode
         self.node_count = 1 if mode == "standalone" else node_count
         self.data_group_count = data_group_count
         self.auto_balance_leaders = auto_balance_leaders
         self.sync_wal = sync_wal
+        self.disable_data_wal = disable_data_wal
+        self.snapshot_logs_threshold = snapshot_logs_threshold
         self.rust_log = rust_log
         self.binary = resolve_aikv_binary(binary)
         self.base_dir = Path(tempfile.mkdtemp(prefix="aikv_bb_"))
@@ -330,6 +336,11 @@ class ManagedCluster:
             )
         )
         join_line = "join = true\n" if join else ""
+        snapshot_line = (
+            f"snapshot_logs_threshold = {self.snapshot_logs_threshold}\n"
+            if self.snapshot_logs_threshold is not None
+            else ""
+        )
         toml_text = (
             f"[server]\n"
             f'bind = "127.0.0.1:{cport}"\n'
@@ -346,6 +357,8 @@ class ManagedCluster:
             f'raft_log_dir = "{nd / "raft"}"\n'
             f'auto_balance_leaders = {"true" if self.auto_balance_leaders else "false"}\n'
             f'bootstrap = {"true" if bootstrap else "false"}\n'
+            f'disable_data_wal = {"true" if self.disable_data_wal else "false"}\n'
+            f"{snapshot_line}"
             f"{join_line}"
             f"{peers_toml}\n"
         )
@@ -375,6 +388,48 @@ class ManagedCluster:
             stdout=fh,
             stderr=subprocess.STDOUT,
             env=env,
+        )
+
+    def wait_cluster_ready(self, timeout_s: float = 20.0) -> None:
+        """等待全部受管节点与集群路由重新就绪."""
+        self._wait_ready(timeout_s)
+
+    def wait_cluster_healthy(self, timeout_s: float = 20.0) -> None:
+        """等待全部节点存活且集群槽位恢复 ready (不要求 Leader 分布均衡)."""
+        deadline = time.monotonic() + timeout_s
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            try:
+                all_ok = True
+                for nid in sorted(self.specs):
+                    if not self.is_alive(nid):
+                        all_ok = False
+                        break
+                    c = self.client(nid)
+                    try:
+                        if not c.ping():
+                            all_ok = False
+                            break
+                        if self.mode == "cluster":
+                            info = str(c.execute_command("CLUSTER", "INFO"))
+                            if not (
+                                "cluster_state:ok" in info
+                                and "cluster_slots_assigned:16384" in info
+                                and "cluster_slots_ok:16384" in info
+                            ):
+                                all_ok = False
+                                break
+                    finally:
+                        c.close()
+                if all_ok:
+                    return
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.1)
+        extra = f" (last error: {last_err})" if last_err is not None else ""
+        raise RuntimeError(
+            f"ManagedCluster ({self.mode}) did not become healthy within {timeout_s}s{extra}\n"
+            f"{self.dump_diagnostics()}"
         )
 
     def _wait_ready(self, timeout_s: float = 20.0) -> None:
