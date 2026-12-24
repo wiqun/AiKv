@@ -15,10 +15,61 @@
 - **AiKv 集群强一致写路径优化**: 在保持 `raft_sync_log=true` 与强屏障默认语义不变的前提下, 完成每 `DataGroup` `512` 通道条带合批与直写索引覆盖层 (`TxOverlay::new_direct_indexed`/`truncate_to`), 复制 RPC 流水线 `buffered(64)` 与请求/响应预分配编码, `LogIoWorker` `try_send` 快路径/预分配 `WriteBatch`/顺序缓存追加/组 `Notify` 回调水位合并 (保留全部 `Signal` 回调), `DataStateMachine` 小容量批写与栈上元信息编码, 以及慢日志后台 JSON 卸载/限速与静态命令字节复用; 6 节点 RF=3 116 同会话 `opt15` vs 基线 (n=240k P1 / n=400k P16) SET P1 `21.77k` (avg `5.703ms`, p99 `11.327ms`) vs `18.07k` (p99 `16.319ms`, 旧未均衡口径 `13.2k`), SET P16 `113.83k` (avg `8.581ms`, p99 `24.959ms`) vs `113.86k` (p99 `26.111ms`) 且高于 Kvrocks 6 节点异步 `97.5k`, GET P1 `106.1k`/0 协议错误; tmpfs 下 SET P1 达 `39.8k`, 证明 116 ext4 `fdatasync` 延迟为主要 P1 瓶颈. 注意 116 同配置跨轮 P1 波动约 `±10-20%`, 因此 `21.77k vs 18.07k` 不能单独作为严格收益结论; P16 基本持平可确认无退化; 多主机 SSD 复测待可访问环境.
 - **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
 - **AiKv DataDB 分层压缩评估**: 2026-12-24 完成 T11. 支持 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost_compression`, 默认 `bottommost_compression=Lz4` (默认 feature 开启 `zstd` 支持, 可显式设为 `Zstd`). 116 对比 Lmax 压实输出 `8.35 MB -> 5.80 MB` (`-30.5%`) 但冷 L6 GET P1 `42.4k -> 28.1k` / P99 `1.43 -> 2.13ms`, 因冷读回退未切换默认; Zstd 保留为显式 opt-in.
+- **AiDb Zstd 块编解码优化**: 2026-12-24 合入 AiDb `4c435fe` (`perf(sstable): 复用 Zstd 块编解码上下文并预分配缓冲`). `format.rs` 使用线程局部懒复用 `zstd::bulk::Compressor/Decompressor`, 解压按帧头 `content_size` 精确预分配并调用 `decompress_to_buffer`, 保留无 content size 回退与先验 CRC 校验; 4 KiB 块微基准解压约 `-9%`, 压缩约 `-5~8%`, 磁盘格式与默认 `Lz4` 不变.
 - **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
 - **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
 
 ## 2. Current Priorities
+
+### [T14] RaftLogDB 关闭压缩与 Bloom P0-1
+
+- ID: T14
+- Status: Pending
+- Priority: High
+- Owner: AiKv `cluster` / AiDb `sstable` / benchmark
+- Description: `RaftLogDB::open` 当前直接使用 `ColumnFamilyOptions::default()`, 使 RaftLog SST 刷盘/压实默认启用 `Lz4` 压缩与 1% Bloom Filter. Raft 日志为顺序追加, 短生命周期数据, 热尾由 `GroupCache` 覆盖, 读路径以范围迭代为主, 压缩与 Bloom 主要是后台刷盘 CPU/内存浪费. 将 `src/cluster/raft_log_db.rs` CF 配置显式改为 `compression=None` 与 `bloom_false_positive_rate=0.0`, 保持 RaftLogDB WAL 强刷, 预零预分配, 持久化屏障与共识语义不变; 旧 Lz4/Bloom SST 保持可读.
+- Plan:
+  - 修改 `RaftLogDB` CF options, 同步 `consensus-and-logdb.md`, 测试说明与白盒用例
+  - 116 对比 RaftLogDB 刷盘 CPU, SST 字节数/磁盘写入, 重启恢复与 6 节点 RF3 写路径吞吐/P99, 确认无反向 I/O 回退
+- Acceptance:
+  - [ ] RaftLogDB 新 SST 无压缩且无 Bloom Filter, 白盒/恢复/故障测试通过
+  - [ ] 116 上 RaftLogDB 刷盘 CPU/内存下降或至少无回退, 6 节点写延迟/吞吐不劣化, 0 协议/lease 错误
+  - [ ] 仅影响 RaftLogDB, DataDB/RaftMetaCF 与默认强一致配置不变, specs 更新
+- Related: `src/cluster/raft_log_db.rs`, `src/cluster/specs/consensus-and-logdb.md`, `../AiDb/src/common/options.rs`
+
+### [T15] 内部模板 Lmax Zstd 分级启用与成本验证
+
+- ID: T15
+- Status: Pending
+- Priority: Medium
+- Owner: 运维模板 / AiKv `storage` / benchmark
+- Depends on: T11
+- Description: T11 已支持 `bottommost_compression="zstd"` 且默认构建启用 zstd feature, 二进制默认保持 `Lz4`. 仅对磁盘/快照容量成本敏感, BlockCache/HotKeyCache 覆盖率高且可接受冷 L6 解压代价的内部模板显式开启 Zstd, 不作全局默认. 注意 `-30.5%` 是 Lmax 压实输出节省, 快照/迁槽端到端收益取决于实际传输的层级文件分布; 3 副本放大绝对节省字节而非节省百分比.
+- Plan:
+  - 盘点模板工作集, 缓存命中率与快照/迁槽结构, 选择一个灰度模板开启 `bottommost_compression="zstd"`
+  - 测 Lmax/总 SST, 快照/迁槽实际传输量, 冷读吞吐/P99, 写 stall 与 0 协议错误
+- Acceptance:
+  - [ ] 默认及其余模板保持 `Lz4`; 仅明确标注模板 opt-in
+  - [ ] 实测磁盘/快照收益与冷读/P99 代价可解释, 无写 stall 与协议错误
+  - [ ] 更新部署说明与压测记录
+- Related: `.agents/adr/0023-data-db-layered-bottommost-compression.md`, `src/common/config.rs`, `src/storage/data_db.rs`, 内部集群模板
+
+### [T17] T5 内存红利兑现与容器/缓存预算重配
+
+- ID: T17
+- Status: Pending
+- Priority: Medium
+- Owner: 运维模板 / AiKv `storage` / benchmark
+- Depends on: T5
+- Description: T5 后 6 节点集群内存峰值约 `9.7 GB -> 3.0-3.1 GB` (`-65%`). 在复核 116 与内部集群长期峰值, compaction/snapshot 余量与副本倾斜后, 按 cgroup 预算降低容器规格或将释放内存分配给 `BlockCache`/`HotKeyCache`; 二进制默认保持 `hot_cache_bytes=0`/`io_backend=posix`/单机 WAL 不变, 模板容量按真实工作集配置, 不盲目放大缓存.
+- Plan:
+  - 采集当前模板/工作集每节点内存峰值, cgroup 余量与 compaction/snapshot 峰值
+  - 选择降配或缓存预算重配方案, 做 6 节点 RF3 压测与故障/重启验证
+- Acceptance:
+  - [ ] 给出可复现的每节点内存峰值与安全余量依据
+  - [ ] 完成 1 种降配或缓存预算重配方案的同会话压测, P99 不劣化, 0 协议错误
+  - [ ] 仅变更部署模板与文档时保持二进制默认值不变
+- Related: `.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md`, `src/storage/specs/hot-cache.md`, 内部部署模板
 
 ### [T1] 集群读路径 CPU 优化
 
@@ -175,17 +226,18 @@
   - [x] 冷读/写 stall 评估完成: write stall 0, 但冷 L6 读吞吐/P99 回退, 因此默认不切换并保留显式 opt-in, 0 协议错误
 - Related: `.agents/adr/0023-data-db-layered-bottommost-compression.md`, `src/storage/data_db.rs`, `src/common/config.rs`, `../AiDb/src/sstable/format.rs`, `../AiDb/src/common/options.rs`
 
-### [T12] HotKeyCache 自适应旁路与内存再分配 P1-2
+### [T12] HotKeyCache 自适应旁路 P1-2
 
 - ID: T12
 - Status: Pending
 - Priority: Low
 - Owner: AiKv `storage` / `server` / benchmark
-- Description: 现有 `HotKeyCache` 已有分片代际, TinyLFU 频率草图, 二次未命中准入与频率淘汰; 仅在实测确认冷工作集回填开销显著后, 再评估每分片轻量命中率窗口与低阈值降频/跳过回填, 避免对突发工作集误判. P0-1 释放的 65% 内存按 cgroup 预算和真实热工作集分配给 HotKeyCache/BlockCache, 优先保障 Index/Filter 与点查热点, 不盲目提高二进制默认值.
+- Description: 现有 `HotKeyCache` 已有分片代际, TinyLFU 频率草图, 二次未命中准入与频率淘汰; 模板侧内存重配已拆分至 T17. 仅当线上/压测确认冷工作集开启缓存持续回退 `3%-5%` 且现有准入与模板关闭/容量调整不足以解决时, 再评估每分片轻量命中率窗口与低阈值降频/跳过回填, 避免对突发工作集误判; 若实现, 优先保持热路径开销可忽略并默认关闭或按模板配置.
+- Review note (2026-12-24): 价值上限主要是回收冷工作集约 `3%-5%` 负收益; 热路径滑窗统计, 冷启动误判与阈值滞回增加复杂度, 优先级保持 Low, 以指标证据为触发条件.
 - Acceptance:
-  - [ ] 先量化未命中回填开销与命中率/HotKeyCache 新增成本; 若收益不足则保持现状
+  - [ ] 先量化未命中回填开销与命中率/HotKeyCache 新增成本; 若收益不足则保持现状或仅调整模板
   - [ ] 如实现: 自适应旁路不劣化热点点查吞吐/P99, 指标可解释, 默认关闭或按模板配置
-  - [ ] P0-1 后给出内存分配建议 (64 MiB 模板基线 vs 业务工作集) 与压测数据
+  - [ ] 提供冷/热工作集与混合写对照数据, 若无稳定收益则不写代码
 - Related: `src/storage/hot_cache.rs`, `src/storage/specs/hot-cache.md`, `.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md`
 
 ### [T13] 多主机 SSD 与长期稳定性复测
@@ -227,6 +279,18 @@
   - [x] 116 上 cgroup 内存/读吞吐/P99 已评估: memory `-73%`, read throughput/P99 regressed, so default not switched
 - Related: `../AiDb/.agents/adr/0019-batch-read-fs-and-direct-io-adapter.md`, `aidb-io`, `src/storage/io.rs`, `src/common/config.rs`, `src/server/info/aidb_section.rs`, `src/server/metrics_http.rs`
 
+### [T16] Lmax LZ4-HC 压缩预研
+
+- ID: T16
+- Status: Backlog
+- Priority: Low
+- Owner: AiDb `sstable` / `common` / benchmark
+- Description: 当前 `CompressionType` 仅支持 `None/Lz4/Snappy/Zstd`, 且 `lz4_flex` 没有高压缩率 HC 编码器. LZ4-HC 输出仍为标准 LZ4 block 流, 可复用现有 `lz4_flex` 解码且保持磁盘格式兼容, 但需要新增 HC 编码依赖/配置/构建验证, 且底部压实 CPU 会上升. 先做独立预研, 与现成 Zstd opt-in 对比压缩比/压实 CPU/write stall, 未证明收益不引入依赖.
+- Acceptance:
+  - [ ] 在代表性数据上测 LZ4-fast, LZ4-HC (level 3/9), Zstd 的压缩比, 压实耗时/CPU 与读 P99
+  - [ ] 如引入: 独立配置默认关闭, 通过格式兼容/构建/白盒测试并更新 specs; 否则记录否决结论
+- Related: `../AiDb/src/sstable/format.rs`, `../AiDb/Cargo.toml`, `.agents/adr/0023-data-db-layered-bottommost-compression.md`
+
 ### [T7] AiDb Lmax 冷层对象存储
 
 - ID: T7
@@ -257,10 +321,13 @@
 
 ```text
 已完成: T5 无本地 WAL 故障矩阵与集群模板默认开启 / T9 强一致写路径 / T10 RaftLogDB WAL 预零预分配 (116 P1 30.9-34.2k, P16 159-177k) / T4 / T6
-已完成: T11 DataDB 分层压缩 (默认 LZ4, Zstd opt-in)
-当前剩余最高: T1 集群读路径 CPU 优化 (profile 驱动, 结构性网络/协议改造)
-低优先级: T12 HotKeyCache 自适应旁路与内存再分配 (按实测调优)
-暂缓: T2 批量读 / T3 Blob 分离 (Blocked), T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
+已完成: T11 DataDB 分层压缩 (默认 LZ4, Zstd opt-in) / AiDb Zstd 块编解码上下文复用 (4c435fe)
+短期最高 ROI: T14 RaftLogDB 关闭压缩与 Bloom
+其次 (配置/运营兑现): T15 内部模板 Lmax Zstd 分级启用与成本验证 / T17 T5 内存红利兑现与容器/缓存预算重配
+中优先级 (profile 驱动): T1 集群读路径 CPU 优化 (Blocked, 结构性网络/协议改造)
+低优先级 (条件触发): T12 HotKeyCache 自适应旁路 (仅实测冷工作集回退后)
+预研/Backlog: T16 Lmax LZ4-HC 预研, T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
+暂缓: T2 批量读 / T3 Blob 分离 (Blocked)
 最低优先级 (最后执行): T13 多主机 SSD 与长期稳定性复测
 ```
 
