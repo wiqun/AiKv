@@ -609,3 +609,30 @@ fn data_db_direct_and_io_uring_backends_read_sst_multi_get() {
         }
     }
 }
+
+#[test]
+fn data_db_per_level_compression_policy_uses_lz4_middle_and_bottommost_zstd() {
+    let cfg = crate::common::StorageConfig {
+        compression: aidb::CompressionType::Lz4,
+        bottommost_compression: aidb::CompressionType::Zstd,
+        ..Default::default()
+    };
+    let descs = build_cf_descriptors(&cfg, None);
+    let meta = &descs[0].options;
+    let subkey = &descs[1].options;
+    let max_levels = aidb::ColumnFamilyOptions::default().max_levels;
+    let expected: Vec<aidb::CompressionType> = (0..max_levels)
+        .map(|level| {
+            if level < 2 {
+                aidb::CompressionType::None
+            } else if level + 1 == max_levels {
+                aidb::CompressionType::Zstd
+            } else {
+                aidb::CompressionType::Lz4
+            }
+        })
+        .collect();
+    assert_eq!(meta.compression_per_level, expected);
+    assert_eq!(subkey.compression_per_level, expected);
+    assert!(descs[2].options.compression_per_level.is_empty());
+}

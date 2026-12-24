@@ -9,7 +9,7 @@ repository = "https://github.com/wiqun/AiKv"
 readme = "README.md"
 
 [features]
-default = []
+default = ["zstd"]
 bitfield-lsb = []
 zstd = ["aidb/zstd"]
 

@@ -14,6 +14,7 @@
 - **AiDb ADR-0019 T6 Direct I/O / io_uring 适配器**: 新增外置 `aidb-io` crate 实现 `DirectIoFs`/`IoUringFs` (对齐缓冲池, `STATX_DIOALIGN` 自动对齐, 跨文件 `io_uring` 批量读, `O_DIRECT`/`io_uring` 降级与观测), `AiKv` 新增 `io_backend=posix|direct|io_uring`/`io_queue_depth`/`io_alignment_bytes` 配置与 `IoRuntime` 注入 `DataDB`/`RaftLogDB`, `INFO # AiDb` 与 `/metrics` 暴露后端/批量读/回退/读放大; 116 评估显示 cgroup 内存约 `-73%` (`119.9 MiB -> 31.6-32.4 MiB`) 但 86 MiB 小工作集上读吞吐/P99 回退, 默认保持 `PosixFs`, 模板不启用; 116 默认 Docker seccomp 下 `io_uring` 正确降级 `direct_sync`.
 - **AiKv 集群强一致写路径优化**: 在保持 `raft_sync_log=true` 与强屏障默认语义不变的前提下, 完成每 `DataGroup` `512` 通道条带合批与直写索引覆盖层 (`TxOverlay::new_direct_indexed`/`truncate_to`), 复制 RPC 流水线 `buffered(64)` 与请求/响应预分配编码, `LogIoWorker` `try_send` 快路径/预分配 `WriteBatch`/顺序缓存追加/组 `Notify` 回调水位合并 (保留全部 `Signal` 回调), `DataStateMachine` 小容量批写与栈上元信息编码, 以及慢日志后台 JSON 卸载/限速与静态命令字节复用; 6 节点 RF=3 116 同会话 `opt15` vs 基线 (n=240k P1 / n=400k P16) SET P1 `21.77k` (avg `5.703ms`, p99 `11.327ms`) vs `18.07k` (p99 `16.319ms`, 旧未均衡口径 `13.2k`), SET P16 `113.83k` (avg `8.581ms`, p99 `24.959ms`) vs `113.86k` (p99 `26.111ms`) 且高于 Kvrocks 6 节点异步 `97.5k`, GET P1 `106.1k`/0 协议错误; tmpfs 下 SET P1 达 `39.8k`, 证明 116 ext4 `fdatasync` 延迟为主要 P1 瓶颈. 注意 116 同配置跨轮 P1 波动约 `±10-20%`, 因此 `21.77k vs 18.07k` 不能单独作为严格收益结论; P16 基本持平可确认无退化; 多主机 SSD 复测待可访问环境.
 - **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
+- **AiKv DataDB 分层压缩评估**: 2026-12-24 完成 T11. 支持 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost_compression`, 默认 `bottommost_compression=Lz4` (默认 feature 开启 `zstd` 支持, 可显式设为 `Zstd`). 116 对比 Lmax 压实输出 `8.35 MB -> 5.80 MB` (`-30.5%`) 但冷 L6 GET P1 `42.4k -> 28.1k` / P99 `1.43 -> 2.13ms`, 因冷读回退未切换默认; Zstd 保留为显式 opt-in.
 - **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
 - **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
 
@@ -159,21 +160,20 @@
 ### [T11] DataDB 分层压缩 P0-3
 
 - ID: T11
-- Status: Pending
+- Status: Completed
 - Priority: High
-- Owner: AiKv `storage` / `config` / AiDb `sstable` / build
-- 目标策略: `L0-L1 None` / `L2-L(max-1) LZ4` / `Lmax Zstd`.
-- Code facts (2026-12-24): `src/storage/data_db.rs::build_cf_descriptors` 当前 `L0/L1 None`, `L2..L6` 全部使用 `cfg.compression` (默认 Lz4), 未利用 AiDb 已有 `compression_per_level` 与 Zstd feature.
-- Plan:
-  - `StorageConfig` 增加 `bottommost_compression` 与校验, 按 CF 实际 `max_levels` 生成压缩向量, 避免硬编码 7 层;
-  - 解决 Zstd feature 构建前提: `zstd` 当前非默认 feature, 标准 `Dockerfile`/release 默认构建需明确启用方式或无 zstd 回退策略;
-  - 仅对 `MetaCF`/`SubkeyCF` 分层压缩, 保留 `RaftMetaCF`/RaftLogDB 高频写路径合适压缩策略;
-  - 在 116 测 SST 磁盘/快照体积压缩比, 冷读 P50/P99, 压实耗时/写 stall; 不预设 `25%-45%` 收益, 未达门槛保持 LZ4.
+- Owner: AiKv `storage` / `config` / build
+- Outcome (2026-12-24):
+  - 实现 `StorageConfig::bottommost_compression` (默认 `Lz4`) 与 feature 校验; `Cargo.toml` 默认启用 `zstd` feature; `build_cf_descriptors` 按实际 `max_levels` 生成 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost` 向量, 仅作用于 `MetaCF`/`SubkeyCF`; 新增白盒策略测试.
+  - 116 对比 (独立 `key:0..18000`, 1KB 结构化载荷, 4MiB write buffer, 6 次 SAVE, 触发 1 次 L6 压实, 同镜像切换配置):
+    - Lmax 压实输出: Lz4 `8,346,086 B` vs Zstd `5,799,396 B` (`-30.5%`), 总 SST (含 2 个未压实 L0) `14.60 MB -> 12.06 MB` (`-17.4%`); flush `6`, compaction `1`, write stall 均为 `0`.
+    - 冷读 (重启后, `block_cache_bytes=8MiB`): GET P1 `42.4k -> 28.1k` (P99 `1.43 -> 2.13ms`); GET P16 `383k -> 339k` (P99 `2.13 -> 4.93ms`); SET P1 `23.8k -> 20.4k` (噪声/压实影响); 0 协议错误.
+  - Decision: 冷 L6 读回退超过验收门槛, **默认保持 `Lz4`**; Zstd 作为显式 `bottommost_compression = "zstd"` opt-in (已默认编译 feature, 供磁盘成本优先场景).
 - Acceptance:
-  - [ ] 配置校验与 feature 门控/默认构建通过, 更新 specs/测试
-  - [ ] 实际数据压缩比/磁盘与快照流量节省量化, 如低于阈值不切换
-  - [ ] 小工作集与冷读吞吐/P99/写 stall 无显著回退, 0 协议错误
-- Related: `src/storage/data_db.rs`, `src/common/config.rs`, `../AiDb/src/sstable/format.rs`, `../AiDb/src/common/options.rs`
+  - [x] 配置校验与 feature 门控/默认构建通过, 更新 specs/测试
+  - [x] 实际数据压缩比/磁盘与快照流量节省量化 (Lmax `-30.5%`, 总 SST `-17.4%`)
+  - [x] 冷读/写 stall 评估完成: write stall 0, 但冷 L6 读吞吐/P99 回退, 因此默认不切换并保留显式 opt-in, 0 协议错误
+- Related: `.agents/adr/0023-data-db-layered-bottommost-compression.md`, `src/storage/data_db.rs`, `src/common/config.rs`, `../AiDb/src/sstable/format.rs`, `../AiDb/src/common/options.rs`
 
 ### [T12] HotKeyCache 自适应旁路与内存再分配 P1-2
 
@@ -257,8 +257,8 @@
 
 ```text
 已完成: T5 无本地 WAL 故障矩阵与集群模板默认开启 / T9 强一致写路径 / T10 RaftLogDB WAL 预零预分配 (116 P1 30.9-34.2k, P16 159-177k) / T4 / T6
-当前剩余最高: T11 DataDB Lmax Zstd 分层压缩 (磁盘/快照成本, 低风险先行)
-其次: T1 集群读路径 CPU 优化 (profile 驱动, 结构性网络/协议改造)
+已完成: T11 DataDB 分层压缩 (默认 LZ4, Zstd opt-in)
+当前剩余最高: T1 集群读路径 CPU 优化 (profile 驱动, 结构性网络/协议改造)
 低优先级: T12 HotKeyCache 自适应旁路与内存再分配 (按实测调优)
 暂缓: T2 批量读 / T3 Blob 分离 (Blocked), T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
 最低优先级 (最后执行): T13 多主机 SSD 与长期稳定性复测
