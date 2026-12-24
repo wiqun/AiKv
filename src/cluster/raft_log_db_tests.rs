@@ -1,6 +1,6 @@
 //! `RaftLogDB` 单元测试 (`CLU-LOG-01` ~ `CLU-LOG-06`).
 
-use aidb::{ReadOptions, WriteBatch, WriteOptions};
+use aidb::{PosixFs, ReadOptions, SSTableOpenOptions, SSTableReader, WriteBatch, WriteOptions};
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
 use tempfile::tempdir;
@@ -516,4 +516,47 @@ async fn clu_log_10_coalesced_signal_callbacks_all_complete_and_persist() {
             .len(),
         8
     );
+}
+
+#[test]
+fn raft_log_db_sst_keeps_lz4_and_disables_bloom_filter() {
+    let dir = tempdir().expect("tmp");
+    let cfg = AiKvConfig::for_testing().cluster;
+    let log_db = RaftLogDB::open(dir.path(), &cfg, None).expect("open");
+    let mut wb = WriteBatch::new();
+    for idx in 1..=64u64 {
+        let entry = ClusterEntry::new_blank(ClusterLogId::new(ClusterLeaderId::new(1, 1), idx));
+        wb.put_cf(
+            &log_db.cf,
+            &encode_entry_key(1, idx),
+            &encode_bin(&entry).expect("encode"),
+        );
+    }
+    log_db
+        .db
+        .write(&WriteOptions::default(), wb)
+        .expect("write");
+    log_db.flush().expect("flush");
+
+    let sst_paths: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .collect();
+    assert!(!sst_paths.is_empty(), "flush must produce at least one SST");
+    for path in sst_paths {
+        let reader = SSTableReader::open(
+            &PosixFs,
+            &path,
+            SSTableOpenOptions {
+                filter_policy: None,
+                ..SSTableOpenOptions::default()
+            },
+        )
+        .expect("open sst");
+        let props = reader.properties();
+        assert_eq!(props.compression_name, "lz4");
+        assert!(props.filter_policy_name.is_empty());
+        assert_eq!(props.filter_size, 0);
+    }
 }

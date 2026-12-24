@@ -13,6 +13,7 @@ cargo test --lib cluster::
 | 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
 | [W] `RaftLogDB` 攒批刷盘与恢复 | 并发执行 `append`, `save_vote`, `truncate_after` 与 `purge` 后关库重开 | `append` 正常触发 `IOFlushed`, 日志索引连续无空洞, 重开恢复状态完全一致 |
+| [W] `RaftLogDB` SST 保留 Lz4 且关闭 Bloom | 写入日志并 `flush` 生成 SST, 以 `SSTableReader` 读取属性 | `compression_name` 为 `lz4`, `filter_policy_name` 为空且 `filter_size` 为 `0`, 重启恢复数据一致 |
 | [W] `RaftLogDB` 跨组合批写与热缓存读 | 多组并发 `append` 合并写盘后分别执行热缓存读与关库冷读 | 热缓存命中数据与冷读恢复结果完全一致 |
 | [W] `RaftLogDB` 合批窗口内追加一起确认 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条日志后在 `20 ms` 时再追加下一条 | 首条在窗口结束前尚未 `IOFlushed`, 两条在窗口结束后一起可读 |
 | [W] `RaftLogDB` 屏障不等待合批窗口结束 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条后在窗口内执行 `truncate_after` | 屏障在窗口结束前完成, 且已追加的日志仍可读 |
