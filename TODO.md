@@ -16,6 +16,7 @@
 - **AiKv RaftLogDB WAL 预零预分配**: 2026-12-24 完成 T10. 116 微基准显示 ext4 上稀疏追加/仅 `fallocate` unwritten 的 `fdatasync` 约 `1.67-1.69ms` (无收益), 而 `set_len`/`fallocate` 后预零填充已写 extent 降至约 `0.46ms` (`3.6x`); 因此采用全安全 Rust 的 `WALManager` 活跃 WAL 预零 + 后台预构造下一 WAL (`rename` 接管, 避免 32 MiB 预零造成轮转停顿), 新增 `DbOptions::wal_preallocate_size` 与 `ClusterConfig::raft_wal_preallocate_bytes` (`32 MiB` 默认, 0 禁用). 6 节点 RF=3 116 同会话对照 (set `n=240k`, p16 `n=400k`) `wal_p0 22.29k -> wal_p32 30.90k`, `nowal_p0 22.82k -> nowal_p32 34.20k`, P16 `113.9k -> 159.2k` (`wal`) / `122.5k -> 177.1k` (`nowal`), P99 SET P1 `11.4ms -> 9.7ms`, 0 协议/lease 错误 (`MOVED:1` 探测); `raft_log_coalesce_us` 50-300 us 扫频以 `100us` 约 `34.2k/176.8k` 接近默认 0 (`34.2k/177k`), 200/300us P16 回落, 默认仍保持 0.
 - **AiKv DataDB 分层压缩评估**: 2026-12-24 完成 T11. 支持 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost_compression`, 默认 `bottommost_compression=Lz4` (默认 feature 开启 `zstd` 支持, 可显式设为 `Zstd`). 116 对比 Lmax 压实输出 `8.35 MB -> 5.80 MB` (`-30.5%`) 但冷 L6 GET P1 `42.4k -> 28.1k` / P99 `1.43 -> 2.13ms`, 因冷读回退未切换默认; Zstd 保留为显式 opt-in.
 - **AiKv RaftLogDB 关闭 Bloom 并保留 Lz4**: 2026-12-24 完成 T14. 关闭 RaftLogDB SST Bloom Filter 并保留快速 Lz4 压缩; 116 六节点 RF3 实测关闭压缩会使 RaftLog SST 字节膨胀 `3.8x-6.2x` (`32 MiB` 写缓冲 `28.2 MB -> 106.7 MB`, `4 MiB` 写缓冲 `22.5 MB -> 143.2 MB`) 且无稳定吞吐/CPU 收益, 因此否决关闭 Lz4; 仅关闭 Bloom 后 6 节点写压测无吞吐/P99 回退, 0 协议错误, 白盒/恢复测试通过.
+- **Lua 集群锁语义与性能基线**: 2026-12-24 在 116 最新代码复现: 32 线程 x 500 次 RMW (16000 次, 同 `{}` 声明不同 dummy key, 脚本访问共享派生 key) 单机 0 丢失, 3 节点 RF3 集群丢 14591; 同声明 key RMW 单机约 4969 ops/s, 集群约 598 ops/s (`0.12x`). 根因是集群仅锁声明 KEYS, 写型 Lua 单脚本独立走 Raft 多数派 fsync 且跨连接无合批; 方案与不变量边界见 `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, 分解为 T18/T19/T20; 落地前保持默认 `raft_sync_log=true` 与现有锁语义.
 - **AiDb Zstd 块编解码优化**: 2026-12-24 合入 AiDb `4c435fe` (`perf(sstable): 复用 Zstd 块编解码上下文并预分配缓冲`). `format.rs` 使用线程局部懒复用 `zstd::bulk::Compressor/Decompressor`, 解压按帧头 `content_size` 精确预分配并调用 `decompress_to_buffer`, 保留无 content size 回退与先验 CRC 校验; 4 KiB 块微基准解压约 `-9%`, 压缩约 `-5~8%`, 磁盘格式与默认 `Lz4` 不变.
 - **AiKv 文档与门禁**: `.agents/adr/0019`, `.agents/adr/0020`, `.agents/adr/0021`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 当前 `cargo test --lib --all-features` 190 项与 `aidb-io` 4 项通过.
 - **已推送镜像**: `harbor.dev.wiqun.com:8443/test/aikv:20261224-1` 与 `latest` (`sha256:5e261dc7bdffb229e30536ec1a78ddfa5e946d1dd2ff005a01b45a9c0058733b`, labels `org.wiqun.aikv.rev=4a90c6d3`, `org.wiqun.aidb.rev=427dff1b`; 前一版 `:20261222-1` 仍保留).
@@ -72,6 +73,62 @@
   - [ ] 完成 1 种降配或缓存预算重配方案的同会话压测, P99 不劣化, 0 协议错误
   - [ ] 仅变更部署模板与文档时保持二进制默认值不变
 - Related: `.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md`, `src/storage/specs/hot-cache.md`, 内部部署模板
+
+### [T18] Lua 集群声明式 KEYS 严格校验与灰度收口 P0
+
+- ID: T18
+- Status: Pending
+- Priority: High
+- Owner: AiKv `script` / `server` / `cluster` / benchmark
+- Depends on: ADR-0025
+- Description: 当前集群写型 Lua 仅锁声明 KEYS 且仅拒绝 `NOSCRIPT`/`ADMIN`, 未声明/派生 key 可静默丢更新; 读脚本未校验可能读取非本组陈旧 slot; 命令表 146 项中 `ATOM.EXEC` 为 Dynamic, `KEYS`/`SCAN`/`DBSIZE`/`FLUSHDB` 缺少显式禁用分类. 在 Lua 沙箱实现命令分类, 读写脚本访问 key 必须全部声明在 `KEYS` 且集群同槽; 违规使用 sticky fatal flag 中止并回滚当前脚本 savepoint, 不可被 `redis.pcall`/Lua `pcall` 吞掉; 提供 `allow -> warn -> reject` 三态观测/拒绝开关 (热切换或滚动重启方案需落文档); 同步业务脚本补齐 KEYS, 禁止低基数 `{hash_tag}` 人为热点并迁移简单 RMW 到原生命令.
+- Plan:
+  - 实现沙箱 key 校验与 fatal flag, 补 `COMMAND_TABLE` 分类白盒测试与 `redis.pcall`/`pcall`/读写脚本/跨槽/`ATOM.EXEC` 用例
+  - `warn` 模式按 `script_sha + command` 聚合指标并采样日志, 避免 key 明文与高基数; 业务清理后默认集群 `reject`
+  - 更新 `src/script/specs/sandbox-and-runtime.md`, `src/server/specs/concurrency-and-backend.md` 与相关 ADR/测试说明
+- Acceptance:
+  - [ ] 未声明/跨槽/禁用命令 100% 显式报错且零部分提交; `redis.pcall` 与 Lua `pcall` 无法吞掉 fatal abort
+  - [ ] 读写脚本与 `COMMAND_TABLE` 全量分类测试通过; 已验证 `ATOM.EXEC`/无 key 全局命令禁用
+  - [ ] `warn -> reject` 灰度指标/日志可用, 无高基数或敏感 key 泄漏; 文档与 specs 更新
+  - [ ] 116 复测 16000 次派生 key RMW: 单机/集群均 0 丢失; 禁用命令 0 部分提交
+- Related: `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, `src/script/sandbox.rs`, `src/common/command_table.rs`, `src/common/command.rs`
+
+### [T19] 集群写型 Lua 跨连接共识合批 P1
+
+- ID: T19
+- Status: Pending
+- Priority: High
+- Owner: AiKv `server` / `cluster` / `script` / benchmark
+- Depends on: T18
+- Description: 集群写型 Lua 当前每个连接请求单独一次 Raft 多数派 fsync; `ClusterWriteCoalescer` 仅服务普通写与 `ATOM.EXEC`, 跨连接 `EVAL*` 无合批, 116 热点同 key 约 598 ops/s 对比单机 4969 ops/s. 在设计 `ClusterScriptCoalescer`: `EVAL_RO`/只读脚本直通读路径; 按 DataGroup 队列, 空闲首个请求零等待, 在途期间自适应聚下一批; 条数/实际写入集字节/批内时间预算三重上限, 单脚本超限回滚; 定批后按统一锁条带升序一次性拿锁并二次鉴权/迁槽门禁; 共用 `TxOverlay` 与每脚本独立 savepoint/per-script 取消与 deadline; 超时/强杀/fatal 后重置或销毁 VM; 与 `ClusterWriteCoalescer` 保持锁序一致, 混合热点后续评估合并提交通道.
+- Plan:
+  - 扩展 `LuaSandbox::execute_batch` 的 per-script req_id/deadline/写集计量与 fatal/timeout 隔离; 复用/适配现有队列与锁管理器
+  - 实现 `ClusterScriptCoalescer` 与集群单请求接入, 保持 `raft_sync_log=true`, 锁释放卡在 `client_write` apply 返回后
+  - 补齐批内错误/超时/SCRIPT KILL/大写入/迁槽/切主/混合普通写测试, 同步 specs/ADR
+- Acceptance:
+  - [ ] 128 并发单热点 key Lua 吞吐摆脱单脚本 fsync 串行上限, P1 空载延迟无明显退化, P99/0 协议错误达标
+  - [ ] 批内异常只回滚当前脚本; 不触发 Raft EntryTooLarge; 无 VM 脏状态; 所有失败路径 KeyLock 零泄漏
+  - [ ] 热点 RMW 强一致无丢更新; 普通写 + Lua 混合热点无死锁/回退; `EVAL_RO` 不进入写合批
+  - [ ] 116 完成同会话多轮对照并记录 P1/P16/P99/CPU 与噪声口径; specs/测试说明更新
+- Related: `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, `src/script/sandbox.rs`, `src/script/pool.rs`, `src/server/cluster_coalescer.rs`, `src/server/locks.rs`, `src/cluster/node.rs`
+
+### [T20] 单机与集群 Lua 锁语义统一 P2
+
+- ID: T20
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `server` / `script` / `cluster`
+- Depends on: T18, T19
+- Description: P0 校验稳定且业务不再依赖未声明派生 key 后, 将单机写型 Lua 从整槽 `SlotLock::write` 降级为 `SlotLock::read + 去重升序 KeyLock`, 恢复同 `{}` 不同 key 并发并保持与整槽操作互斥. 当前单机普通写使用 `sync_key_locks` 而异步 `key_locks` 为空, 必须统一锁域/锁序, 不能直接替换调用点. 单机是否强制单槽按产品定位选择: 严格仿真对齐集群; 兼容存量跨槽则只要求访问 key 全在 KEYS 并按 `(slot, key)` 全局顺序加锁.
+- Plan:
+  - 先统一单机同步/异步 key lock 锁表与顺序, 使普通写与 Lua 互相隔离
+  - 切换单机写型 Lua 锁语义, 补 `SlotLock::read`/`KeyLock` 顺序, 整槽命令互斥与锁泄漏测试
+  - 116 对照单机同 `{}` 不同 key 并发与混合写, 同步 specs/ADR
+- Acceptance:
+  - [ ] 单机写型 Lua 与普通写同 key 严格互斥且无丢更新; 同 `{}` 不同 key 并发恢复, 无 AB-BA 死锁
+  - [ ] 未声明 key 在严格模式下 100% 显式报错; 与整槽操作互斥; 锁释放仍在 apply 完成后
+  - [ ] 116 单机热点 `{}` 场景吞吐/P99 有可解释提升, 混合写无回退; 文档/specs 更新
+- Related: `.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md`, `src/server/locks.rs`, `src/server/backend.rs`, `src/server/script_batch.rs`, `src/server/specs/concurrency-and-backend.md`
 
 ### [T1] 集群读路径 CPU 优化
 
@@ -325,7 +382,10 @@
 已完成: T5 无本地 WAL 故障矩阵与集群模板默认开启 / T9 强一致写路径 / T10 RaftLogDB WAL 预零预分配 (116 P1 30.9-34.2k, P16 159-177k) / T4 / T6
 已完成: T11 DataDB 分层压缩 (默认 LZ4, Zstd opt-in) / AiDb Zstd 块编解码上下文复用 (4c435fe)
 已完成: T14 RaftLogDB 关闭 Bloom 并保留 Lz4 (关闭压缩经 116 实测因 SST 膨胀 3.8x-6.2x 否决)
-当前 (配置/运营兑现): T15 内部模板 Lmax Zstd 分级启用与成本验证 / T17 T5 内存红利兑现与容器/缓存预算重配
+当前最高优先级 (正确性): T18 Lua 集群声明式 KEYS 严格校验与灰度收口 (ADR-0025 P0)
+随后 (集群 Lua 性能): T19 集群写型 Lua 跨连接共识合批 (ADR-0025 P1)
+之后 (锁语义统一): T20 单机与集群 Lua 锁语义统一 (ADR-0025 P2)
+并行 (配置/运营兑现): T15 内部模板 Lmax Zstd 分级启用与成本验证 / T17 T5 内存红利兑现与容器/缓存预算重配
 中优先级 (profile 驱动): T1 集群读路径 CPU 优化 (Blocked, 结构性网络/协议改造)
 低优先级 (条件触发): T12 HotKeyCache 自适应旁路 (仅实测冷工作集回退后)
 预研/Backlog: T16 Lmax LZ4-HC 预研, T7 冷层对象存储 / T8 WAL 归档 PITR CDC (产品触发)
