@@ -82,6 +82,7 @@ reason:
 
 - 已落点: `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn`) 与 sticky fatal key 校验, `ClusterScriptCoalescer` 跨连接按 DataGroup 合批, 单机/集群 `KeyLock` 统一锁域与 `reject` 模式单机 key 级写型 Lua 锁; 详见 T18/T19/T20 与组件 specs.
 - 116 复测 (3 节点 RF3, 2C, 热点声明 key RMW `EVAL`, `raft_sync_log=true`): redis-benchmark c=1 `501.9 -> 486.6 ops/s` (P99 `3.007 -> 2.687ms`), c=32 `589.2 -> 6775.1 ops/s` (P99 `60.671 -> 7.871ms`), c=128 `640.1 -> 17123.3 ops/s` (`26.8x`, P99 `236.543 -> 17.919ms`), 0 协议错误; `reject` 下 16000 次未声明派生 key 全部显式报错且 0 写入.
+- 116 `raft_sync_log=false` 复测 (2 轮均值, 其余配置不变): 旧版 c=1 `704.8`, c=32 `940.1`, c=128 `964.9 ops/s`; 新版 c=1 `706.7`, c=32 `10050.3`, c=128 `23134.7 ops/s` (相对旧版 c=128 约 `24x`, P99 `160.8 -> 20.0ms`), 0 协议错误; 相对 `sync=true` 新版 c=1/c=32/c=128 约提升 `45%/48%/35%`. `raft_sync_log=false` 仅移除 RaftLogDB WAL 每批 fdatasync 停顿, 仍保留 Raft 多数派顺序/任期/leader 栅栏, slot 归属 fence, 迁移门禁, 严格 key 校验与写锁串行, 但其掉电持久性弱于默认 `sync=true`; 默认配置仍保持 `raft_sync_log=true`, 弱持久化仅作显式场景 opt-in. 即使该弱化模式, AiKv 的共识顺序/声明 key 锁/迁移安全仍强于 Kvrocks 2 主 4 从异步复制的无锁竞态语义, 但不能将其当作同等掉电持久性.
 - 遗留边界: 批内 per-script 取消/独立 deadline/实际写集动态字节上限与极慢单脚本抢占仍受当前共享批 `req_id`/统一 `timeout_ms` 约束, 后续按压测与生产故障注入再细分; 当前批上限为 `64` 条与 `512 KiB` 输入估计, 不修改 Raft payload 格式与 `raft_sync_log` 强一致默认.
 
 
