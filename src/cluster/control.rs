@@ -6,9 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::async_runtime::watch::WatchReceiver;
-use openraft::error::{ClientWriteError, ForwardReason, RaftError};
-
+use crate::cluster::consensus::ProposeError;
 use crate::cluster::group_registry::GroupRegistry;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
@@ -72,13 +70,13 @@ impl ClusterControl {
             .registry
             .get(META_GROUP_ID)
             .ok_or_else(|| Error::Cluster("MetaRaft missing".into()))?;
-        match meta_raft.client_write(RaftPayload::Meta(cmd.clone())).await {
-            Ok(res) => match res.data {
+        match meta_raft.propose(RaftPayload::Meta(cmd.clone())).await {
+            Ok(res) => match res {
                 RaftResponse::TopologyVersion(v) => Ok(v),
                 RaftResponse::Ok => Ok(self.inner.route_store.load().version),
             },
-            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd))) => {
-                if fwd.reason != ForwardReason::NotLeader {
+            Err(ProposeError::Forward(fwd)) => {
+                if fwd.is_transfer {
                     return Err(Error::TryAgain(
                         "MetaRaft leadership transfer in progress".into(),
                     ));
@@ -104,7 +102,7 @@ impl ClusterControl {
                     _ => Err(Error::Cluster("unexpected ProposeMeta RPC response".into())),
                 }
             }
-            Err(err) => Err(Error::Cluster(err.to_string())),
+            Err(ProposeError::Other(msg)) => Err(Error::Cluster(msg)),
         }
     }
 
@@ -140,7 +138,7 @@ impl ClusterControl {
     /// 查询本地是否承载指定共识组及其当前实时 Leader (`None` = 未承载该组).
     pub(crate) fn group_live_leader(&self, group_id: GroupId) -> Option<Option<NodeId>> {
         let raft = self.inner.registry.get(group_id)?;
-        Some(raft.metrics().borrow_watched().current_leader)
+        Some(raft.current_leader())
     }
 
     /// 优先采用本地承载组的实时已提交 Leader (`Some(None)` 选主中不回退过期快照),

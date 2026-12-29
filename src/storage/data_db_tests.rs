@@ -617,13 +617,13 @@ fn data_db_per_level_compression_policy_uses_lz4_middle_and_bottommost_zstd() {
         bottommost_compression: aidb::CompressionType::Zstd,
         ..Default::default()
     };
-    let descs = build_cf_descriptors(&cfg, None);
+    let descs = build_cf_descriptors(&cfg, None, 1);
     let meta = &descs[0].options;
     let subkey = &descs[1].options;
     let max_levels = aidb::ColumnFamilyOptions::default().max_levels;
     let expected: Vec<aidb::CompressionType> = (0..max_levels)
         .map(|level| {
-            if level < 2 {
+            if level == 0 {
                 aidb::CompressionType::None
             } else if level + 1 == max_levels {
                 aidb::CompressionType::Zstd

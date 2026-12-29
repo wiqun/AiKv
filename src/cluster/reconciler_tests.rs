@@ -7,9 +7,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use crate::cluster::ClusterNode;
-use crate::cluster::reconciler::plan_replica_rebalance;
+use crate::cluster::reconciler::{plan_replica_rebalance, plan_replica_rebalance_with_witness};
 use crate::cluster::route::{
-    MembershipChange, MembershipChangePhase, MetaCommand, RouteSnapshot, SlotState,
+    MembershipChange, MembershipChangePhase, MetaCommand, ReplicaRole, RouteSnapshot, SlotState,
     apply_meta_command,
 };
 use crate::cluster::types::{GroupId, META_GROUP_ID, NodeEndpoint, NodeId, data_group_id};
@@ -245,22 +245,37 @@ async fn clu_rec_02_online_scale_out_3_to_4_and_drain_back_to_3() {
         } else {
             format!("init_{idx}").into_bytes()
         };
-        let lid = nodes[0].node.group_current_leader(gid).expect("leader");
-        let l_idx = nodes
-            .iter()
-            .position(|h| h.node.node_id() == lid)
-            .expect("idx");
-        let mut batch = StorageBatch::new();
-        batch.push(StorageOp::Put {
-            cf: CfKind::Meta,
-            key: key.clone(),
-            value: val.clone(),
-        });
-        nodes[l_idx]
-            .node
-            .propose_data_batch_for_slot(slot, gid, batch)
-            .await
-            .expect("seed write");
+        let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let lid = nodes[0]
+                .node
+                .wait_group_leader(gid, Duration::from_secs(3))
+                .await
+                .expect("leader");
+            let l_idx = nodes
+                .iter()
+                .position(|h| h.node.node_id() == lid)
+                .expect("idx");
+            let mut batch = StorageBatch::new();
+            batch.push(StorageOp::Put {
+                cf: CfKind::Meta,
+                key: key.clone(),
+                value: val.clone(),
+            });
+            match nodes[l_idx]
+                .node
+                .propose_data_batch_for_slot(slot, gid, batch)
+                .await
+            {
+                Ok(()) => break,
+                Err(crate::common::Error::TryAgain(_) | crate::common::Error::Moved { .. })
+                    if tokio::time::Instant::now() < dl =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => panic!("seed write: {e}"),
+            }
+        }
         written.push((gid, slot, key, val));
     }
 
@@ -421,4 +436,128 @@ fn clu_rec_03_plan_shrinks_over_replicated_groups() {
     let counts = replica_counts(&snap);
     assert_eq!(counts.len(), 6);
     assert!(counts.values().all(|&c| c == 8));
+}
+
+#[test]
+fn clu_rec_04_witness_drain_balance_and_over_replicated_guards() {
+    let mut nodes = BTreeMap::new();
+    for id in 1..=4u64 {
+        nodes.insert(
+            id,
+            NodeEndpoint {
+                node_id: id,
+                client_addr: format!("127.0.0.1:637{id}"),
+                raft_addr: format!("127.0.0.1:1637{id}"),
+            },
+        );
+    }
+
+    // 1. Drain a Witness node -> preserves ReplicaRole::Witness and keeps 2 DataReplicas
+    let mut snap = RouteSnapshot::new_uniform_with_rf_and_witness(nodes.clone(), 4, 3, 1);
+    let g1_wit = *snap.groups[&1].witnesses.iter().next().expect("witness");
+    let drain_wit_plan = plan_replica_rebalance_with_witness(&snap, 3, 1, Some(g1_wit));
+    let (_, ch_wit) = drain_wit_plan
+        .iter()
+        .find(|(gid, _)| *gid == 1)
+        .expect("group 1 must be drained");
+    assert_eq!(ch_wit.remove_node, Some(g1_wit));
+    assert_eq!(ch_wit.add_role, ReplicaRole::Witness);
+    apply_plan_for_test(&mut snap, &drain_wit_plan);
+    assert_eq!(snap.groups[&1].members.len(), 3);
+    assert_eq!(snap.groups[&1].witnesses.len(), 1);
+    assert_eq!(snap.groups[&1].data_replica_count(), 2);
+    assert!(!snap.groups[&1].members.contains(&g1_wit));
+
+    // 2. Drain a DataReplica node -> preserves ReplicaRole::DataReplica and keeps Witness untouched
+    let g1_data = snap.groups[&1]
+        .data_replicas()
+        .next()
+        .expect("data replica");
+    let g1_old_wit = snap.groups[&1].witnesses.clone();
+    let drain_data_plan = plan_replica_rebalance_with_witness(&snap, 3, 1, Some(g1_data));
+    let (_, ch_data) = drain_data_plan
+        .iter()
+        .find(|(gid, _)| *gid == 1)
+        .expect("group 1 data replica must be drained");
+    assert_eq!(ch_data.remove_node, Some(g1_data));
+    assert_eq!(ch_data.add_role, ReplicaRole::DataReplica);
+    apply_plan_for_test(&mut snap, &drain_data_plan);
+    assert_eq!(snap.groups[&1].witnesses, g1_old_wit);
+    assert_eq!(snap.groups[&1].data_replica_count(), 2);
+
+    // 3. Over-replicated group (2 DataReplica + 2 Witness on RF=3): even though DataReplica node 1
+    // has the highest replica count across all groups, planner must remove a Witness to preserve
+    // data_replica_count >= 2.
+    let mut over_snap = RouteSnapshot::new_uniform_with_rf_and_witness(nodes.clone(), 4, 3, 1);
+    for gid in 1..=4 {
+        let mut mems = BTreeSet::from([1u64, 2, 3]);
+        if gid == 1 {
+            mems.insert(4);
+        }
+        apply_meta_command(
+            &mut over_snap,
+            &MetaCommand::UpdateGroupMembers {
+                group_id: gid,
+                members: mems,
+            },
+        );
+        apply_meta_command(
+            &mut over_snap,
+            &MetaCommand::SetGroupWitnesses {
+                group_id: gid,
+                witnesses: if gid == 1 {
+                    BTreeSet::from([3, 4])
+                } else {
+                    BTreeSet::from([3])
+                },
+            },
+        );
+    }
+    // Now node 1 (DataReplica in g1) has count=4, node 4 (Witness in g1) has count=1.
+    // Over-replicated pass must STILL refuse to drop DataReplica node 1 and drop a Witness instead!
+    let over_plan = plan_replica_rebalance_with_witness(&over_snap, 3, 1, None);
+    let (_, ch_over) = over_plan
+        .iter()
+        .find(|(gid, _)| *gid == 1)
+        .expect("over-replicated group 1 must shrink");
+    let removed = ch_over.remove_node.expect("must remove a node");
+    assert!(
+        over_snap.groups[&1].is_witness(removed),
+        "must remove Witness instead of DataReplica (removed={removed})"
+    );
+    apply_plan_for_test(&mut over_snap, &over_plan);
+    assert_eq!(over_snap.groups[&1].data_replica_count(), 2);
+
+    // 4. Rebalance shifting a Witness replica preserves ReplicaRole::Witness
+    let mut bal_snap = RouteSnapshot::new_uniform_with_rf_and_witness(nodes, 4, 3, 1);
+    for gid in 1..=4 {
+        apply_meta_command(
+            &mut bal_snap,
+            &MetaCommand::UpdateGroupMembers {
+                group_id: gid,
+                members: BTreeSet::from([1, 2, 3]),
+            },
+        );
+        apply_meta_command(
+            &mut bal_snap,
+            &MetaCommand::SetGroupWitnesses {
+                group_id: gid,
+                witnesses: BTreeSet::from([3]),
+            },
+        );
+    }
+    // All groups sit on {1,2,3} with node 3 as Witness; node 4 has 0 replicas.
+    // max_node tie-breaks to highest id (3 = Witness), min_node = 4 -> must add node 4 as Witness!
+    let bal_plan = plan_replica_rebalance_with_witness(&bal_snap, 3, 1, None);
+    assert!(!bal_plan.is_empty());
+    let (_, ch_bal) = bal_plan[0];
+    assert_eq!(ch_bal.remove_node, Some(3));
+    assert_eq!(ch_bal.add_node, Some(4));
+    assert_eq!(ch_bal.add_role, ReplicaRole::Witness);
+    apply_plan_for_test(&mut bal_snap, &bal_plan[..1]);
+    assert_eq!(
+        bal_snap.groups[&bal_plan[0].0].witnesses,
+        BTreeSet::from([4])
+    );
+    assert_eq!(bal_snap.groups[&bal_plan[0].0].data_replica_count(), 2);
 }

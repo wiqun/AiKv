@@ -602,6 +602,7 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
              aikv_cluster_groups{{role=\"total\"}} {}\n\
              aikv_cluster_groups{{role=\"leader\"}} {}\n\
              aikv_cluster_groups{{role=\"follower\"}} {}\n\
+             aikv_cluster_groups{{role=\"witness\"}} {}\n\
              # TYPE aikv_cluster_migration_active gauge\n\
              aikv_cluster_migration_active {}\n\
              # TYPE aikv_cluster_pending_membership_changes gauge\n\
@@ -643,11 +644,24 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
              # TYPE aidb_raft_durable_pending_purges gauge\n\
              aidb_raft_durable_pending_purges {}\n\
              # TYPE aidb_raft_durable_applied_lag_max gauge\n\
-             aidb_raft_durable_applied_lag_max {}\n",
+             aidb_raft_durable_applied_lag_max {}\n\
+             # TYPE aikv_raft_sync_log gauge\n\
+             aikv_raft_sync_log {}\n\
+             # TYPE aikv_raft_log_async_sync_interval_ms gauge\n\
+             aikv_raft_log_async_sync_interval_ms {}\n\
+             # TYPE aikv_raft_log_meta_forced_syncs_total counter\n\
+             aikv_raft_log_meta_forced_syncs_total {}\n\
+             # TYPE aikv_raft_log_unsynced_append_batches_total counter\n\
+             aikv_raft_log_unsynced_append_batches_total {}\n\
+             # TYPE aikv_raft_log_async_sync_total counter\n\
+             aikv_raft_log_async_sync_total {}\n\
+             # TYPE aikv_raft_log_async_sync_failures_total counter\n\
+             aikv_raft_log_async_sync_failures_total {}\n",
             summary.route_version,
             summary.groups_total,
             summary.leader_groups,
             summary.follower_groups,
+            summary.witness_groups,
             u8::from(summary.migration_active),
             summary.pending_membership_changes,
             queue.map_or(0, |q| q.depth),
@@ -668,6 +682,12 @@ fn write_aidb_cf_metrics(out: &mut String, ctx: &ServerContext) {
             summary.raft_log.barrier_flush_failures,
             summary.raft_log.barrier_pending_purges,
             summary.raft_log.barrier_max_applied_durable_lag,
+            u8::from(summary.raft_log.raft_sync_log),
+            summary.raft_log.raft_log_async_sync_interval_ms,
+            summary.raft_log.meta_forced_syncs,
+            summary.raft_log.unsynced_append_batches,
+            summary.raft_log.async_sync_count,
+            summary.raft_log.async_sync_failures,
         );
     }
 }

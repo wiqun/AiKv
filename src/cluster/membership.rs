@@ -3,11 +3,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use openraft::async_runtime::watch::WatchReceiver;
-use openraft::{BasicNode, ChangeMembers};
-
+use crate::cluster::consensus::GroupHandle;
 use crate::cluster::control::ClusterControl;
-use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{MetaCommand, RouteStore};
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
 use crate::cluster::types::{META_GROUP_ID, NodeEndpoint, NodeId};
@@ -35,35 +32,17 @@ pub(crate) async fn add_cluster_node(
     control
         .propose_meta(MetaCommand::RegisterNode(ep.clone()))
         .await?;
-    let bnode = BasicNode::new(ep.raft_addr.clone());
-    if let Err(err) = meta_raft.add_learner(ep.node_id, bnode, true).await {
+    if let Err(err) = meta_raft.add_learner(&ep, true).await {
         let _ = control
             .propose_meta(MetaCommand::RemoveNode(ep.node_id))
             .await;
-        return Err(Error::Cluster(err.to_string()));
+        return Err(err);
     }
-    let voter_count = meta_raft
-        .metrics()
-        .borrow_watched()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .count();
-    let already_voter = meta_raft
-        .metrics()
-        .borrow_watched()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .any(|id| id == ep.node_id);
-    if !already_voter && voter_count < usize::from(meta_voter_cap) {
+    let m = meta_raft.metrics_snapshot();
+    if !m.is_voter(ep.node_id) && m.voters.len() < usize::from(meta_voter_cap) {
         meta_raft
-            .change_membership(
-                ChangeMembers::AddVoterIds(BTreeSet::from([ep.node_id])),
-                true,
-            )
-            .await
-            .map_err(|e| Error::Cluster(e.to_string()))?;
+            .add_voters(BTreeSet::from([ep.node_id]), true)
+            .await?;
     }
     Ok(())
 }
@@ -107,88 +86,54 @@ pub(crate) async fn remove_cluster_node(control: &ClusterControl, target_id: Nod
 
 async fn remove_from_meta_membership(
     control: &ClusterControl,
-    meta_raft: &ClusterRaft,
+    meta_raft: &GroupHandle,
     target_id: NodeId,
 ) -> Result<()> {
-    let (is_voter, is_learner, replacement, other_voter) = {
-        let m = meta_raft.metrics().borrow_watched().clone();
-        let mem = m.membership_config.membership();
-        let is_voter = mem.voter_ids().any(|id| id == target_id);
-        let is_learner = mem.non_write_voter_ids().any(|id| id == target_id);
-        let replacement = mem.non_write_voter_ids().find(|&id| id != target_id);
-        let other_voter = mem.voter_ids().find(|&id| id != target_id);
-        (is_voter, is_learner, replacement, other_voter)
-    };
+    let m = meta_raft.metrics_snapshot();
+    let is_voter = m.is_voter(target_id);
+    let is_learner = m.is_learner(target_id);
+    let replacement = m.learners.iter().copied().find(|&id| id != target_id);
+    let other_voter = m.voters.iter().copied().find(|&id| id != target_id);
     if is_voter {
         if let Some(repl) = replacement {
-            meta_raft
-                .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([repl])), true)
-                .await
-                .map_err(|e| Error::Cluster(e.to_string()))?;
+            meta_raft.add_voters(BTreeSet::from([repl]), true).await?;
         }
         if target_id == control.node_id() {
             let new_leader = replacement
                 .or(other_voter)
                 .ok_or_else(|| Error::Cluster("no remaining voter for MetaRaft".into()))?;
+            meta_raft.transfer_leader(new_leader).await?;
             meta_raft
-                .trigger()
-                .transfer_leader(new_leader)
-                .await
-                .map_err(|e| Error::Cluster(e.to_string()))?;
-            wait_leader_change(meta_raft, target_id).await?;
+                .wait_leader_change(target_id, Duration::from_secs(3))
+                .await?;
             return forward_remove_node(control.rpc_pool(), new_leader, target_id).await;
         }
         meta_raft
-            .change_membership(
-                ChangeMembers::RemoveVoters(BTreeSet::from([target_id])),
-                false,
-            )
-            .await
-            .map_err(|e| Error::Cluster(e.to_string()))?;
+            .remove_voters(BTreeSet::from([target_id]), false)
+            .await?;
     } else if is_learner {
         meta_raft
-            .change_membership(
-                ChangeMembers::RemoveNodes(BTreeSet::from([target_id])),
-                false,
-            )
-            .await
-            .map_err(|e| Error::Cluster(e.to_string()))?;
+            .remove_nodes(BTreeSet::from([target_id]), false)
+            .await?;
     }
     Ok(())
 }
 
-async fn wait_leader_change(meta_raft: &ClusterRaft, old_leader: NodeId) -> Result<()> {
-    let res = meta_raft
-        .wait(Some(Duration::from_secs(3)))
-        .metrics(
-            |m| m.current_leader.is_some_and(|l| l != old_leader),
-            "transfer meta leader",
-        )
-        .await;
-    match res {
-        Ok(_) => Ok(()),
-        Err(_) => Err(Error::TryAgain("MetaRaft leader transfer timeout".into())),
-    }
-}
-
 fn is_node_already_member(
     route_store: &RouteStore,
-    meta_raft: &ClusterRaft,
+    meta_raft: &GroupHandle,
     node_id: NodeId,
 ) -> bool {
     if !route_store.load().nodes.contains_key(&node_id) {
         return false;
     }
-    let m = meta_raft.metrics().borrow_watched().clone();
-    let mem = m.membership_config.membership();
-    mem.voter_ids().any(|id| id == node_id) || mem.non_write_voter_ids().any(|id| id == node_id)
+    let m = meta_raft.metrics_snapshot();
+    m.is_voter(node_id) || m.is_learner(node_id)
 }
 
-fn require_meta_leader(meta_raft: &ClusterRaft) -> Result<NodeId> {
+fn require_meta_leader(meta_raft: &GroupHandle) -> Result<NodeId> {
     meta_raft
-        .metrics()
-        .borrow_watched()
-        .current_leader
+        .current_leader()
         .ok_or_else(|| Error::TryAgain("MetaRaft leader election in progress".into()))
 }
 

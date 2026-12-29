@@ -26,7 +26,7 @@
 
 ## 4. 关联决策与详细契约导航
 
-- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0006](../../.agents/adr/0006-lua-sandbox-isolation-and-scope-boundaries.md).
+- 关联决策: [ADR-0001](../../.agents/adr/0001-layered-dag-and-sync-command-engine.md), [ADR-0003](../../.agents/adr/0003-slot-prefixed-encoding-and-adaptive-string.md), [ADR-0006](../../.agents/adr/0006-lua-sandbox-isolation-and-scope-boundaries.md), [ADR-0019](../../.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md), [ADR-0023](../../.agents/adr/0023-data-db-layered-bottommost-compression.md), [ADR-0025](../../.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md), [ADR-0026](../../.agents/adr/0026-memory-quorum-multiraft-fast-log-and-witness.md).
 - 错误, 配置与编译期开关规约: [specs/error-and-config.md](./specs/error-and-config.md) | 对应组件白盒: [specs/error-and-config-test.md](./specs/error-and-config-test.md)
 - 槽位计算与命令元数据规约: [specs/slot-and-command.md](./specs/slot-and-command.md) | 对应组件白盒: [specs/slot-and-command-test.md](./specs/slot-and-command-test.md)
 - 命令支持矩阵与三引擎对比规约: [specs/command-matrix.md](./specs/command-matrix.md) | 对应组件白盒: [specs/command-matrix-test.md](./specs/command-matrix-test.md)

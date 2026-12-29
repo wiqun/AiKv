@@ -171,9 +171,11 @@ pub struct ClusterConfig {
     pub raft_log_coalesce_ms: u64,
     /// `RaftLogDB` 刷盘线程收到首条追加后继续收集同伴的上限, 单位微秒. 非 `0` 时优先于 `raft_log_coalesce_ms`.
     pub raft_log_coalesce_us: u64,
-    /// 正常日志追加是否在 `RaftLogDB` 落盘时调用 `sync_data` (`SaveVote`/`TruncateAfter`/`Purge` 控制屏障始终强制刷盘).
+    /// 正常日志追加是否在 `NodeSharedWal` 落盘时调用 `sync_data` (`META_GROUP_ID` 与 `SaveVote`/`TruncateAfter`/`Purge` 始终强制刷盘).
     pub raft_sync_log: bool,
-    /// `RaftLogDB` 活跃 WAL 预分配并零填充的字节数 (`0` 禁用). 非 0 时同时作为活跃 WAL 轮转阈值 (`max_wal_size`), 通过后台预构造下一文件避免轮转停顿.
+    /// `raft_sync_log=false` 时后台周期调用 `sync_data()` 的间隔毫秒数 (`0` 禁用, 建议 `50..=100`, 上限 `5000`).
+    pub raft_log_async_sync_interval_ms: u64,
+    /// `NodeSharedWal` 活跃段预分配并零填充的字节数 (`0` 禁用). 非 0 时同时作为段轮转阈值, 通过后台预构造下一文件避免轮转停顿.
     pub raft_wal_preallocate_bytes: u64,
     /// 集群模式是否关闭 `DataDB` 本地 WAL, 由 `DurableApplyBarrier` 在后台持久化屏障推进水位; 默认关闭, 仅实验验证通过后显式开启.
     pub disable_data_wal: bool,
@@ -183,6 +185,8 @@ pub struct ClusterConfig {
     pub bootstrap: bool,
     pub join: bool,
     pub replication_factor: u16,
+    /// 每个 `DataGroup` 内作为 `Log-Only Witness` 的仲裁副本数 (`0` 禁用; 启用时须满足 `RF >= 3` 且 `RF - witness_replicas >= 2`).
+    pub witness_replicas: u16,
     pub meta_voter_cap: u16,
     pub peers: Vec<ClusterPeerConfig>,
 }
@@ -267,6 +271,7 @@ impl Default for ClusterConfig {
             raft_log_coalesce_ms: 0,
             raft_log_coalesce_us: 0,
             raft_sync_log: true,
+            raft_log_async_sync_interval_ms: 0,
             raft_wal_preallocate_bytes: 32 * 1024 * 1024,
             disable_data_wal: false,
             consensus_threads: 0,
@@ -274,6 +279,7 @@ impl Default for ClusterConfig {
             bootstrap: false,
             join: false,
             replication_factor: 3,
+            witness_replicas: 0,
             meta_voter_cap: 3,
             peers: Vec::new(),
         }
@@ -454,10 +460,27 @@ fn validate_cluster(cl: &ClusterConfig) -> Result<()> {
     if cl.raft_log_coalesce_us > 100_000 {
         return Err(cfg_err("cluster.raft_log_coalesce_us must be <= 100000"));
     }
+    if cl.raft_log_async_sync_interval_ms > 5_000 {
+        return Err(cfg_err(
+            "cluster.raft_log_async_sync_interval_ms must be <= 5000",
+        ));
+    }
     if cl.replication_factor == 0 || cl.meta_voter_cap == 0 {
         return Err(cfg_err(
             "cluster.replication_factor and cluster.meta_voter_cap must be >= 1",
         ));
+    }
+    if cl.witness_replicas > 0 {
+        if cl.replication_factor < 3 || cl.witness_replicas >= cl.replication_factor {
+            return Err(cfg_err(
+                "cluster.witness_replicas requires replication_factor >= 3 and witness_replicas < replication_factor",
+            ));
+        }
+        if cl.replication_factor.saturating_sub(cl.witness_replicas) < 2 {
+            return Err(cfg_err(
+                "cluster.witness_replicas must leave at least 2 full DataReplica nodes per group",
+            ));
+        }
     }
     if cl.raft_bind.trim().is_empty() {
         return Err(cfg_err("cluster.raft_bind must not be empty"));
@@ -598,6 +621,17 @@ mod tests {
         assert!(cfg.validate().is_ok());
 
         let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.replication_factor = 3;
+        cfg.cluster.witness_replicas = 2; // leaves only 1 DataReplica -> forbidden
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.cluster.replication_factor = 2;
+        cfg.cluster.witness_replicas = 1; // RF < 3 -> forbidden
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.cluster.replication_factor = 3;
+        cfg.cluster.witness_replicas = 1; // 2 DataReplica + 1 Witness -> ok
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.raft_bind = String::new();
         assert!(matches!(cfg.validate(), Err(Error::Config(_))));
 
@@ -607,6 +641,12 @@ mod tests {
 
         let mut cfg = AiKvConfig::for_testing();
         cfg.cluster.raft_log_coalesce_ms = 0;
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = AiKvConfig::for_testing();
+        cfg.cluster.raft_log_async_sync_interval_ms = 5_001;
+        assert!(matches!(cfg.validate(), Err(Error::Config(_))));
+        cfg.cluster.raft_log_async_sync_interval_ms = 50;
         assert!(cfg.validate().is_ok());
 
         let mut cfg = AiKvConfig::for_testing();
@@ -679,6 +719,8 @@ mod tests {
         assert_eq!(parsed.cluster.consensus_threads, 0);
         assert_eq!(parsed.cluster.raft_log_coalesce_us, 0);
         assert!(parsed.cluster.raft_sync_log);
+        assert_eq!(parsed.cluster.raft_log_async_sync_interval_ms, 0);
+        assert_eq!(parsed.cluster.witness_replicas, 0);
         assert_eq!(parsed.cluster.raft_wal_preallocate_bytes, 32 * 1024 * 1024);
         assert!(!parsed.cluster.disable_data_wal);
         assert_eq!(parsed.storage.hot_cache_bytes, 0);

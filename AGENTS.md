@@ -24,8 +24,8 @@ docker build -t aikv:dev .                                                   # �
 ## 2. 架构与执行模型红线
 
 - **单机与集群共享同一套数据模型**: 单机模式直落本地 `AiDb`, 集群模式经统一 `ExecutionBackend` 路由至对应 `Slot` 的 `DataGroup`, 100% 复用同一套编解码与 `CommandEngine`.
-- **单次逻辑写等于单次批写 Raft 提案**: 复合命令 (`HSET`, `ZADD`, `Lua`, `ATOM.EXEC`) 在本地生成 `WriteBatch` 后作为单次提案复制; `RaftLogDB` 与 `DataDB` 必须物理隔离.
-- **异步网络与阻塞操作解耦**: `openraft` 共识节点运行在独立 `ConsensusRuntime` 隔离保护; 单机与集群非阻塞常规读写均在 `SO_REUSEPORT` 单线程 `WorkerRuntime` 原地同步直通 `CommandEngine` + `DataDB`, `Lua 5.1` 脚本与 `KEYS`/`SCAN`/`DBSIZE`/`FLUSH*`/刷盘压实运维命令卸载至专用线程池; 跨槽多 Key 请求在路由入口尽早拦截并返回 `CROSSSLOT`.
+- **单次逻辑写等于单次批写 Raft 提案**: 复合命令 (`HSET`, `ZADD`, `Lua`, `ATOM.EXEC`) 在本地生成 `WriteBatch` 后作为单次提案复制; 共识日志 (`NodeSharedWal`) 与 `DataDB` 必须物理隔离.
+- **异步网络与阻塞操作解耦**: 同步 `Ready`-Loop MultiRaft (`RaftCore` + `ReadyDriver`) 运行在独立分片线程隔离保护; 单机与集群非阻塞常规读写均在 `SO_REUSEPORT` 单线程 `WorkerRuntime` 原地同步直通 `CommandEngine` + `DataDB`, `Lua 5.1` 脚本与 `KEYS`/`SCAN`/`DBSIZE`/`FLUSH*`/刷盘压实运维命令卸载至专用线程池; 跨槽多 Key 请求在路由入口尽早拦截并返回 `CROSSSLOT`.
 - **存储引擎边界与先底层后上层**: `Cargo.toml` 固定指向 `wiqun/AiDb` `main` 分支, 开发期经工作区根 `.cargo/config.toml` patch 自动联调同级 `../aidb`; 严禁绕过 `AiDb` 公开 API 或将协议/集群语义下沉至 `AiDb`, 底层能力不足时先演进 `../aidb` 再接入上层.
 
 ## 3. 代码, 性能与协议边界约束

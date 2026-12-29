@@ -215,11 +215,14 @@ pub(super) fn cmd_zrem(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     };
     let mut removed = 0i64;
     for member in &args[1..] {
-        if let Some(old_score) = read_member_score(ctx.overlay, key, version, member)? {
-            ctx.overlay.delete(
-                CfKind::Subkey,
-                encode_subkey(key, version, SubkeyTag::ZSetMember, member),
-            );
+        let member_sk = encode_subkey(key, version, SubkeyTag::ZSetMember, member);
+        if let Some(raw) = ctx.overlay.get_pinned(CfKind::Subkey, &member_sk)? {
+            let arr: [u8; 8] = raw
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Codec("invalid ZSetMember score".into()))?;
+            let old_score = f64::from_be_bytes(arr);
+            ctx.overlay.delete(CfKind::Subkey, member_sk);
             ctx.overlay.delete(
                 CfKind::Subkey,
                 zscore_subkey(key, version, old_score, member)?,

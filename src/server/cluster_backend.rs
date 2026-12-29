@@ -108,6 +108,13 @@ impl ClusterBackend {
             && let Some(s) = slot
         {
             let gid = self.cluster.authorize_slot(s, true, false, readonly_conn)?;
+            if keys.len() == 1 {
+                let stripe = self.locks.stripe_index(keys[0]);
+                return self
+                    .coalescer
+                    .submit_single_one_stripe(gid, s, stripe, meta, args)
+                    .await;
+            }
             let stripes = keys.iter().map(|k| self.locks.stripe_index(k)).collect();
             return self
                 .coalescer

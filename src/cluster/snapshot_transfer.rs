@@ -1,22 +1,20 @@
 //! 流式分块快照与迁槽文件传输 (`SnapshotTransfer` / `StagedSnapshot` / `SnapshotReceiver`).
 
 use std::fs::{self, File};
-use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use openraft::anyerror::AnyError;
-use openraft::errors::{ReplicationClosed, StreamingError, Unreachable};
-use openraft::raft::SnapshotResponse;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::rpc::{ChannelKind, RpcClientPool, RpcRequest, RpcResponse};
-use crate::cluster::types::{ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId};
+pub(crate) use crate::cluster::snapshot_ready::file_len_and_crc32c;
+use crate::cluster::snapshot_ready::{ReadySnapshotMeta, read_full_or_eof, validate_safe_filename};
+use crate::cluster::types::GroupId;
 use crate::common::{Error, Result};
 
 /// 流式传输单块大小 (`4 MiB`), 远低于 `64 MiB` RPC 帧上限.
@@ -67,6 +65,8 @@ impl Drop for StagedSnapshotDir {
 pub enum StagedSnapshot {
     Meta(Arc<Vec<u8>>),
     DataDir(Arc<StagedSnapshotDir>),
+    /// `Log-Only Witness` 轻量水位快照: 仅同步 `last_applied` 与 `last_membership`, 零业务 SST 传输.
+    WitnessMeta,
 }
 
 /// 单个传输文件的元信息.
@@ -80,18 +80,15 @@ pub(crate) struct TransferFileSpec {
 /// 流式传输会话用途.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum TransferPurpose {
-    FullSnapshot {
-        group_id: GroupId,
-        vote: ClusterVote,
-        meta: ClusterSnapshotMeta,
-        ranges: Vec<StagedRangeFiles>,
-        is_meta: bool,
-    },
     Migration {
         group_id: GroupId,
         migration_version: u64,
         slot_start: u16,
         slot_end: u16,
+        ranges: Vec<StagedRangeFiles>,
+    },
+    ReadyFullSnapshot {
+        meta: ReadySnapshotMeta,
         ranges: Vec<StagedRangeFiles>,
     },
 }
@@ -236,11 +233,11 @@ impl SnapshotReceiver {
                 "too many concurrent snapshot transfers".into(),
             ));
         }
-        let is_meta = matches!(
-            header.purpose,
-            TransferPurpose::FullSnapshot { is_meta: true, .. }
-        );
-        let dir = if is_meta {
+        let skip_disk = match &header.purpose {
+            TransferPurpose::ReadyFullSnapshot { meta, .. } => meta.is_meta || meta.is_witness,
+            TransferPurpose::Migration { .. } => false,
+        };
+        let dir = if skip_disk {
             PathBuf::new()
         } else {
             let d = self.root_dir.join(format!("recv-{}", header.transfer_id));
@@ -287,8 +284,8 @@ impl SnapshotReceiver {
             )));
         }
         let is_meta = matches!(
-            recv.header.purpose,
-            TransferPurpose::FullSnapshot { is_meta: true, .. }
+            &recv.header.purpose,
+            TransferPurpose::ReadyFullSnapshot { meta, .. } if meta.is_meta
         );
         if is_meta {
             recv.meta_buf.extend_from_slice(data);
@@ -311,9 +308,17 @@ impl SnapshotReceiver {
                 Error::Cluster(format!("unknown snapshot transfer {transfer_id}"))
             })?;
 
+        if let TransferPurpose::ReadyFullSnapshot { meta, .. } = &recv.header.purpose
+            && meta.is_witness
+        {
+            return Ok(CommittedTransfer::ReadyFullSnapshot {
+                meta: meta.clone(),
+                staged: StagedSnapshot::WitnessMeta,
+            });
+        }
         let is_meta = matches!(
-            recv.header.purpose,
-            TransferPurpose::FullSnapshot { is_meta: true, .. }
+            &recv.header.purpose,
+            TransferPurpose::ReadyFullSnapshot { meta, .. } if meta.is_meta
         );
         if is_meta {
             let spec = recv
@@ -328,22 +333,14 @@ impl SnapshotReceiver {
                     "meta snapshot crc32c or size mismatch".into(),
                 ));
             }
-            let TransferPurpose::FullSnapshot {
-                group_id,
-                vote,
-                meta,
-                ..
-            } = recv.header.purpose.clone()
-            else {
-                return Err(Error::Cluster("invalid meta purpose".into()));
-            };
-            let bytes = std::mem::take(&mut recv.meta_buf);
-            return Ok(CommittedTransfer::FullSnapshot {
-                group_id,
-                vote,
-                meta,
-                staged: StagedSnapshot::Meta(Arc::new(bytes)),
-            });
+            if let TransferPurpose::ReadyFullSnapshot { meta, .. } = recv.header.purpose.clone() {
+                let bytes = std::mem::take(&mut recv.meta_buf);
+                return Ok(CommittedTransfer::ReadyFullSnapshot {
+                    meta,
+                    staged: StagedSnapshot::Meta(Arc::new(bytes)),
+                });
+            }
+            return Err(Error::Cluster("invalid meta purpose".into()));
         }
 
         let mut total_bytes = 0usize;
@@ -361,18 +358,6 @@ impl SnapshotReceiver {
 
         let dir = std::mem::take(&mut recv.dir);
         match recv.header.purpose.clone() {
-            TransferPurpose::FullSnapshot {
-                group_id,
-                vote,
-                meta,
-                ranges,
-                ..
-            } => Ok(CommittedTransfer::FullSnapshot {
-                group_id,
-                vote,
-                meta,
-                staged: StagedSnapshot::DataDir(Arc::new(StagedSnapshotDir::new(dir, ranges))),
-            }),
             TransferPurpose::Migration {
                 group_id,
                 migration_version,
@@ -388,6 +373,12 @@ impl SnapshotReceiver {
                     total_bytes,
                 );
                 Ok(CommittedTransfer::Migration)
+            }
+            TransferPurpose::ReadyFullSnapshot { meta, ranges } => {
+                Ok(CommittedTransfer::ReadyFullSnapshot {
+                    meta,
+                    staged: StagedSnapshot::DataDir(Arc::new(StagedSnapshotDir::new(dir, ranges))),
+                })
             }
         }
     }
@@ -405,105 +396,11 @@ impl SnapshotReceiver {
 }
 
 pub(crate) enum CommittedTransfer {
-    FullSnapshot {
-        group_id: GroupId,
-        vote: ClusterVote,
-        meta: ClusterSnapshotMeta,
+    ReadyFullSnapshot {
+        meta: ReadySnapshotMeta,
         staged: StagedSnapshot,
     },
     Migration,
-}
-
-pub(crate) fn file_len_and_crc32c(path: &Path) -> Result<(u64, u32)> {
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut len = 0u64;
-    let mut crc = 0u32;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        len += n as u64;
-        crc = crc32c::crc32c_append(crc, &buf[..n]);
-    }
-    Ok((len, crc))
-}
-
-fn validate_safe_filename(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Err(Error::Protocol(format!("unsafe snapshot filename: {name}")));
-    }
-    Ok(())
-}
-
-/// 经 `ChannelKind::Snapshot` 流式发送 `StagedSnapshot` 并处理取消信号.
-pub(crate) async fn send_full_snapshot(
-    pool: &RpcClientPool,
-    target: u64,
-    group_id: GroupId,
-    vote: ClusterVote,
-    meta: ClusterSnapshotMeta,
-    staged: StagedSnapshot,
-    cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
-) -> std::result::Result<SnapshotResponse<ClusterTypeConfig>, StreamingError<ClusterTypeConfig>> {
-    let transfer_id = next_client_transfer_id();
-    let pool_abort = Arc::new(pool);
-    let send_fut = async move {
-        match staged {
-            StagedSnapshot::Meta(bytes) => {
-                let spec = TransferFileSpec {
-                    name: "meta.bin".into(),
-                    len: bytes.len() as u64,
-                    crc32c: crc32c::crc32c(&bytes),
-                };
-                let header = SnapshotTransferHeader {
-                    transfer_id,
-                    purpose: TransferPurpose::FullSnapshot {
-                        group_id,
-                        vote,
-                        meta,
-                        ranges: Vec::new(),
-                        is_meta: true,
-                    },
-                    files: vec![spec],
-                };
-                send_begin(pool, target, header).await?;
-                send_slice_chunks(pool, target, transfer_id, "meta.bin", &bytes).await?;
-                send_commit_full(pool, target, transfer_id).await
-            }
-            StagedSnapshot::DataDir(dir_ref) => {
-                let specs = collect_range_file_specs(dir_ref.dir(), dir_ref.ranges())
-                    .map_err(|e| unreachable_err(&e.to_string()))?;
-                let header = SnapshotTransferHeader {
-                    transfer_id,
-                    purpose: TransferPurpose::FullSnapshot {
-                        group_id,
-                        vote,
-                        meta,
-                        ranges: dir_ref.ranges().to_vec(),
-                        is_meta: false,
-                    },
-                    files: specs,
-                };
-                send_begin(pool, target, header).await?;
-                for spec in &collect_range_file_specs(dir_ref.dir(), dir_ref.ranges())
-                    .map_err(|e| unreachable_err(&e.to_string()))?
-                {
-                    let p = dir_ref.dir().join(&spec.name);
-                    send_disk_file_chunks(pool, target, transfer_id, &spec.name, &p).await?;
-                }
-                send_commit_full(pool, target, transfer_id).await
-            }
-        }
-    };
-    tokio::select! {
-        closed = cancel => {
-            let _ = pool_abort.call(target, ChannelKind::Snapshot, &RpcRequest::SnapshotAbort { transfer_id }).await;
-            Err(StreamingError::Closed(closed))
-        }
-        res = send_fut => res,
-    }
 }
 
 pub(crate) struct MigrationPushReq<'a> {
@@ -574,7 +471,7 @@ pub(crate) async fn push_migration_files(
     }
 }
 
-fn collect_range_file_specs(
+pub(super) fn collect_range_file_specs(
     dir: &Path,
     ranges: &[StagedRangeFiles],
 ) -> Result<Vec<TransferFileSpec>> {
@@ -598,33 +495,32 @@ fn collect_range_file_specs(
     Ok(specs)
 }
 
-async fn send_begin(
+pub(super) async fn send_begin(
     pool: &RpcClientPool,
     target: u64,
     header: SnapshotTransferHeader,
-) -> std::result::Result<(), StreamingError<ClusterTypeConfig>> {
+) -> Result<()> {
     let resp = pool
         .call(
             target,
             ChannelKind::Snapshot,
             &RpcRequest::SnapshotBegin(header),
         )
-        .await
-        .map_err(|e| unreachable_err(&e.to_string()))?;
+        .await?;
     match resp {
         RpcResponse::SnapshotAck(Ok(())) => Ok(()),
-        RpcResponse::SnapshotAck(Err(msg)) | RpcResponse::Err(msg) => Err(unreachable_err(&msg)),
-        _ => Err(unreachable_err("unexpected SnapshotBegin response")),
+        RpcResponse::SnapshotAck(Err(msg)) | RpcResponse::Err(msg) => Err(Error::Cluster(msg)),
+        _ => Err(Error::Cluster("unexpected SnapshotBegin response".into())),
     }
 }
 
-async fn send_slice_chunks(
+pub(super) async fn send_slice_chunks(
     pool: &RpcClientPool,
     target: u64,
     transfer_id: u64,
     file_name: &str,
     data: &[u8],
-) -> std::result::Result<(), StreamingError<ClusterTypeConfig>> {
+) -> Result<()> {
     let mut off = 0usize;
     while off < data.len() {
         let end = (off + SNAPSHOT_CHUNK_BYTES).min(data.len());
@@ -643,19 +539,18 @@ async fn send_slice_chunks(
     Ok(())
 }
 
-async fn send_disk_file_chunks(
+pub(super) async fn send_disk_file_chunks(
     pool: &RpcClientPool,
     target: u64,
     transfer_id: u64,
     file_name: &str,
     path: &Path,
-) -> std::result::Result<(), StreamingError<ClusterTypeConfig>> {
-    let mut file = File::open(path).map_err(|e| unreachable_err(&e.to_string()))?;
+) -> Result<()> {
+    let mut file = File::open(path)?;
     let mut off = 0u64;
     loop {
         let mut buf = vec![0u8; SNAPSHOT_CHUNK_BYTES];
-        let n =
-            read_full_or_eof(&mut file, &mut buf).map_err(|e| unreachable_err(&e.to_string()))?;
+        let n = read_full_or_eof(&mut file, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -666,18 +561,6 @@ async fn send_disk_file_chunks(
     Ok(())
 }
 
-fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        let n = file.read(&mut buf[total..])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    Ok(total)
-}
-
 async fn send_one_chunk(
     pool: &RpcClientPool,
     target: u64,
@@ -685,7 +568,7 @@ async fn send_one_chunk(
     file_name: &str,
     offset: u64,
     data: Vec<u8>,
-) -> std::result::Result<(), StreamingError<ClusterTypeConfig>> {
+) -> Result<()> {
     let crc = crc32c::crc32c(&data);
     let resp = pool
         .call(
@@ -699,44 +582,17 @@ async fn send_one_chunk(
                 crc32c: crc,
             },
         )
-        .await
-        .map_err(|e| unreachable_err(&e.to_string()))?;
+        .await?;
     match resp {
         RpcResponse::SnapshotAck(Ok(())) => Ok(()),
-        RpcResponse::SnapshotAck(Err(msg)) | RpcResponse::Err(msg) => Err(unreachable_err(&msg)),
-        _ => Err(unreachable_err("unexpected SnapshotChunk response")),
+        RpcResponse::SnapshotAck(Err(msg)) | RpcResponse::Err(msg) => Err(Error::Cluster(msg)),
+        _ => Err(Error::Cluster("unexpected SnapshotChunk response".into())),
     }
 }
 
-async fn send_commit_full(
-    pool: &RpcClientPool,
-    target: u64,
-    transfer_id: u64,
-) -> std::result::Result<SnapshotResponse<ClusterTypeConfig>, StreamingError<ClusterTypeConfig>> {
-    let resp = pool
-        .call(
-            target,
-            ChannelKind::Snapshot,
-            &RpcRequest::SnapshotCommit { transfer_id },
-        )
-        .await
-        .map_err(|e| unreachable_err(&e.to_string()))?;
-    match resp {
-        RpcResponse::InstallFullSnapshot(Ok(r)) => Ok(r),
-        RpcResponse::InstallFullSnapshot(Err(msg)) | RpcResponse::Err(msg) => {
-            Err(unreachable_err(&msg))
-        }
-        _ => Err(unreachable_err("unexpected SnapshotCommit response")),
-    }
-}
-
-fn next_client_transfer_id() -> u64 {
+pub(super) fn next_client_transfer_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-fn unreachable_err(msg: &str) -> StreamingError<ClusterTypeConfig> {
-    StreamingError::Unreachable(Unreachable::new(&AnyError::error(msg)))
 }
 
 #[cfg(test)]

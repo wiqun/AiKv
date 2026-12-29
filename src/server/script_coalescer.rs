@@ -220,10 +220,9 @@ impl ClusterScriptCoalescer {
             slots.push(req.slot);
             stripes.extend(req.keys.iter().map(|k| self.locks.stripe_index(k)));
         }
-        slots.sort_unstable();
-        slots.dedup();
-        let group_id = valid[0].1.group_id;
         let first_slot = valid[0].1.slot;
+        let group_id = valid[0].1.group_id;
+        let _ = slots;
         let _guard = self.locks.lock_stripes_write(stripes).await;
         if let Err(err) = self
             .cluster
@@ -235,58 +234,105 @@ impl ClusterScriptCoalescer {
             }
             return finalize(out);
         }
-        let mut items = Vec::with_capacity(valid.len());
-        for (_, req) in &valid {
-            items.push(BatchEvalItem {
-                entry: Arc::clone(&req.entry),
-                keys: req.keys.clone(),
-                argv: req.argv.clone(),
-                read_only: false,
-            });
-        }
-        let view: Arc<dyn StoreView> = Arc::clone(self.cluster.data_db()) as Arc<dyn StoreView>;
-        let (tx, rx) = oneshot::channel();
-        if let Err(err) = self.scripts.submit_eval_batch(view, items, move |res| {
-            let _ = tx.send(res);
-        }) {
-            let err = clone_error(&err);
-            for (idx, _) in &valid {
-                out[*idx] = Some(Err(clone_error(&err)));
+        // T21: 获锁就绪后逐槽复核迁槽归属, 仅剔除受影响槽位脚本而不连坐同组其余槽.
+        let mut still_valid = Vec::with_capacity(valid.len());
+        for (idx, req) in valid {
+            match self.cluster.authorize_slot(req.slot, true, false, false) {
+                Ok(gid) if gid == group_id => still_valid.push((idx, req)),
+                Ok(_) => {
+                    out[idx] = Some(Err(Error::TryAgain("group ownership changed".into())));
+                }
+                Err(err) => out[idx] = Some(Err(clone_error(&err))),
             }
+        }
+        if still_valid.is_empty() {
             return finalize(out);
         }
-        let batch_out = match rx.await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
+        let mut valid = still_valid;
+        // 最多重试 1 次: 若提交瞬间个别槽切入 CuttingOver, 剔除该槽后重试剩余健康脚本.
+        for attempt in 0..2 {
+            let mut cur_slots: Vec<u16> = valid.iter().map(|(_, r)| r.slot).collect();
+            cur_slots.sort_unstable();
+            cur_slots.dedup();
+            let mut items = Vec::with_capacity(valid.len());
+            for (_, req) in &valid {
+                items.push(BatchEvalItem {
+                    entry: Arc::clone(&req.entry),
+                    keys: req.keys.clone(),
+                    argv: req.argv.clone(),
+                    read_only: false,
+                    deadline: None,
+                    cancel: None,
+                });
+            }
+            let view: Arc<dyn StoreView> = Arc::clone(self.cluster.data_db()) as Arc<dyn StoreView>;
+            let (tx, rx) = oneshot::channel();
+            if let Err(err) = self.scripts.submit_eval_batch(view, items, move |res| {
+                let _ = tx.send(res);
+            }) {
+                let err = clone_error(&err);
                 for (idx, _) in &valid {
                     out[*idx] = Some(Err(clone_error(&err)));
                 }
                 return finalize(out);
             }
-            Err(_) => {
+            let batch_out = match rx.await {
+                Ok(Ok(out)) => out,
+                Ok(Err(err)) => {
+                    for (idx, _) in &valid {
+                        out[*idx] = Some(Err(clone_error(&err)));
+                    }
+                    return finalize(out);
+                }
+                Err(_) => {
+                    for (idx, _) in &valid {
+                        out[*idx] = Some(Err(Error::Script(
+                            "script worker dropped before completion".into(),
+                        )));
+                    }
+                    return finalize(out);
+                }
+            };
+            let crate::script::ScriptBatchOutput { results, batch } = batch_out;
+            if !batch.is_empty()
+                && let Err(err) = self
+                    .cluster
+                    .commit_group_batch(group_id, &cur_slots, batch)
+                    .await
+            {
+                if attempt == 0
+                    && matches!(
+                        err,
+                        Error::Ask { .. } | Error::Moved { .. } | Error::TryAgain(_)
+                    )
+                {
+                    let mut next_valid = Vec::with_capacity(valid.len());
+                    for (idx, req) in valid {
+                        match self.cluster.authorize_slot(req.slot, true, false, false) {
+                            Ok(gid) if gid == group_id => next_valid.push((idx, req)),
+                            Ok(_) => {
+                                out[idx] =
+                                    Some(Err(Error::TryAgain("group ownership changed".into())));
+                            }
+                            Err(e) => out[idx] = Some(Err(clone_error(&e))),
+                        }
+                    }
+                    if !next_valid.is_empty() {
+                        valid = next_valid;
+                        continue;
+                    }
+                    return finalize(out);
+                }
+                let err = clone_error(&err);
                 for (idx, _) in &valid {
-                    out[*idx] = Some(Err(Error::Script(
-                        "script worker dropped before completion".into(),
-                    )));
+                    out[*idx] = Some(Err(clone_error(&err)));
                 }
                 return finalize(out);
             }
-        };
-        let crate::script::ScriptBatchOutput { results, batch } = batch_out;
-        if !batch.is_empty()
-            && let Err(err) = self
-                .cluster
-                .commit_group_batch(group_id, &slots, batch)
-                .await
-        {
-            let err = clone_error(&err);
-            for (idx, _) in &valid {
-                out[*idx] = Some(Err(clone_error(&err)));
+            for ((idx, _), res) in valid.into_iter().zip(results) {
+                out[idx] = Some(res);
             }
-            return finalize(out);
-        }
-        for ((idx, _), res) in valid.into_iter().zip(results) {
-            out[idx] = Some(res);
+            break;
         }
         finalize(out)
     }
@@ -331,6 +377,107 @@ fn clone_error(err: &Error) -> Error {
         Error::NoAuth => Error::NoAuth,
         Error::NotInteger => Error::NotInteger,
         Error::NotFloat => Error::NotFloat,
+        Error::TryAgain(msg) => Error::TryAgain(msg.clone()),
         _ => Error::Script(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{MetaCommand, SlotState};
+    use crate::common::{AiKvConfig, ScriptKeyValidation, key_slot};
+    use crate::engine::CommandEngine;
+    use crate::server::tests_cluster_support::{
+        find_slot_leader_idx, make_3node_specs_with_validation, start_cluster,
+    };
+    use crate::storage::CfKind;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scr_t21_coalescer_evicts_only_cutting_over_slot() {
+        let specs = make_3node_specs_with_validation(1, ScriptKeyValidation::Reject);
+        let nodes = start_cluster(&specs).await;
+        let k_cut = Bytes::from_static(b"{t21cut}:k");
+        let k_ok = Bytes::from_static(b"{t21ok}:k");
+        let slot_cut = key_slot(&k_cut);
+        let slot_ok = key_slot(&k_ok);
+        assert_ne!(slot_cut, slot_ok);
+        let l_idx = find_slot_leader_idx(&nodes, slot_ok);
+        let cn = nodes[l_idx].cluster_node().expect("cluster node");
+        let gid = cn
+            .route_snapshot()
+            .slot_entry(slot_ok)
+            .expect("slot")
+            .group_id;
+
+        // 将 slot_cut 切入 CuttingOver, slot_ok 保持 Stable (同属同一 DataGroup).
+        let ver = cn
+            .propose_meta(MetaCommand::SetSlotRangeState {
+                slot_start: slot_cut,
+                slot_end: slot_cut + 1,
+                state: SlotState::CuttingOver { target_group: 99 },
+            })
+            .await
+            .expect("cutover slot_cut");
+        cn.wait_route_version(ver).await.expect("wait route");
+
+        let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+        let scripts = Arc::new(
+            ScriptRuntime::new(engine, &AiKvConfig::for_testing().script, 1).expect("scripts"),
+        );
+        let locks = Arc::new(LockManager::new_cluster(64));
+        let coalescer = ClusterScriptCoalescer::new(Arc::clone(cn), locks, Arc::clone(&scripts));
+        let entry = scripts
+            .resolve_script(
+                "EVAL",
+                &Bytes::from_static(b"redis.call('SET', KEYS[1], 'v'); return 1"),
+            )
+            .expect("entry");
+        let res = coalescer
+            .execute_batch_requests(vec![
+                ScriptRequest {
+                    group_id: gid,
+                    slot: slot_cut,
+                    keys: vec![k_cut.clone()],
+                    argv: vec![],
+                    entry: Arc::clone(&entry),
+                },
+                ScriptRequest {
+                    group_id: gid,
+                    slot: slot_ok,
+                    keys: vec![k_ok.clone()],
+                    argv: vec![],
+                    entry,
+                },
+            ])
+            .await;
+
+        assert!(
+            matches!(
+                res[0],
+                Err(Error::Ask { .. } | Error::TryAgain(_) | Error::Moved { .. })
+            ),
+            "cutting-over slot must be evicted individually: {:?}",
+            res[0]
+        );
+        assert_eq!(res[1].as_ref().ok(), Some(&RespValue::Integer(1)));
+        assert!(
+            cn.data_db()
+                .get_pinned(CfKind::Meta, &crate::codec::encode_meta_key(&k_cut))
+                .expect("read cut")
+                .is_none(),
+            "evicted slot_cut must not commit"
+        );
+        assert!(
+            cn.data_db()
+                .get_pinned(CfKind::Meta, &crate::codec::encode_meta_key(&k_ok))
+                .expect("read ok")
+                .is_some(),
+            "healthy sibling slot_ok must commit"
+        );
+
+        for s in nodes {
+            s.shutdown().await.expect("shutdown");
+        }
     }
 }

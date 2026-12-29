@@ -18,7 +18,7 @@ flowchart LR
 - **四阶段原子状态转移**:
   1. **准备 (`Migrating`)**: 通过 `MetaRaft` 原子提交 `SetSlotRangeState`, 将目标区间标记为 `SlotState::Migrating`, 并等待路由版本同步;
   2. **切主门控 (`CuttingOver`)**: 提交 `SetSlotRangeState` 将区间切为 `SlotState::CuttingOver`, 源端拒绝新写请求并返回 `ASK` (目标端 `ASKING` 期间若仍未见新归属则防自环返回 `TRYAGAIN`);
-  3. **导出与安装**: 源端 Leader 校验线性一致读并排空在途写提案后, 复用 `export_slot_ranges_staged` 导出 `MetaCF` 与 `SubkeyCF` 外部 SST 至暂存区并计算 CRC32C, 经 `SnapshotTransfer` 流式推送至目标组成员暂存区; 目标端 `DataGroup` 通过共识复制轻量 `StagedMigrationManifest` 并在各副本 `apply()` 内调用 `install_slot_range_from_ssts` 零重写导入 (缺失暂存文件的落后 Follower 经 `FetchMigrationSst` 补拉后安装, 目标 Leader 随后主动触发快照推进水位);
+  3. **导出与安装**: 源端 Leader 校验线性一致读并排空在途写提案后, 复用 `export_slot_ranges_staged` 导出 `MetaCF` 与 `SubkeyCF` 外部 SST 至暂存区并计算 CRC32C, 经 `SnapshotTransfer` 流式推送至目标组**非 `Witness` 数据副本**成员暂存区; 目标端 `DataGroup` 通过共识复制轻量 `StagedMigrationManifest` 并在各数据副本复用共享 `slot_apply` 调用 `install_slot_range_from_ssts` 零重写导入 (`Witness` 成员仅推进位点; 缺失暂存文件的落后数据 Follower 经 `FetchMigrationSst` 补拉后安装, 目标 Leader 随后主动触发快照推进水位). 在 `ReadyLoop` 下 `DataBatch` 继续零拷贝走 `EntryNormal`, `InstallSlotRange` / `PurgeMigratedSlot` 编码为 `WalRecordKind::EntrySlotControl = 8`, 通过组级 `heavy_op_inflight` + `pending_apply_queue` 异步卸载至阻塞线程池执行且完成后回投 `HeavyApplyDone`, 不阻塞同分片 `MetaRaft` 与其余 `DataGroup`;
   4. **原子提交与清理 (`Stable`)**: 通过 `MetaRaft` 提交 `CommitSlotRangeOwner` 将区间归属切换至目标 `DataGroup` 并恢复 `SlotState::Stable`; 若导出或安装失败, 自动回退区间状态为 `SlotState::Stable`.
 
 ## 2. 零丢写与共享 `DataDB` 安全不变量

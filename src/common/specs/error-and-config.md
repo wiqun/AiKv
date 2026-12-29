@@ -101,7 +101,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | 字段 | 类型 | 默认值 | 合法边界 |
 | :--- | :--- | :--- | :--- |
 | `data_dir` | `String` | `"./data"` | 非空字符串 |
-| `sync_wal` | `bool` | `false` | 单机默认异步 WAL, 集群 `RaftLogDB` 独立强刷 |
+| `sync_wal` | `bool` | `false` | 单机默认异步 WAL, 集群 `NodeSharedWal` 独立强刷 |
 | `block_cache_bytes` | `usize` | `384 MiB` | `>= 1 MiB` |
 | `write_buffer_manager_bytes` | `usize` | `128 MiB` | `>= 1 MiB` |
 | `table_cache_capacity` | `usize` | `1024` | `>= 16` |
@@ -142,10 +142,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 | `ClusterConfig::bootstrap` | `bool` | `false` | 为 `true` 时负责初始化 `MetaRaft` 与全部 `DataGroup` 成员 |
 | `ClusterConfig::peers` | `Vec<ClusterPeerConfig>` | `[]` | 集群启用时校验无重复 `node_id` 且各 `client_addr`/`raft_addr` 非空 |
 | `ClusterConfig::snapshot_logs_threshold` | `u64` | `10_000` | `>= 1` (触发 Raft 日志快照阈值) |
-| `ClusterConfig::raft_log_coalesce_ms` | `u64` | `0` | `<= 100` (`RaftLogDB` 追加合批窗口毫秒, `0` 表示不等待, 收到即刻排空队列已有跨组条目并刷盘) |
-| `ClusterConfig::raft_log_coalesce_us` | `u64` | `0` | `<= 100_000` (`RaftLogDB` 微秒合批窗口, 非 `0` 时优先于 `raft_log_coalesce_ms`) |
-| `ClusterConfig::raft_sync_log` | `bool` | `true` | - (普通 `Append` 写入是否调用 `sync_data`; 投票与裁剪屏障始终强制刷盘) |
-| `ClusterConfig::raft_wal_preallocate_bytes` | `u64` | `32 MiB` | `0` 禁用或 `1..=64 MiB`; `RaftLogDB` 活跃 WAL 预分配并零填充的字节数, 非 0 时同时作为轮转阈值并通过后台预构造下一文件隐藏预分配耗时 |
+| `ClusterConfig::raft_log_coalesce_ms` | `u64` | `0` | `<= 100` (共识日志追加合批窗口毫秒, `0` 表示不等待, 收到即刻排空队列已有跨组条目并刷盘) |
+| `ClusterConfig::raft_log_coalesce_us` | `u64` | `0` | `<= 100_000` (共识日志微秒合批窗口, 非 `0` 时优先于 `raft_log_coalesce_ms`) |
+| `ClusterConfig::raft_sync_log` | `bool` | `true` | - (数据面普通 `Append` 写入是否调用 `sync_data`; `META_GROUP_ID` 与投票/裁剪屏障始终强制刷盘) |
+| `ClusterConfig::raft_log_async_sync_interval_ms` | `u64` | `0` | `<= 5_000` (`raft_sync_log=false` 时后台周期执行 `sync_data()` 的毫秒间隔, `0` 禁用, 停机始终强刷) |
+| `ClusterConfig::witness_replicas` | `u16` | `0` | `0` 禁用; 非 `0` 时须满足 `replication_factor >= 3`, `witness_replicas < replication_factor` 且 `replication_factor - witness_replicas >= 2` |
+| `ClusterConfig::raft_wal_preallocate_bytes` | `u64` | `32 MiB` | `0` 禁用或 `1..=64 MiB`; `NodeSharedWal` 活跃段预分配并零填充的字节数, 非 0 时同时作为段轮转阈值并通过后台预构造下一文件隐藏预分配耗时 |
 | `ClusterConfig::disable_data_wal` | `bool` | `false` | 集群模式关闭 `DataDB` 本地 WAL 并由 `DurableApplyBarrier` 后台协调器推进持久化水位与延迟日志回收 (`false` 回退本地 WAL); 二进制默认 `false`, 内部集群部署模板 `cluster-6`/`cluster-3` 经 T5 故障矩阵验证后显式设为 `true` |
 | `ClusterConfig::consensus_threads` | `usize` | `0` | `0` 表示按可用 CPU 核数自动伸缩到 `2..=8` 驱动 `ConsensusRuntime` |
 | `ClusterConfig::auto_balance_leaders` | `bool` | `true` | - (节点启动后自动将 `DataGroup` Leader 均匀迁移至各节点) |

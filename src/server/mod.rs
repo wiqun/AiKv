@@ -520,7 +520,7 @@ async fn start_cluster_server(
     locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
     let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
-    let consensus_threads = resolve_worker_threads(cfg.cluster.consensus_threads);
+    let consensus_threads = resolve_cluster_worker_threads(cfg.cluster.consensus_threads);
     let consensus_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(consensus_threads)
         .thread_name("aikv-raft")
@@ -558,13 +558,12 @@ async fn start_cluster_server(
     })
 }
 
-fn resolve_worker_threads(configured: usize) -> usize {
+fn resolve_cluster_worker_threads(configured: usize) -> usize {
     if configured > 0 {
         configured
     } else {
-        std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .clamp(2, 8)
+        // T33: 2C 容器收敛至 1 线程避免 Worker/Consensus/ReadyDriver 6 线程抢 2 核; 4C+ 仍保持 2..=8.
+        (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 8)
     }
 }
 
@@ -581,7 +580,7 @@ fn prepare_worker_listeners(
         let actual = std_listener.local_addr()?;
         return Ok((actual, vec![std_listener]));
     }
-    let count = resolve_worker_threads(srv_cfg.worker_threads);
+    let count = resolve_cluster_worker_threads(srv_cfg.worker_threads);
     let mut listeners = Vec::with_capacity(count);
     for _ in 0..count {
         listeners.push(bind_reuseport_listener(addr, 1024)?);

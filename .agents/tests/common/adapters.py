@@ -341,6 +341,15 @@ class ManagedCluster:
             if self.snapshot_logs_threshold is not None
             else ""
         )
+        backend = os.environ.get("BLACKBOX_CONSENSUS_BACKEND", "").strip()
+        if backend:
+            raise ValueError("BLACKBOX_CONSENSUS_BACKEND is deprecated after T30 (ReadyLoop is the sole engine)")
+        witness = os.environ.get("BLACKBOX_WITNESS_REPLICAS", "").strip()
+        witness_line = f"witness_replicas = {witness}\n" if witness else ""
+        sync_log = os.environ.get("BLACKBOX_RAFT_SYNC_LOG", "").strip().lower()
+        sync_log_line = (
+            f"raft_sync_log = {sync_log}\n" if sync_log in {"true", "false"} else ""
+        )
         toml_text = (
             f"[server]\n"
             f'bind = "127.0.0.1:{cport}"\n'
@@ -358,6 +367,8 @@ class ManagedCluster:
             f'auto_balance_leaders = {"true" if self.auto_balance_leaders else "false"}\n'
             f'bootstrap = {"true" if bootstrap else "false"}\n'
             f'disable_data_wal = {"true" if self.disable_data_wal else "false"}\n'
+            f"{witness_line}"
+            f"{sync_log_line}"
             f"{snapshot_line}"
             f"{join_line}"
             f"{peers_toml}\n"

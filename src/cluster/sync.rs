@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use openraft::async_runtime::watch::WatchReceiver;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use tokio::sync::watch;
@@ -56,11 +55,13 @@ pub(crate) struct SyncCtx {
     pub(crate) control: ClusterControl,
     pub(crate) data_group_count: u16,
     pub(crate) replication_factor: u16,
+    pub(crate) witness_replicas: u16,
     pub(crate) auto_balance_leaders: bool,
     pub(crate) initial_peers: Arc<RwLock<Vec<NodeEndpoint>>>,
 }
 
 impl SyncCtx {
+    #[cfg(test)]
     pub(crate) fn new(
         control: ClusterControl,
         data_group_count: u16,
@@ -68,10 +69,29 @@ impl SyncCtx {
         auto_balance_leaders: bool,
         initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
     ) -> Self {
+        Self::with_witness(
+            control,
+            data_group_count,
+            replication_factor,
+            0,
+            auto_balance_leaders,
+            initial_peers,
+        )
+    }
+
+    pub(crate) fn with_witness(
+        control: ClusterControl,
+        data_group_count: u16,
+        replication_factor: u16,
+        witness_replicas: u16,
+        auto_balance_leaders: bool,
+        initial_peers: &Arc<RwLock<Vec<NodeEndpoint>>>,
+    ) -> Self {
         Self {
             control,
             data_group_count,
             replication_factor,
+            witness_replicas,
             auto_balance_leaders,
             initial_peers: Arc::clone(initial_peers),
         }
@@ -107,7 +127,7 @@ async fn maybe_init_topology(ctx: &SyncCtx) {
     let Some(meta_raft) = ctx.control.registry().get(META_GROUP_ID) else {
         return;
     };
-    let meta_leader = meta_raft.metrics().borrow_watched().current_leader;
+    let meta_leader = meta_raft.current_leader();
     if ctx.control.route_store().load().version != 0 || meta_leader != Some(ctx.control.node_id()) {
         return;
     }
@@ -115,10 +135,11 @@ async fn maybe_init_topology(ctx: &SyncCtx) {
     if peers.is_empty() {
         return;
     }
-    let init = RouteSnapshot::from_peers_uniform_with_rf(
+    let init = RouteSnapshot::from_peers_uniform_with_rf_and_witness(
         &peers,
         ctx.data_group_count,
         ctx.replication_factor,
+        ctx.witness_replicas,
         true,
     );
     let _ = ctx
@@ -138,7 +159,26 @@ async fn sync_group_leaders(ctx: &SyncCtx) {
         let Some(raft) = ctx.control.registry().get(gid) else {
             continue;
         };
-        if raft.metrics().borrow_watched().state != openraft::ServerState::Leader {
+        if !raft.is_leader() {
+            continue;
+        }
+        // Log-Only Witness 不得长期担任 DataGroup Leader: 优先禅让给已追平的存活 DataReplica.
+        if let Some(topo) = snap.groups.get(&gid)
+            && topo.is_witness(node_id)
+        {
+            let m = raft.metrics_snapshot();
+            let target = topo
+                .data_replicas()
+                .find(|&peer| {
+                    m.replication
+                        .as_ref()
+                        .and_then(|rep| rep.get(&peer))
+                        .is_some_and(|idx| *idx >= m.last_log_index)
+                })
+                .or_else(|| topo.data_replicas().next());
+            if let Some(data_peer) = target {
+                let _ = raft.transfer_leader(data_peer).await;
+            }
             continue;
         }
         if snap.groups.get(&gid).and_then(|g| g.leader) == Some(node_id) {
@@ -172,15 +212,13 @@ async fn transfer_one_group(ctx: &SyncCtx, snap: &RouteSnapshot, min_node: NodeI
         let Some(raft) = ctx.control.registry().get(gid) else {
             continue;
         };
-        let m = raft.metrics().borrow_watched().clone();
-        if m.state != openraft::ServerState::Leader || m.last_applied.is_none() {
+        let m = raft.metrics_snapshot();
+        if m.role != crate::cluster::types::GroupRole::Leader || m.last_applied_index.is_none() {
             continue;
         }
-        if !snap
-            .groups
-            .get(&gid)
-            .is_some_and(|g| g.members.contains(&min_node) && g.pending_change.is_none())
-        {
+        if !snap.groups.get(&gid).is_some_and(|g| {
+            g.members.contains(&min_node) && !g.is_witness(min_node) && g.pending_change.is_none()
+        }) {
             continue;
         }
         if snap
@@ -194,11 +232,11 @@ async fn transfer_one_group(ctx: &SyncCtx, snap: &RouteSnapshot, min_node: NodeI
             .replication
             .as_ref()
             .and_then(|rep| rep.get(&min_node))
-            .is_some_and(|rep_id| rep_id.map(|id| id.index()) >= m.last_log_index);
+            .is_some_and(|rep_idx| *rep_idx >= m.last_log_index);
         if !caught_up {
             continue;
         }
-        if raft.trigger().transfer_leader(min_node).await.is_ok() {
+        if raft.transfer_leader(min_node).await.is_ok() {
             return true;
         }
     }
@@ -267,7 +305,7 @@ pub(crate) async fn heartbeat_loop(
                     _ = shutdown_rx.changed() => break,
                     _ = async {
                         for raft in &rafts {
-                            let _ = raft.trigger().heartbeat().await;
+                            let _ = raft.heartbeat().await;
                         }
                     } => {}
                 }
@@ -303,10 +341,11 @@ pub(crate) async fn start_node_services(
         snap_dir,
         Arc::clone(snap_receiver),
     ));
-    let sync_ctx = SyncCtx::new(
+    let sync_ctx = SyncCtx::with_witness(
         control.clone(),
         cfg.data_group_count,
         cfg.replication_factor,
+        cfg.witness_replicas,
         cfg.auto_balance_leaders,
         initial_peers,
     );

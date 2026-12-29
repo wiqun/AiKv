@@ -140,6 +140,75 @@ impl ClusterWriteCoalescer {
         stats
     }
 
+    pub(crate) async fn submit_single_one_stripe(
+        &self,
+        group_id: GroupId,
+        slot: u16,
+        stripe: usize,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
+        enum SingleRole {
+            Leader,
+            Follower(oneshot::Receiver<Result<Vec<Result<RespValue>>>>),
+        }
+
+        let group_bucket = (group_id as usize) % MAX_DIRECT_GROUPS;
+        let q_idx = group_bucket * GROUP_LANES + (stripe & (GROUP_LANES - 1));
+        let role = {
+            let mut q = self.queues[q_idx].lock();
+            if !q.in_flight {
+                q.in_flight = true;
+                SingleRole::Leader
+            } else {
+                let (tx, rx) = oneshot::channel();
+                let owned_ops = vec![(meta, args.to_vec())];
+                let approx_bytes = estimate_ops_bytes(&owned_ops);
+                q.queue.push_back(PendingGroupWrite {
+                    group_id,
+                    slots: vec![slot],
+                    lock_stripes: vec![stripe],
+                    ops: owned_ops,
+                    approx_bytes,
+                    tx,
+                });
+                SingleRole::Follower(rx)
+            }
+        };
+        match role {
+            SingleRole::Leader => {}
+            SingleRole::Follower(rx) => {
+                let mut results = rx
+                    .await
+                    .map_err(|_| Error::TryAgain("cluster write coalescer dropped".into()))??;
+                return results
+                    .pop()
+                    .unwrap_or_else(|| Err(Error::Command("missing coalesced result".into())));
+            }
+        }
+        let mut guard = GroupLeaderGuard::new(self.clone(), q_idx);
+        let direct_res = self
+            .execute_direct_one_stripe(group_id, slot, stripe, meta, args)
+            .await;
+        let need_spawn = {
+            let mut q = self.queues[q_idx].lock();
+            if q.queue.is_empty() {
+                q.in_flight = false;
+                false
+            } else {
+                true
+            }
+        };
+        guard.disarm();
+        if need_spawn {
+            let c = self.clone();
+            tokio::spawn(async move {
+                c.drain_loop(q_idx).await;
+            });
+        }
+        direct_res
+    }
+
     pub(crate) async fn submit_single(
         &self,
         group_id: GroupId,
@@ -275,6 +344,32 @@ impl ClusterWriteCoalescer {
         direct_res
     }
 
+    async fn execute_direct_one_stripe(
+        &self,
+        group_id: GroupId,
+        slot: u16,
+        stripe: usize,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+    ) -> Result<RespValue> {
+        let _lock_guard = self.locks.lock_one_stripe_write(stripe).await;
+        self.cluster
+            .prepare_authorized_write(slot, group_id)
+            .await?;
+        let db = self.cluster.data_db();
+        let (resp, batch) = self.engine.execute_meta(db.as_ref(), meta, args)?;
+        if !batch.is_empty() {
+            self.cluster
+                .commit_group_batch(group_id, &[slot], batch)
+                .await?;
+        } else {
+            self.cluster
+                .ensure_linearizable_read_for_slot(slot, group_id)
+                .await?;
+        }
+        Ok(resp)
+    }
+
     async fn execute_direct_single(
         &self,
         group_id: GroupId,
@@ -292,6 +387,11 @@ impl ClusterWriteCoalescer {
         if !batch.is_empty() {
             self.cluster
                 .commit_group_batch(group_id, &[slot], batch)
+                .await?;
+        } else {
+            // T34: 空写提前返回 (如 HSET/ZADD/SETBIT 未变更) 时走 15ns 无锁 LeaseRead 保证线性一致.
+            self.cluster
+                .ensure_linearizable_read_for_slot(slot, group_id)
                 .await?;
         }
         Ok(resp)
@@ -322,6 +422,10 @@ impl ClusterWriteCoalescer {
                 self.cluster
                     .commit_group_batch(group_id, &slots, batch)
                     .await?;
+            } else {
+                self.cluster
+                    .ensure_linearizable_read_for_slot(first_slot, group_id)
+                    .await?;
             }
             return Ok(vec![Ok(resp)]);
         }
@@ -341,6 +445,10 @@ impl ClusterWriteCoalescer {
         if !storage_batch.is_empty() {
             self.cluster
                 .commit_group_batch(group_id, &slots, storage_batch)
+                .await?;
+        } else {
+            self.cluster
+                .ensure_linearizable_read_for_slot(first_slot, group_id)
                 .await?;
         }
         Ok(replies)
@@ -410,12 +518,16 @@ impl ClusterWriteCoalescer {
         }
 
         let (replies, storage_batch) = self.eval_isolated_batch(&valid);
-        if !storage_batch.is_empty()
-            && let Err(err) = self
-                .cluster
+        let linear_res = if !storage_batch.is_empty() {
+            self.cluster
                 .commit_group_batch(group_id, &all_slots, storage_batch)
                 .await
-        {
+        } else {
+            self.cluster
+                .ensure_linearizable_read_for_slot(first_slot, group_id)
+                .await
+        };
+        if let Err(err) = linear_res {
             reply_all_err(valid, || clone_route_err(&err));
             return;
         }

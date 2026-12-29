@@ -147,23 +147,17 @@ fn hosted_group_mid_election_returns_tryagain_instead_of_stale_moved() {
 
 #[test]
 fn map_raft_read_err_maps_quorum_not_enough_to_try_again() {
-    use openraft::errors::{LinearizableReadError, QuorumNotEnough, RaftError};
-    use std::collections::BTreeSet;
+    use crate::cluster::consensus::ReadError;
 
     let store = RouteStore::new(RouteSnapshot::new_empty());
-    let err = RaftError::APIError(LinearizableReadError::QuorumNotEnough(QuorumNotEnough {
-        cluster: "[{1, 2, 3}]".into(),
-        got: BTreeSet::from([2]),
-    }));
-    let mapped = map_raft_read_err_for_slot(&store, 2, 42, err);
+    let err = ReadError::QuorumNotEnough("cluster=[{1,2,3}] got={2}".into());
+    let mapped = map_read_err_for_slot(&store, 2, 42, err);
     assert!(matches!(mapped, Error::TryAgain(_)));
 }
 
 #[test]
 fn map_raft_forward_reason_distinguishes_transfer_and_not_leader() {
-    use openraft::error::{
-        ClientWriteError, ForwardReason, ForwardToLeader, LinearizableReadError, RaftError,
-    };
+    use crate::cluster::consensus::{ForwardInfo, ProposeError, ReadError};
 
     let mut nodes = BTreeMap::new();
     for id in 1..=2 {
@@ -178,57 +172,25 @@ fn map_raft_forward_reason_distinguishes_transfer_and_not_leader() {
     }
     let store = RouteStore::new(RouteSnapshot::new_uniform(nodes, 1));
 
-    let transfer_fwd = ForwardToLeader {
+    let transfer_fwd = ForwardInfo {
         leader_id: Some(2),
-        leader_node: None,
-        reason: ForwardReason::LeadershipTransfer,
+        is_transfer: true,
     };
     assert!(matches!(
-        map_raft_write_err_for_slot(
-            &store,
-            1,
-            42,
-            RaftError::APIError(ClientWriteError::ForwardToLeader(transfer_fwd.clone())),
-        ),
+        map_propose_err_for_slot(&store, 1, 42, ProposeError::Forward(transfer_fwd)),
         Error::TryAgain(_)
     ));
     assert!(matches!(
-        map_raft_read_err_for_slot(
-            &store,
-            1,
-            42,
-            RaftError::APIError(LinearizableReadError::ForwardToLeader(transfer_fwd)),
-        ),
+        map_read_err_for_slot(&store, 1, 42, ReadError::Forward(transfer_fwd)),
         Error::TryAgain(_)
     ));
 
-    let lease_fwd = ForwardToLeader {
+    let not_leader_fwd = ForwardInfo {
         leader_id: Some(2),
-        leader_node: None,
-        reason: ForwardReason::LeaseExpired,
+        is_transfer: false,
     };
     assert!(matches!(
-        map_raft_read_err_for_slot(
-            &store,
-            1,
-            42,
-            RaftError::APIError(LinearizableReadError::ForwardToLeader(lease_fwd)),
-        ),
-        Error::TryAgain(_)
-    ));
-
-    let not_leader_fwd = ForwardToLeader {
-        leader_id: Some(2),
-        leader_node: None,
-        reason: ForwardReason::NotLeader,
-    };
-    assert!(matches!(
-        map_raft_write_err_for_slot(
-            &store,
-            1,
-            42,
-            RaftError::APIError(ClientWriteError::ForwardToLeader(not_leader_fwd)),
-        ),
+        map_propose_err_for_slot(&store, 1, 42, ProposeError::Forward(not_leader_fwd)),
         Error::Moved { slot: 42, ref addr } if addr == "127.0.0.1:7002"
     ));
 }
@@ -258,4 +220,69 @@ fn clu_route_02_initial_rf_placement_balances_six_nodes() {
     let nodes1 = vec![1];
     let p1 = plan_initial_group_members(&nodes1, 4, 3);
     assert!(p1.values().all(|m| m.len() == 1 && m.contains(&1)));
+}
+
+#[test]
+fn clu_route_03_witness_placement_guards_and_traffic_rejection() {
+    let mut nodes = BTreeMap::new();
+    for id in 1..=6u64 {
+        nodes.insert(
+            id,
+            NodeEndpoint {
+                node_id: id,
+                client_addr: format!("127.0.0.1:{}", 7000 + id),
+                raft_addr: format!("127.0.0.1:{}", 17000 + id),
+            },
+        );
+    }
+    let mut snap = RouteSnapshot::new_uniform_with_rf_and_witness(nodes, 16, 3, 1);
+    let mut w_counts: BTreeMap<NodeId, usize> = BTreeMap::new();
+    for topo in snap.groups.values() {
+        assert_eq!(topo.members.len(), 3);
+        assert_eq!(topo.witnesses.len(), 1);
+        assert_eq!(topo.data_replica_count(), 2);
+        let lid = topo.leader.expect("leader must be set");
+        assert!(!topo.is_witness(lid), "leader must be a DataReplica");
+        for &wid in &topo.witnesses {
+            *w_counts.entry(wid).or_insert(0) += 1;
+        }
+    }
+    let min_w = *w_counts.values().min().expect("min");
+    let max_w = *w_counts.values().max().expect("max");
+    assert!(max_w - min_w <= 1, "witness distribution must be balanced");
+
+    // Witness 拒绝 READONLY 读与作为 Leader 服务客户端流量
+    let g1 = &snap.groups[&1];
+    let w1 = *g1.witnesses.iter().next().expect("witness");
+    let d1 = g1.data_replicas().next().expect("data replica");
+    let ro_q = SlotAccess {
+        slot: 0,
+        is_write: false,
+        asking: false,
+        readonly_conn: true,
+    };
+    assert!(matches!(
+        snap.authorize_slot_with(w1, ro_q, |_| Some(Some(d1)), |_| false),
+        Err(Error::Moved { slot: 0, .. })
+    ));
+    assert!(matches!(
+        snap.authorize_slot_with(w1, ro_q, |_| Some(Some(w1)), |_| true),
+        Err(Error::TryAgain(_))
+    ));
+    assert_eq!(
+        snap.authorize_slot_with(d1, ro_q, |_| Some(Some(d1)), |_| false)
+            .expect("data replica readonly ok"),
+        1
+    );
+
+    // SetGroupWitnesses 拒绝留下 < 2 个 DataReplica 的非法变更
+    let two_members: BTreeSet<NodeId> = snap.groups[&1].members.iter().copied().take(2).collect();
+    apply_meta_command(
+        &mut snap,
+        &MetaCommand::SetGroupWitnesses {
+            group_id: 1,
+            witnesses: two_members,
+        },
+    );
+    assert_eq!(snap.groups[&1].witnesses.len(), 1);
 }

@@ -10,6 +10,7 @@ use crate::protocol::RespValue;
 
 mod path;
 mod read;
+mod stream_proj;
 mod write;
 
 pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
@@ -213,5 +214,64 @@ mod tests {
             exec(&engine, &base, "JSON.STRLEN", &[b"bigj", b"$.payload"]).expect("slen"),
             RespValue::Integer(40_000)
         );
+    }
+
+    #[test]
+    fn json_set_root_rejects_wrongtype_and_preserves_existing_key() {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let engine = CommandEngine::with_clock(1, clock).expect("engine");
+        let base = MemStoreView::default();
+        exec(&engine, &base, "SET", &[b"skey", b"hello"]).expect("set");
+        assert!(matches!(
+            exec(&engine, &base, "JSON.SET", &[b"skey", b"$", br#"{"a":1}"#]),
+            Err(Error::WrongType)
+        ));
+        assert_eq!(
+            exec(&engine, &base, "GET", &[b"skey"]).expect("get"),
+            RespValue::BulkString(Some(Bytes::from_static(b"hello")))
+        );
+
+        exec(&engine, &base, "HSET", &[b"hkey", b"f1", b"v1"]).expect("hset");
+        assert!(matches!(
+            exec(&engine, &base, "JSON.SET", &[b"hkey", b"$", br#"{"a":1}"#]),
+            Err(Error::WrongType)
+        ));
+        assert_eq!(
+            exec(&engine, &base, "HGET", &[b"hkey", b"f1"]).expect("hget"),
+            RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+        );
+    }
+
+    #[test]
+    fn json_set_root_noop_skip_and_ttl_change() {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let engine = CommandEngine::with_clock(1, clock).expect("engine");
+        let base = MemStoreView::default();
+        let raw_args = [
+            Bytes::from_static(b"jk"),
+            Bytes::from_static(b"$"),
+            Bytes::from_static(br#"{"v":1}"#),
+        ];
+        let (r1, b1) = engine.execute(&base, "JSON.SET", &raw_args).expect("first");
+        assert_eq!(r1, RespValue::SimpleString("OK".into()));
+        assert!(!b1.is_empty());
+        base.apply_batch(&b1);
+
+        let (r2, b2) = engine.execute(&base, "JSON.SET", &raw_args).expect("noop");
+        assert_eq!(r2, RespValue::SimpleString("OK".into()));
+        assert!(
+            b2.is_empty(),
+            "identical InlineJson overwrite must skip write"
+        );
+
+        let ttl_args = [
+            Bytes::from_static(b"jk"),
+            Bytes::from_static(b"$"),
+            Bytes::from_static(br#"{"v":1}"#),
+            Bytes::from_static(b"EX"),
+            Bytes::from_static(b"60"),
+        ];
+        let (_, b3) = engine.execute(&base, "JSON.SET", &ttl_args).expect("ttl");
+        assert!(!b3.is_empty(), "TTL change must persist");
     }
 }

@@ -113,6 +113,7 @@ pub struct TxOverlay<'a> {
     base: OverlayBase<'a>,
     storage: OverlayStorage,
     undo: Option<UndoLog>,
+    approx_write_bytes: usize,
 }
 
 impl<'a> TxOverlay<'a> {
@@ -121,6 +122,7 @@ impl<'a> TxOverlay<'a> {
             base: OverlayBase::Borrowed(base),
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
             undo: None,
+            approx_write_bytes: 0,
         }
     }
 
@@ -130,6 +132,7 @@ impl<'a> TxOverlay<'a> {
             base: OverlayBase::Borrowed(base),
             storage: OverlayStorage::Direct(StorageBatch::new()),
             undo: None,
+            approx_write_bytes: 0,
         }
     }
 
@@ -143,7 +146,14 @@ impl<'a> TxOverlay<'a> {
                 index: std::array::from_fn(|_| FxHashMap::default()),
             },
             undo: None,
+            approx_write_bytes: 0,
         }
+    }
+
+    /// 当前已累积写集的估算字节数 (`O(1)`, 供 Lua 批写防 `EntryTooLarge` 门禁使用).
+    #[inline]
+    pub fn approx_write_bytes(&self) -> usize {
+        self.approx_write_bytes
     }
 
     /// 当前已累积的写入操作数 (仅直写模式精确统计; `Map` 模式按去重键数近似).
@@ -185,19 +195,25 @@ impl<'a> TxOverlay<'a> {
     pub fn rollback_savepoint(&mut self) {
         if let (OverlayStorage::Map(cfs), Some(log)) = (&mut self.storage, self.undo.take()) {
             for (cf, key, prev) in log.into_iter().rev() {
-                match prev {
-                    Some(entry) => {
-                        cfs[cf as usize].insert(key, entry);
-                    }
-                    None => {
-                        cfs[cf as usize].remove(&key);
-                    }
+                let removed = match prev {
+                    Some(entry) => cfs[cf as usize].insert(key.clone(), entry),
+                    None => cfs[cf as usize].remove(&key),
+                };
+                if let Some(OverlayEntry::Put(ref v)) = removed {
+                    self.approx_write_bytes = self
+                        .approx_write_bytes
+                        .saturating_sub(key.len().saturating_add(v.len()));
+                } else if removed.is_some() {
+                    self.approx_write_bytes = self.approx_write_bytes.saturating_sub(key.len());
                 }
             }
         }
     }
 
     pub fn put(&mut self, cf: CfKind, key: Vec<u8>, value: Vec<u8>) {
+        self.approx_write_bytes = self
+            .approx_write_bytes
+            .saturating_add(key.len().saturating_add(value.len()));
         match &mut self.storage {
             OverlayStorage::Map(cfs) => {
                 if let Some(log) = &mut self.undo {
@@ -220,6 +236,7 @@ impl<'a> TxOverlay<'a> {
     }
 
     pub fn delete(&mut self, cf: CfKind, key: Vec<u8>) {
+        self.approx_write_bytes = self.approx_write_bytes.saturating_add(key.len());
         match &mut self.storage {
             OverlayStorage::Map(cfs) => {
                 if let Some(log) = &mut self.undo {
@@ -388,6 +405,7 @@ impl TxOverlay<'static> {
             base: OverlayBase::Owned(base),
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
             undo: None,
+            approx_write_bytes: 0,
         }
     }
 }

@@ -1,6 +1,6 @@
-# 共识状态机, 双库日志与安全快照白盒测试
+# 共识状态机, 节点级共享 WAL 与安全快照白盒测试
 
-本测试契约验证 [consensus-and-logdb.md](./consensus-and-logdb.md) 中的 `RaftLogDB` 异步刷盘, 三节点 MultiRaft 选举/复制/切主以及安全 `Snapshot` 安装.
+本测试契约验证 [consensus-and-logdb.md](./consensus-and-logdb.md) 中的同步 `Ready`-Loop (`RaftCore` + `ReadyDriver`), 节点级共享单预零 WAL (`NodeSharedWal`), `DurableApplyBarrier`, `Witness` 与安全 `Snapshot` 流式安装.
 
 ## 运行命令
 
@@ -12,30 +12,20 @@ cargo test --lib cluster::
 
 | 场景名称 | 测试输入与前置条件 | 预期结果 |
 | :--- | :--- | :--- |
-| [W] `RaftLogDB` 攒批刷盘与恢复 | 并发执行 `append`, `save_vote`, `truncate_after` 与 `purge` 后关库重开 | `append` 正常触发 `IOFlushed`, 日志索引连续无空洞, 重开恢复状态完全一致 |
-| [W] `RaftLogDB` SST 保留 Lz4 且关闭 Bloom | 写入日志并 `flush` 生成 SST, 以 `SSTableReader` 读取属性 | `compression_name` 为 `lz4`, `filter_policy_name` 为空且 `filter_size` 为 `0`, 重启恢复数据一致 |
-| [W] `RaftLogDB` 跨组合批写与热缓存读 | 多组并发 `append` 合并写盘后分别执行热缓存读与关库冷读 | 热缓存命中数据与冷读恢复结果完全一致 |
-| [W] `RaftLogDB` 合批窗口内追加一起确认 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条日志后在 `20 ms` 时再追加下一条 | 首条在窗口结束前尚未 `IOFlushed`, 两条在窗口结束后一起可读 |
-| [W] `RaftLogDB` 屏障不等待合批窗口结束 | 将 `raft_log_coalesce_ms` 设为 `80`, 追加一条后在窗口内执行 `truncate_after` | 屏障在窗口结束前完成, 且已追加的日志仍可读 |
-| [W] 三节点 MultiRaft 复制, `LeaseRead` 与故障切主 | 3 节点启动并选举 `MetaRaft` 与 `DataGroup` Leader, 校验写复制, 副本拒绝线性读与停主重选 | 并发写入全节点落盘, Leader 线性读成功而 Follower 拒绝, 切主后剩余节点重选主并继续可写 |
-| [W] 切主新 Leader 租约缺失自动回退 `ReadIndex` [Regression] | 主动切主后在新 Leader 尚未建立本地租约窗口时立即发起线性读 | 自动通过心跳确认并回退 `ReadIndex` 正常完成, 不返回 `not enough for a quorum` |
-| [W] 安全 `Slot` 区间 SST `Snapshot` 安装 | 构造含 `String` 与 `Hash` 数据的节点快照导出并在目标节点执行在线安装 | `MetaCF`/`SubkeyCF` 完整恢复且 `DataDB` 全程保持打开, 不干扰同库其他 `DataGroup` 数据 |
-| [W] `SnapshotBuilder` 并发写视图隔离 [Regression] | `get_snapshot_builder` 后立即写入新键再执行 `build_snapshot` | 导出的 `StagedSnapshot` 仅含获取构建器时刻的数据, 绝不混入后续写入 |
-| [W] `SnapshotTransfer` 超 `64 MiB` 流式传输与校验 | 在 `ChannelKind::Snapshot` 传输 `80 MiB` 文件并注入分块 CRC32C 篡改 | `80 MiB` 分块校验落盘成功; 篡改分块立即拒收并在 `abort` 后回收临时目录 |
-| [W] `RaftLogDB` 半开裁剪与持续 Leader 均衡 | 验证 `purge(5)`/`purge(u64::MAX)` 与邻组隔离, 2 线程运行时异步背压及 Leader 倾斜恢复 | 半开上界精确删除不越界, 异步背压不死锁, 倾斜 Leader 在冷却后自动切回均衡 |
-| [W] `GroupRegistry` 动态启停与离组存储清理 | 动态 `ensure_group` 写入后执行 `remove_group` 卸载组实例 | 共识组停机并摘除 `AppendWorkerPool`, `RaftLogDB` 与 `DataDB` 对应槽位及 `RaftMetaCF` 彻底清空 |
+| [W] `NodeSharedWal` 16 组单文件合批, 强刷隔离与异步刷盘 | 16 组单批写入, 写入 `META_GROUP_ID`, 等待定时 `async_sync` | 16 组共享 1 段文件; `META_GROUP_ID` 强刷 (`meta_forced_syncs >= 1`) 与定时 `async_sync` 计数递增 |
+| [W] `NodeSharedWal` CRC 撕裂尾恢复与跨段截断 | 注入坏 CRC 尾与跨段 `TruncateAfter` 后关库重开 | 撕裂尾精确截断恢复, 有效前缀日志索引连续无空洞 |
+| [W] `NodeSharedWal` 长尾重写防旧段无限膨胀 | 低频组钉住旧段并持续向高频组追加触发段轮转与压实 | 旧段活跃条目重写至新段后安全卸载旧段, 重开数据完整 |
+| [W] `DurableApplyBarrier` 延迟裁剪与无 WAL 重开恢复 | 在 `disable_data_wal=true` 下写入业务数据并经屏障执行延迟裁剪后重开 | 物理日志裁剪前先完成业务列族刷盘与 `RaftMetaCF` 位点持久化, 重开数据与位点均可见 |
+| [W] 慢刷盘与乱序裁剪水位保护 [Regression] | 模拟慢刷盘, 刷盘失败重试, 乱序 `purge(10)`/`purge(5)` 与旧组句柄裁剪 | `purge` 不阻塞共识线程, 失败保留日志可重试, 裁剪水位单调不回退 |
+| [W] `GroupRegistry` 动态启停与离组存储清理 | 动态 `ensure_group` 写入后执行 `remove_group` 卸载组实例 | 共识组摘除 `ReadyDriver`, 清理 `NodeSharedWal` 与 `DataDB` 对应槽位及 `RaftMetaCF` 元数据 |
 | [W] `MetaRaft` Voter 上限与 Learner 递补 | 3 节点集群加入第 4 节点后移除 1 个 Voter | 第 4 节点以 `MetaRaft` Learner 加入; 摘除 Voter 时剩余 Learner 自动递补为 Voter |
 | [W] `MembershipReconciler` 在线扩缩容 3->4->3 | 4 节点加入后触发均衡扩容, 随后排空第 4 节点并摘除 | 并发写入下 6 个 `DataGroup` 均保持 3 副本均衡分布, 排空后第 4 节点副本归零且数据零丢失 |
-| [W] 合批窗口内多条独立 `Signal` 回调完整确认 | 设置 `raft_log_coalesce_us = 20_000` 后连续追加 8 条日志并等待全部独立 `Signal` 回调 | 8 条日志回调全部成功且关库重开后索引与提交位点完整恢复 |
-| [W] `RaftLogDB` 微秒合批, 异步日志开关与非阻塞 `Purge` | 设置 `raft_log_coalesce_us = 3_000` 与 `raft_sync_log = false`, 并发多组 `append` 与 `save_committed`, 并穿插 `purge` 与邻组追加后重开 | 合并刷盘与非阻塞异步物理文件回收互不阻塞邻组追加, 重开后两组索引与提交位点完整恢复 |
-| [W] 快照构建发布最新水位供复制使用 | 分别对 `DataStateMachine` 与 `MetaStateMachine` 连续构建两个快照并读取 `get_current_snapshot()` | 每次构建后 `get_current_snapshot()` 的 `last_log_id` 与最新构建快照一致, 不返回旧缓存 |
-| [W] `DataStateMachine` 零拷贝流式应用与元信息拆键恢复 | 分别写入 `Membership` 变更与含跨组过滤键的 `DataBatch(Bytes)`, 删除后验证 `DataBatch` 不重写成员键并重开状态机 | 本组键正常落盘, 异组过期键被无锁围栏跳过, `data:{gid}:meta` 与 `data:{gid}:membership` 重开准确恢复 |
-| [W] 无本地 WAL 状态机应用在持久化屏障后重开恢复 | 以 `open_with_wal_mode(..., true)` 打开 `DataDB` 并经 `DataStateMachine::open_with_barrier` 应用批次, 断言本地 WAL 字节为 `0` 后执行屏障再重开 | 普通应用不写本地 WAL; 屏障前仅内存可见, 屏障后业务数据与 `data:{gid}:meta` 位点完整恢复 |
-| [W] 日志裁剪屏障先刷盘业务数据与位点 [Regression] | 在无 WAL `DataDB` 写入键并注册组应用位点后经 `RaftLogDB::open_with_barrier` 的 `GroupLogStore::purge` 执行裁剪并等待延迟回收完成 | 物理日志裁剪前先完成业务列族刷盘与位点持久化, 重开后业务键与应用位点均可见 |
-| [W] 慢刷盘期间 `purge` 不阻塞 RaftCore [Regression] | 持有屏障刷盘锁模拟慢刷盘后调用 `GroupLogStore::purge` | `purge` 100ms 内返回, 日志在持久化完成后才被回收 |
-| [W] 多组 purge 合批刷盘 | 在刷盘锁保护下同一窗口向两个组入队延迟裁剪请求后释放 | 后台协调器仅执行 1 个刷盘批次并完成两组持久化水位与日志回收 |
-| [W] 屏障刷盘失败保留日志并可重试 [Regression] | 注入首次刷盘失败后执行 `purge`, 随后再次 `purge` | 首次失败不推进持久化位点且不删除日志; 重试成功后日志正常回收 |
-| [W] 屏障拒绝位点落后于裁剪索引 | 向屏障注册较早应用位点后对更晚日志索引执行 `flush_group_until` | 屏障返回错误且不提交 `RaftMetaCF` 位点, 阻止日志提前裁剪 |
-| [W] 乱序日志裁剪水位单调 | 对同一组先 `purge(10)` 再下发较小的 `purge(5)` 并读取日志状态 | 已持久化 `TAG_PURGED` 保持 `10` 不回退, `11..=20` 日志保持完整 |
-| [W] 旧组句柄延迟回收跳过 | 追加组日志后执行 `purge_group_all`, 再从旧组句柄发起 `purge(5)` | 旧缓存句柄不再匹配当前组, 跳过物理回收且不重写 `TAG_PURGED` |
-| [W] 集群状态机应用失效热缓存 | 启用 `hot_cache_bytes` 的 `DataDB` 经 `DataStateMachine::apply` 连续应用同键不同值批次 | 预热缓存命中后应用新批次返回新值, 缓存失效计数递增 |
+| [W] `MembershipReconciler` `Witness` 排空, 均衡与 `DataReplica >= 2` 护栏 | 分别排空 `Witness`/数据副本, 构造过复制组并从承载 `Witness` 节点均衡迁移 | 排空与均衡保留 `ReplicaRole::Witness`, 过复制缩容优先摘除 `Witness` 且始终保持 `data_replica_count >= 2` |
+| [W] 三节点 `Memory-Quorum` 切主与 `2 DataReplica + 1 Witness` 容错 | 3 节点 `raft_sync_log=false` 下分别测试 Leader 停机切主与 `2 DataReplica + 1 Witness` 停掉 1 个数据副本后继续写入 | 切主后全部历史键零丢失且 `meta_forced_syncs >= 1`; `Witness` 业务 `MetaCF` 严格为空, 单数据副本停机期间写入不断流且存活副本 30 键完整 |
+| [W] 同名空盘节点重启后 `MetaRaft` 自动收敛 [Regression] | 4 节点 (`meta_voter_cap=3`) 分别将 Voter 与 Learner 停机清盘后以原 `node_id` 重启 | 零 panic/断言失败, 重启节点自动追平并收敛 `route_version >= 1` 且 Leader 稳定可见 |
+| [W] `ReadyLoop` 3 节点读写, `LeaseRead`, `Witness` 切主与 `T25` 恢复 | 3 节点执行 30 写, 线性读, `Witness` 业务零写入校验, 停主重选主 (优先存活 `DataReplica`) 及同名清盘重入 | 切主后 30 键零丢失, `Witness` `MetaCF` 严格为空, `MultiRaftBatch` `msgs >= frames`, 清盘节点自动恢复 `route_version >= 1` |
+| [W] `LeaseRead` 延迟 `AppendResp` 防过期读与静默心跳续租 [Regression] (`T35`) | 构造延迟返回 `AppendResp` 与静默空心跳两种场景, 随后触发 stepdown | 延迟响应不按收到时刻顺延租约 (`send_ms` 锚定 `t0`); 静默心跳正常续租, 降级瞬间清空租约 |
+| [W] `ReadyLoop` 在线迁槽, `Witness` 保护与缺 SST 自动补拉 (`T31`) | 3 节点 2 组 (`witness_replicas=1`) 向 `slot 0` 写入后执行 `migrate_slots`; 另测 Follower 缺失暂存 SST 自动补拉与同分片不阻塞 | `slot 0` 归属切换且全部键在目标数据副本完整可读, `Witness` `MetaCF` 为空; 缺 SST 自动补拉成功且不阻塞同分片其余组 |
+| [W] `ReadyLoop` 流式快照追平与过期快照拒绝 (`T32`) | 3 节点停掉 1 个 `DataReplica` 后写入 100 键并 `trigger_snapshot` 裁剪日志, 空盘重启该节点; 另单测 `leader_term < term` 快照提交 | 空盘节点经 `ChannelKind::Snapshot` 流式接收 SST 并恢复全部 100 键, `Witness` `MetaCF` 为空; 过期 `leader_term` 快照被拒且不推进 `committed_index` |
+| [W] 安全 `Slot` 区间 SST `Snapshot` 安装与 `SnapshotTransfer` 校验 | 在线导出/安装含 `String`/`Hash` 的 SST 快照; 传输 `80 MiB` 分块文件并注入 CRC32C 篡改 | `DataDB` 全程保持打开不干扰他组; `80 MiB` 分块校验落盘成功, 篡改分块立即拒收并在 `abort` 后回收临时目录 |
+| [W] 集群状态机应用失效热缓存 | 启用 `hot_cache_bytes` 的 `DataDB` 经集群应用路径连续应用同键不同值批次 | 预热缓存命中后应用新批次返回新值, 缓存失效计数递增 |

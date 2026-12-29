@@ -32,7 +32,7 @@ flowchart LR
 | `errorstats` | ✓ | ✓ | 按 13 类 RESP 错误前缀统计 `count > 0` 的错误次数 |
 | `cluster` | ✓ | ✓ | 集群开关, 节点 ID, `route_version`, `MetaRaft` 与 Group 分布 |
 | `keyspace` | ✓ | ✓ | 最近一次 `DBSIZE` 扫描缓存 (`db0`), `sequence` 与 SST 总量 |
-| `aidb` | ✓ | ✓ | `AiDb` 缓存, MemTable, 写放大, Stall, CF 层级与 `RaftLogDB` |
+| `aidb` | ✓ | ✓ | `AiDb` 缓存, MemTable, 写放大, Stall, CF 层级与 `NodeSharedWal` |
 
 ---
 
@@ -196,7 +196,7 @@ pubsub_clients:2
 | `meta_raft_role` | enum | `Leader` / `Follower` / `Candidate` 等 | — |
 | `raft_groups_total` / `leader_groups` / `follower_groups` | gauge | 当前节点承载的 MultiRaft DataGroup 总数及角色分布 | — |
 | `raft_migration_active` / `raft_pending_membership_changes` | gauge | 是否存在活跃槽迁移及待处理成员变更数 | — |
-| `raft_batcher_flushes` / `raft_batcher_entries` | counter | Raft AppendBatcher 累计刷批次数与批内条目总数 | — |
+| `raft_batcher_flushes` / `raft_batcher_entries` | counter | 跨组 `MultiRaftBatch` 累计发送帧数与批内消息总数 | — |
 
 ---
 
@@ -319,18 +319,21 @@ db_op_put:count=2600,avg_us=38,p50_us=64,p99_us=256,max_us=1024
   - `db_op_snapshot`: 创建只读快照 (`DB::snapshot`)
   - `db_op_iter`: 创建范围迭代器 (`DB::iter` / `DB::iter_cf`)
 
-### 13.6 `RaftLogDB` 明细 (仅集群模式输出)
+### 13.6 共识日志 (`NodeSharedWal`) 明细 (仅集群模式输出)
 
 | 字段名 | 类型/单位 | 精确语义与计算口径 | 备注 |
 | :--- | :--- | :--- | :--- |
-| `raft_log_sst_bytes` | gauge (bytes) | `RaftLogDB` 所有 SST 文件总字节数 | — |
-| `raft_log_mem_tables` | gauge (bytes) | `RaftLogDB` 活跃 + 不可变 MemTable 总字节数 | — |
-| `raft_log_num_files_at_level` | array | `RaftLogDB` 各层级 SST 文件数数组 | — |
-| `raft_log_block_cache_usage` | gauge (bytes) | `RaftLogDB` `BlockCache` 当前占用字节数 | — |
-| `raft_log_write_buffer_used_bytes` | gauge (bytes) | `RaftLogDB` `WriteBufferManager` 已用字节数 | — |
-| `raft_log_wal_written_bytes` | counter (bytes) | `RaftLogDB` WAL 累计写入字节数 | — |
-| `raft_log_wal_bytes` | gauge (bytes) | `RaftLogDB` 当前存活 WAL 总字节数 | — |
-| `raft_log_wal_files` | gauge | `RaftLogDB` 当前存活 WAL 文件个数 | — |
-| `raft_log_write_stall_count` | counter | `RaftLogDB` 累计触发的 Write Stall 次数 | — |
+| `raft_log_sst_bytes` | gauge (bytes) | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) | — |
+| `raft_log_mem_tables` | gauge (bytes) | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) | — |
+| `raft_log_num_files_at_level` | array | 兼容保留字段 (顺序 WAL 模式下为空/全零) | — |
+| `raft_log_block_cache_usage` | gauge (bytes) | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) | — |
+| `raft_log_write_buffer_used_bytes` | gauge (bytes) | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) | — |
+| `raft_log_wal_written_bytes` | counter (bytes) | `NodeSharedWal` 累计写入字节数 | — |
+| `raft_log_wal_bytes` | gauge (bytes) | `NodeSharedWal` 当前存活段总字节数 | — |
+| `raft_log_wal_files` | gauge | `NodeSharedWal` 当前存活段文件个数 | — |
+| `raft_log_write_stall_count` | counter | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) | — |
 | `raft_durable_flush_batches` / `raft_durable_flush_failures` | counter | 持久化应用屏障批量刷盘次数与失败次数 | 无 WAL 实验模式有效 |
 | `raft_durable_pending_purges` / `raft_durable_applied_lag_max` | gauge | 屏障待回收日志组数与最大已应用未持久化位点差 | — |
+| `raft_sync_log` / `raft_log_async_sync_interval_ms` | gauge | 当前 `raft_sync_log` 开关 (`0/1`) 与后台定时 `sync_wal` 毫秒间隔 | `0` 表示禁用定时刷盘 |
+| `raft_log_meta_forced_syncs` / `raft_log_unsynced_append_batches` | counter | `META_GROUP_ID` 强制同步刷盘批次数与数据面非同步追加批次数 | `raft_sync_log=false` 时校验控制面隔离 |
+| `raft_log_async_sync_count` / `raft_log_async_sync_failures` | counter | 后台定时与停机 `sync_wal` 成功次数与失败次数 | 失败增量 `> 0` 告警 |

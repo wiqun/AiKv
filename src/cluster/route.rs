@@ -35,12 +35,22 @@ pub enum MembershipChangePhase {
     RemovingOld,
 }
 
+/// `DataGroup` 副本角色: 完整业务数据副本或仅参与投票与日志确认的轻仲裁 `Witness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReplicaRole {
+    #[default]
+    DataReplica,
+    Witness,
+}
+
 /// 单个 `DataGroup` 的在途副本成员变更意图 (严格与已生效 `members` 隔离).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembershipChange {
     pub phase: MembershipChangePhase,
     pub add_node: Option<NodeId>,
     pub remove_node: Option<NodeId>,
+    #[serde(default)]
+    pub add_role: ReplicaRole,
 }
 
 /// 单个 `DataGroup` 的副本成员与 Leader 拓扑.
@@ -48,9 +58,31 @@ pub struct MembershipChange {
 pub struct GroupTopology {
     pub group_id: GroupId,
     pub members: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub witnesses: BTreeSet<NodeId>,
     pub leader: Option<NodeId>,
     #[serde(default)]
     pub pending_change: Option<MembershipChange>,
+}
+
+impl GroupTopology {
+    pub fn is_witness(&self, node_id: NodeId) -> bool {
+        self.witnesses.contains(&node_id)
+    }
+
+    pub fn data_replica_count(&self) -> usize {
+        self.members
+            .iter()
+            .filter(|id| !self.witnesses.contains(id))
+            .count()
+    }
+
+    pub fn data_replicas(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.members
+            .iter()
+            .copied()
+            .filter(|id| !self.witnesses.contains(id))
+    }
 }
 
 /// 由 `MetaRaft` 原子发布的不可变全局路由快照.
@@ -90,17 +122,32 @@ impl RouteSnapshot {
         group_count: u16,
         replication_factor: u16,
     ) -> Self {
+        Self::new_uniform_with_rf_and_witness(nodes, group_count, replication_factor, 0)
+    }
+
+    /// 将 `0..16384` `Slot` 均匀分配给 `1..=group_count` `DataGroup`, 可选按 `witness_replicas` 轮转指派轻仲裁 `Witness`.
+    pub fn new_uniform_with_rf_and_witness(
+        nodes: BTreeMap<NodeId, NodeEndpoint>,
+        group_count: u16,
+        replication_factor: u16,
+        witness_replicas: u16,
+    ) -> Self {
         let count = group_count.max(1);
         let sorted_ids: Vec<NodeId> = nodes.keys().copied().collect();
         let placement = plan_initial_group_members(&sorted_ids, count, replication_factor);
+        let mut witness_counts: BTreeMap<NodeId, usize> =
+            sorted_ids.iter().map(|&id| (id, 0)).collect();
         let mut groups = BTreeMap::new();
         for (gid, members) in placement {
-            let leader = members.iter().next().copied();
+            let witnesses =
+                pick_group_witnesses(&members, usize::from(witness_replicas), &mut witness_counts);
+            let leader = members.iter().copied().find(|id| !witnesses.contains(id));
             groups.insert(
                 gid,
                 GroupTopology {
                     group_id: gid,
                     members,
+                    witnesses,
                     leader,
                     pending_change: None,
                 },
@@ -132,15 +179,37 @@ impl RouteSnapshot {
         Self::from_peers_uniform_with_rf(peers, data_group_count, rf, clear_leaders)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_peers_uniform_with_rf(
         peers: &[NodeEndpoint],
         data_group_count: u16,
         replication_factor: u16,
         clear_leaders: bool,
     ) -> Self {
+        Self::from_peers_uniform_with_rf_and_witness(
+            peers,
+            data_group_count,
+            replication_factor,
+            0,
+            clear_leaders,
+        )
+    }
+
+    pub(crate) fn from_peers_uniform_with_rf_and_witness(
+        peers: &[NodeEndpoint],
+        data_group_count: u16,
+        replication_factor: u16,
+        witness_replicas: u16,
+        clear_leaders: bool,
+    ) -> Self {
         let nodes: BTreeMap<NodeId, NodeEndpoint> =
             peers.iter().cloned().map(|ep| (ep.node_id, ep)).collect();
-        let mut snap = Self::new_uniform_with_rf(nodes, data_group_count, replication_factor);
+        let mut snap = Self::new_uniform_with_rf_and_witness(
+            nodes,
+            data_group_count,
+            replication_factor,
+            witness_replicas,
+        );
         if clear_leaders {
             for g in snap.groups.values_mut() {
                 g.leader = None;
@@ -213,14 +282,24 @@ impl RouteSnapshot {
         }
         let target_gid =
             self.resolve_target_group(local_node, query, entry, &live_leader, &is_local_leader)?;
-        if is_local_leader(target_gid) {
-            return Ok(target_gid);
-        }
         let topo = self
             .groups
             .get(&target_gid)
             .ok_or_else(|| Error::ClusterDown("data group missing".into()))?;
-        if !query.is_write && query.readonly_conn && topo.members.contains(&local_node) {
+        if is_local_leader(target_gid) {
+            if topo.is_witness(local_node) {
+                return Err(Error::TryAgain(format!(
+                    "witness node cannot serve slot {} traffic",
+                    query.slot
+                )));
+            }
+            return Ok(target_gid);
+        }
+        if !query.is_write
+            && query.readonly_conn
+            && topo.members.contains(&local_node)
+            && !topo.is_witness(local_node)
+        {
             return Ok(target_gid);
         }
         let lid = self.resolve_group_leader(target_gid, &live_leader);
@@ -365,6 +444,10 @@ pub enum MetaCommand {
         group_id: GroupId,
         members: BTreeSet<NodeId>,
     },
+    SetGroupWitnesses {
+        group_id: GroupId,
+        witnesses: BTreeSet<NodeId>,
+    },
     SetSlotState {
         slot: u16,
         state: SlotState,
@@ -406,6 +489,7 @@ fn group_entry_mut(snap: &mut RouteSnapshot, group_id: GroupId) -> &mut GroupTop
         .or_insert_with(|| GroupTopology {
             group_id,
             members: BTreeSet::new(),
+            witnesses: BTreeSet::new(),
             leader: None,
             pending_change: None,
         })
@@ -429,10 +513,19 @@ fn apply_membership_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
         }
         MetaCommand::CommitMembershipChange { group_id, members } => {
             let topo = group_entry_mut(snap, *group_id);
+            let pending = topo.pending_change.take();
             topo.members = members.clone();
-            topo.pending_change = None;
+            topo.witnesses.retain(|nid| topo.members.contains(nid));
+            if let Some(ch) = pending
+                && ch.add_role == ReplicaRole::Witness
+                && let Some(add_id) = ch.add_node
+                && topo.members.contains(&add_id)
+                && topo.members.len().saturating_sub(topo.witnesses.len() + 1) >= 2
+            {
+                topo.witnesses.insert(add_id);
+            }
             if let Some(lid) = topo.leader
-                && !topo.members.contains(&lid)
+                && (!topo.members.contains(&lid) || topo.witnesses.contains(&lid))
             {
                 topo.leader = None;
             }
@@ -467,7 +560,26 @@ pub fn apply_meta_command(snap: &mut RouteSnapshot, cmd: &MetaCommand) {
             group_entry_mut(snap, *group_id).leader = *leader;
         }
         MetaCommand::UpdateGroupMembers { group_id, members } => {
-            group_entry_mut(snap, *group_id).members = members.clone();
+            let topo = group_entry_mut(snap, *group_id);
+            topo.members = members.clone();
+            topo.witnesses.retain(|nid| topo.members.contains(nid));
+        }
+        MetaCommand::SetGroupWitnesses {
+            group_id,
+            witnesses,
+        } => {
+            let topo = group_entry_mut(snap, *group_id);
+            let valid_subset = witnesses.iter().all(|nid| topo.members.contains(nid));
+            let keeps_two_data =
+                witnesses.is_empty() || topo.members.len().saturating_sub(witnesses.len()) >= 2;
+            if valid_subset && keeps_two_data {
+                topo.witnesses = witnesses.clone();
+                if let Some(lid) = topo.leader
+                    && topo.witnesses.contains(&lid)
+                {
+                    topo.leader = None;
+                }
+            }
         }
         MetaCommand::SetSlotState { slot, state } => {
             if let Some(entry) = snap.slots.get_mut(*slot as usize) {
@@ -564,64 +676,52 @@ impl RouteStore {
     }
 }
 
-pub(crate) fn map_raft_write_err_for_slot(
+pub(crate) fn map_propose_err_for_slot(
     route_store: &RouteStore,
     local_node: NodeId,
     slot: u16,
-    err: openraft::error::RaftError<
-        crate::cluster::types::ClusterTypeConfig,
-        openraft::error::ClientWriteError<crate::cluster::types::ClusterTypeConfig>,
-    >,
+    err: crate::cluster::consensus::ProposeError,
 ) -> Error {
-    if let openraft::error::RaftError::APIError(
-        openraft::error::ClientWriteError::ForwardToLeader(fwd),
-    ) = err
-    {
-        return forward_to_slot_err(route_store, local_node, slot, &fwd);
+    match err {
+        crate::cluster::consensus::ProposeError::Forward(fwd) => {
+            forward_info_to_slot_err(route_store, local_node, slot, fwd)
+        }
+        crate::cluster::consensus::ProposeError::Other(msg) => Error::Cluster(msg),
     }
-    Error::Cluster(err.to_string())
 }
 
-pub(crate) fn map_raft_read_err_for_slot(
+pub(crate) fn map_read_err_for_slot(
     route_store: &RouteStore,
     local_node: NodeId,
     slot: u16,
-    err: openraft::error::RaftError<
-        crate::cluster::types::ClusterTypeConfig,
-        openraft::error::LinearizableReadError<crate::cluster::types::ClusterTypeConfig>,
-    >,
+    err: crate::cluster::consensus::ReadError,
 ) -> Error {
-    use openraft::error::{LinearizableReadError, RaftError};
     match err {
-        RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)) => {
-            forward_to_slot_err(route_store, local_node, slot, &fwd)
+        crate::cluster::consensus::ReadError::Forward(fwd) => {
+            forward_info_to_slot_err(route_store, local_node, slot, fwd)
         }
-        RaftError::APIError(LinearizableReadError::QuorumNotEnough(e)) => {
+        crate::cluster::consensus::ReadError::QuorumNotEnough(e) => {
             Error::TryAgain(format!("slot {slot} quorum not ready: {e}"))
         }
-        other => Error::Cluster(other.to_string()),
+        crate::cluster::consensus::ReadError::Other(msg) => Error::Cluster(msg),
     }
 }
 
-fn forward_to_slot_err(
+fn forward_info_to_slot_err(
     route_store: &RouteStore,
     local_node: NodeId,
     slot: u16,
-    fwd: &openraft::error::ForwardToLeader<crate::cluster::types::ClusterTypeConfig>,
+    fwd: crate::cluster::consensus::ForwardInfo,
 ) -> Error {
-    use openraft::error::ForwardReason;
-    match fwd.reason {
-        ForwardReason::LeadershipTransfer => {
-            Error::TryAgain(format!("slot {slot} leadership transfer in progress"))
-        }
-        ForwardReason::LeaseExpired => Error::TryAgain(format!("slot {slot} leader lease expired")),
-        ForwardReason::NotLeader => route_store.load().moved_or_tryagain(
-            local_node,
-            slot,
-            fwd.leader_id,
-            "group leader election in progress",
-        ),
+    if fwd.is_transfer {
+        return Error::TryAgain(format!("slot {slot} leadership transfer in progress"));
     }
+    route_store.load().moved_or_tryagain(
+        local_node,
+        slot,
+        fwd.leader_id,
+        "group leader election in progress",
+    )
 }
 
 /// 确定性均衡初始副本放置: 为每个 `DataGroup` 分配精确 `min(N, rf)` 个节点, 保证各节点承载数极差 `<= 1`.
@@ -660,6 +760,25 @@ pub(crate) fn plan_initial_group_members(
             }
         }
         out.insert(gid, members);
+    }
+    out
+}
+
+/// 在单组 `members` 内按全局负载最小均衡挑选 `witness_replicas` 个 `Log-Only Witness`, 严格保留至少 2 个 `DataReplica`.
+fn pick_group_witnesses(
+    members: &BTreeSet<NodeId>,
+    target_witnesses: usize,
+    witness_counts: &mut BTreeMap<NodeId, usize>,
+) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    if target_witnesses == 0 || members.len() < target_witnesses.saturating_add(2) {
+        return out;
+    }
+    let mut candidates: Vec<NodeId> = members.iter().copied().collect();
+    candidates.sort_by_key(|nid| (witness_counts.get(nid).copied().unwrap_or(0), *nid));
+    for nid in candidates.into_iter().take(target_witnesses) {
+        out.insert(nid);
+        *witness_counts.entry(nid).or_insert(0) += 1;
     }
     out
 }

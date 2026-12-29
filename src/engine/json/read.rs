@@ -10,9 +10,25 @@ use crate::protocol::RespValue;
 
 pub(super) fn cmd_json_get(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let path = parse_path(args, 1);
-    let Some((_, doc)) = load_json_doc(ctx, &args[0])? else {
+    let Some(meta) = crate::engine::context::load_typed_meta(
+        ctx.overlay,
+        &args[0],
+        ctx.now_ms,
+        crate::codec::DataType::Json,
+    )?
+    else {
         return Ok(nil_bulk());
     };
+    let raw = crate::engine::context::read_blob(ctx.overlay, &args[0], &meta)?;
+    // T34/T36: 根路径零拷贝直返; 高频投影/简单路径走流式零 DOM 快路径, 复杂表达式回退 extract.
+    if super::is_root(&path) {
+        return Ok(bulk_vec(raw));
+    }
+    if let Some(projected) = super::stream_proj::try_project_json(&raw, &path) {
+        return Ok(bulk_vec(projected));
+    }
+    let doc: JsonValue =
+        serde_json::from_slice(&raw).map_err(|e| Error::Command(format!("invalid JSON: {e}")))?;
     let extracted = extract_or_root(&doc, &path)?;
     let s = serde_json::to_string(&extracted)
         .map_err(|e| Error::Command(format!("invalid JSON: {e}")))?;

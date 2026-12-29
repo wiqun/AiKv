@@ -431,7 +431,7 @@ fn scr_biz_01_all_business_lua_scripts_pass() {
         &rt,
         &base,
         b"redis.call('MSET', unpack(ARGV)); return redis.call('GET', ARGV[1])",
-        &[],
+        &[b"uk1", b"uk2"],
         &[b"uk1", b"uv1", b"uk2", b"uv2"],
     )
     .expect("unpack");
@@ -575,36 +575,48 @@ fn scr_sbx_07_batch_execution_rollback_and_dirty_unkillable() {
             keys: vec![Bytes::from_static(b"bk")],
             argv: vec![],
             read_only: false,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: Arc::clone(&e_fail),
             keys: vec![Bytes::from_static(b"bk")],
             argv: vec![],
             read_only: false,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: Arc::clone(&e_ro),
             keys: vec![Bytes::from_static(b"bk")],
             argv: vec![],
             read_only: true,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: Arc::clone(&e_write),
             keys: vec![Bytes::from_static(b"bk")],
             argv: vec![],
             read_only: false,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: Arc::clone(&e_dirty_env),
             keys: vec![Bytes::from_static(b"k_keep")],
             argv: vec![Bytes::from_static(b"secret")],
             read_only: true,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: Arc::clone(&e_clean_env),
             keys: vec![Bytes::from_static(b"k_next")],
             argv: vec![],
             read_only: true,
+            deadline: None,
+            cancel: None,
         },
     ];
 
@@ -803,12 +815,16 @@ fn scr_sbx_08_key_validation_modes_and_fatal_pcall_rollback() {
             keys: vec![Bytes::from_static(b"k_batch_bad")],
             argv: vec![],
             read_only: false,
+            deadline: None,
+            cancel: None,
         },
         BatchEvalItem {
             entry: e_ok,
             keys: vec![Bytes::from_static(b"k_batch_ok")],
             argv: vec![],
             read_only: false,
+            deadline: None,
+            cancel: None,
         },
     ];
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -831,5 +847,149 @@ fn scr_sbx_08_key_validation_modes_and_fatal_pcall_rollback() {
     assert_eq!(
         engine_exec_mem(&engine, &base, "GET", &[b"k_batch_ok"]).expect("ok present"),
         RespValue::BulkString(Some(Bytes::from_static(b"ok2")))
+    );
+}
+
+#[test]
+fn scr_t21_batch_isolation_cancel_deadline_and_write_limit() {
+    use std::sync::atomic::AtomicBool;
+    assert_eq!(
+        ScriptConfig::default().key_validation,
+        crate::common::ScriptKeyValidation::Warn
+    );
+    let cfg = ScriptConfig {
+        timeout_ms: 500,
+        memory_limit_bytes: 32 * 1024 * 1024,
+        cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Reject,
+    };
+    let rt =
+        ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("eng")), &cfg, 1).expect("rt");
+    let base = Arc::new(MemStoreView::default());
+    let e_ok = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"redis.call('SET', KEYS[1], 'ok'); return 1"),
+        )
+        .expect("ok");
+    let e_big = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"local v = string.rep('x', 500000); for i=1,10 do redis.call('SET', KEYS[1], v .. i) end; return 1"),
+        )
+        .expect("big");
+    let cancel = Arc::new(AtomicBool::new(true));
+    let items = vec![
+        BatchEvalItem {
+            entry: Arc::clone(&e_ok),
+            keys: vec![Bytes::from_static(b"k_cancel")],
+            argv: vec![],
+            read_only: false,
+            deadline: None,
+            cancel: Some(cancel),
+        },
+        BatchEvalItem {
+            entry: Arc::clone(&e_ok),
+            keys: vec![Bytes::from_static(b"k_expired")],
+            argv: vec![],
+            read_only: false,
+            deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+            cancel: None,
+        },
+        BatchEvalItem {
+            entry: e_big,
+            keys: vec![Bytes::from_static(b"k_big")],
+            argv: vec![],
+            read_only: false,
+            deadline: None,
+            cancel: None,
+        },
+        BatchEvalItem {
+            entry: e_ok,
+            keys: vec![Bytes::from_static(b"k_good")],
+            argv: vec![],
+            read_only: false,
+            deadline: None,
+            cancel: None,
+        },
+    ];
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    rt.submit_eval_batch(Arc::clone(&base) as Arc<dyn StoreView>, items, move |res| {
+        let _ = tx.send(res);
+    })
+    .expect("submit");
+    let out = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("recv")
+        .expect("out");
+    assert!(out.results[0].is_err(), "cancelled item must fail");
+    assert!(out.results[1].is_err(), "expired item must fail");
+    assert!(
+        matches!(&out.results[2], Err(Error::Script(m)) if m.contains("write set exceeded")),
+        "oversized write-set item must fail cleanly: {:?}",
+        out.results[2]
+    );
+    assert_eq!(out.results[3].as_ref().ok(), Some(&RespValue::Integer(1)));
+    assert_eq!(out.batch.len(), 1, "only healthy k_good may commit");
+}
+
+#[test]
+fn scr_t21_batch_cumulative_write_limit_returns_tryagain() {
+    let cfg = ScriptConfig {
+        timeout_ms: 500,
+        memory_limit_bytes: 64 * 1024 * 1024,
+        cache_max_scripts: 64,
+        key_validation: crate::common::ScriptKeyValidation::Reject,
+    };
+    let rt =
+        ScriptRuntime::new(Arc::new(CommandEngine::new(1).expect("eng")), &cfg, 1).expect("rt");
+    let base = Arc::new(MemStoreView::default());
+    // 每条写 3.5 MiB (< 单脚本 4 MiB 上限), 2 条合计 7 MiB <= 8 MiB, 第 3 条超限返 TRYAGAIN 并回滚.
+    let e_3m5 = rt
+        .resolve_script(
+            "EVAL",
+            &Bytes::from_static(b"redis.call('SET', KEYS[1], string.rep('a', 3670016)); return 1"),
+        )
+        .expect("3.5m");
+    let items: Vec<BatchEvalItem> = [b"kb1".as_slice(), b"kb2", b"kb3"]
+        .into_iter()
+        .map(|k| BatchEvalItem {
+            entry: Arc::clone(&e_3m5),
+            keys: vec![Bytes::copy_from_slice(k)],
+            argv: vec![],
+            read_only: false,
+            deadline: None,
+            cancel: None,
+        })
+        .collect();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    rt.submit_eval_batch(Arc::clone(&base) as Arc<dyn StoreView>, items, move |res| {
+        let _ = tx.send(res);
+    })
+    .expect("submit");
+    let out = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("recv")
+        .expect("out");
+    assert_eq!(out.results[0].as_ref().ok(), Some(&RespValue::Integer(1)));
+    assert_eq!(out.results[1].as_ref().ok(), Some(&RespValue::Integer(1)));
+    assert!(
+        matches!(&out.results[2], Err(Error::TryAgain(m)) if m.contains("batch write limit")),
+        "3rd item must hit cumulative 8 MiB TRYAGAIN guard: {:?}",
+        out.results[2]
+    );
+    base.apply_batch(&out.batch);
+    let eng = CommandEngine::new(1).expect("eng");
+    assert!(matches!(
+        engine_exec_mem(&eng, &base, "GET", &[b"kb1"]),
+        Ok(RespValue::BulkString(Some(_)))
+    ));
+    assert!(matches!(
+        engine_exec_mem(&eng, &base, "GET", &[b"kb2"]),
+        Ok(RespValue::BulkString(Some(_)))
+    ));
+    assert_eq!(
+        engine_exec_mem(&eng, &base, "GET", &[b"kb3"]).expect("kb3 absent"),
+        RespValue::BulkString(None)
     );
 }

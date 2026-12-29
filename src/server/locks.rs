@@ -139,6 +139,19 @@ impl LockManager {
         f()
     }
 
+    /// 仅单条带快速加锁路径 (零 `Vec` 堆分配).
+    pub(crate) async fn lock_one_stripe_write(&self, stripe: usize) -> WriteLockGuard {
+        let key_guard = match Arc::clone(&self.key_locks[stripe]).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => Arc::clone(&self.key_locks[stripe]).lock_owned().await,
+        };
+        WriteLockGuard {
+            _key_guards: KeyGuards::One(key_guard),
+            _slot_read_guards: SlotReadGuards::None,
+            _slot_write_guards: SlotWriteGuards::None,
+        }
+    }
+
     /// 按预计算条带集合去重升序获取异步 `KeyLock`, 供集群组级合批跨多命令一次性加锁.
     pub(crate) async fn lock_stripes_write(&self, mut stripes: Vec<usize>) -> WriteLockGuard {
         if stripes.is_empty() {

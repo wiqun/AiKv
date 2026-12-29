@@ -33,6 +33,7 @@ pub struct DataDB {
     sync_wal_default: bool,
     disable_wal: bool,
     hot_cache: Option<Arc<HotKeyCache>>,
+    #[allow(dead_code)]
     fs: Arc<dyn FileSystem>,
     io: IoRuntime,
 }
@@ -91,14 +92,21 @@ impl DataDB {
             write_buffer_manager: Some(Arc::clone(&wbm)),
         };
         let (fs, io) = IoRuntime::build(cfg);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let max_bg_flushes = if cpus <= 4 { 1 } else { 2 };
+        let max_bg_compactions = if cpus <= 2 { 1 } else { (cpus / 2).clamp(2, 4) };
         let db_opts = DbOptions {
             max_open_files: cfg.table_cache_capacity,
             use_wal: !disable_wal,
+            max_background_flushes: max_bg_flushes,
+            max_background_compactions: max_bg_compactions,
             statistics: Some(stats),
             fs: Some(Arc::clone(&fs)),
             ..DbOptions::default()
         };
-        let cfs = build_cf_descriptors(cfg, clock);
+        let cfs = build_cf_descriptors(cfg, clock, max_bg_compactions);
         let db = DB::open_cf_with_resources(dir, db_opts, cfs, resources)?;
         let meta_cf = db.default_cf_handle();
         let subkey_cf = require_cf(&db, SUBKEY_CF_NAME)?;
@@ -129,6 +137,7 @@ impl DataDB {
         self.disable_wal
     }
 
+    #[allow(dead_code)]
     pub(crate) fn file_system(&self) -> Arc<dyn FileSystem> {
         Arc::clone(&self.fs)
     }
@@ -405,6 +414,7 @@ fn require_cf(db: &DB, name: &str) -> Result<ColumnFamilyHandle> {
 fn build_cf_descriptors(
     cfg: &StorageConfig,
     clock: Option<Arc<AtomicU64>>,
+    max_subcompactions: usize,
 ) -> Vec<ColumnFamilyDescriptor> {
     let meta_filter = match &clock {
         Some(c) => Arc::new(MetaFilter::with_clock(Arc::clone(c))),
@@ -418,7 +428,8 @@ fn build_cf_descriptors(
     let max_levels = ColumnFamilyOptions::default().max_levels;
     let per_level_compression: Vec<aidb::CompressionType> = (0..max_levels)
         .map(|level| {
-            if level < 2 {
+            // T34: 保留 L0=None 零 flush 停顿, L1 开启 Lz4 显著降低业务数据盘占用.
+            if level == 0 {
                 aidb::CompressionType::None
             } else if level + 1 == max_levels {
                 cfg.bottommost_compression
@@ -435,6 +446,7 @@ fn build_cf_descriptors(
         compression: cfg.compression,
         compression_per_level: per_level_compression.clone(),
         periodic_compaction_secs: cfg.periodic_compaction_secs,
+        max_subcompactions,
         ..ColumnFamilyOptions::default()
     };
     meta_opts.compaction_filter = Some(meta_filter);
@@ -448,6 +460,7 @@ fn build_cf_descriptors(
         compression: cfg.compression,
         compression_per_level: per_level_compression,
         periodic_compaction_secs: cfg.periodic_compaction_secs,
+        max_subcompactions,
         ..ColumnFamilyOptions::default()
     };
     sub_opts.compaction_filter = Some(subkey_filter);

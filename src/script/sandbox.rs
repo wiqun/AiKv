@@ -48,6 +48,9 @@ const DISABLED_GLOBALS: &[&str] = &[
     "print",
 ];
 
+#[path = "sandbox_batch.rs"]
+mod batch;
+
 /// 单次脚本执行结果.
 #[derive(Debug)]
 pub struct ScriptOutput {
@@ -61,6 +64,10 @@ pub(crate) struct BatchEvalItem {
     pub(crate) keys: Vec<Bytes>,
     pub(crate) argv: Vec<Bytes>,
     pub(crate) read_only: bool,
+    /// 可选单脚本绝对截止时刻 (与全局 `timeout_ms` 取更早者).
+    pub(crate) deadline: Option<Instant>,
+    /// 可选单脚本独立取消标志 (`true` 仅中止并回滚本条, 不影响同批同伴).
+    pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 流水线合批脚本工作线程输入.
@@ -92,6 +99,10 @@ struct ActiveExec {
     req_id: u64,
     slot: Arc<WorkerActiveSlot>,
     started: Instant,
+    item_deadline: Option<Instant>,
+    item_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    item_write_start: usize,
+    batch_committed_bytes: usize,
     args_buf: Vec<Bytes>,
     declared_keys: Vec<Bytes>,
     fatal: Option<String>,
@@ -273,6 +284,10 @@ impl LuaSandbox {
             req_id,
             slot: Arc::clone(slot),
             started: Instant::now(),
+            item_deadline: None,
+            item_cancel: None,
+            item_write_start: 0,
+            batch_committed_bytes: 0,
             args_buf: std::mem::take(&mut self.scratch_args),
             declared_keys: req.keys.clone(),
             fatal: None,
@@ -324,140 +339,6 @@ impl LuaSandbox {
         };
         let resp = lua_to_resp_interned(&self.interned, lua_val)?;
         Ok(ScriptOutput { value: resp, batch })
-    }
-
-    pub(crate) fn execute_batch(
-        &mut self,
-        current_epoch: u64,
-        req_id: u64,
-        slot: &Arc<WorkerActiveSlot>,
-        input: &WorkerBatchInput,
-    ) -> Result<ScriptBatchOutput> {
-        slot.begin(req_id);
-        let _slot_guard = SlotActiveGuard::new(slot);
-        self.sync_epoch(current_epoch);
-        *self.active.borrow_mut() = Some(ActiveExec {
-            overlay: TxOverlay::from_arc(Arc::clone(&input.view)),
-            read_only: true,
-            resp3: false,
-            dirty: false,
-            req_id,
-            slot: Arc::clone(slot),
-            started: Instant::now(),
-            args_buf: std::mem::take(&mut self.scratch_args),
-            declared_keys: Vec::new(),
-            fatal: None,
-            warned: false,
-        });
-        let _reset = ActiveGuardReset(Rc::clone(&self.active));
-
-        let mut results = Vec::with_capacity(input.items.len());
-        for item in &input.items {
-            if slot.is_cancelled(req_id) {
-                results.push(Err(Error::Script(
-                    "Error running script: Script killed by user with SCRIPT KILL.".into(),
-                )));
-                continue;
-            }
-            if let Err(err) = self.ensure_compiled(&item.entry) {
-                results.push(Err(err));
-                continue;
-            }
-            {
-                let mut guard = self.active.borrow_mut();
-                if let Some(st) = guard.as_mut() {
-                    st.read_only = item.read_only;
-                    st.resp3 = false;
-                    st.started = Instant::now();
-                    st.declared_keys = item.keys.clone();
-                    st.fatal = None;
-                    st.warned = false;
-                    if !item.read_only {
-                        st.overlay.begin_savepoint();
-                    }
-                }
-            }
-            if let Err(e) = self.prepare_invocation_env(&item.keys, &item.argv) {
-                self.clear_invocation_env();
-                if !item.read_only
-                    && let Some(st) = self.active.borrow_mut().as_mut()
-                {
-                    st.overlay.rollback_savepoint();
-                }
-                results.push(Err(map_lua_err("build script env", e)));
-                continue;
-            }
-            let call_res = match self.compiled.get(&item.entry.id) {
-                Some(func) => func.call::<Value>(()),
-                None => {
-                    self.clear_invocation_env();
-                    if !item.read_only
-                        && let Some(st) = self.active.borrow_mut().as_mut()
-                    {
-                        st.overlay.rollback_savepoint();
-                    }
-                    results.push(Err(Error::Script("compiled script missing".into())));
-                    continue;
-                }
-            };
-            self.clear_invocation_env();
-            let fatal = self
-                .active
-                .borrow_mut()
-                .as_mut()
-                .and_then(|st| st.fatal.take());
-            if let Some(msg) = fatal {
-                if !item.read_only
-                    && let Some(st) = self.active.borrow_mut().as_mut()
-                {
-                    st.overlay.rollback_savepoint();
-                }
-                results.push(Err(Error::Script(msg)));
-                continue;
-            }
-            match call_res {
-                Ok(lua_val) => match lua_to_resp_interned(&self.interned, lua_val) {
-                    Ok(resp) => {
-                        if !item.read_only
-                            && let Some(st) = self.active.borrow_mut().as_mut()
-                        {
-                            st.overlay.commit_savepoint();
-                        }
-                        results.push(Ok(resp));
-                    }
-                    Err(err) => {
-                        if !item.read_only
-                            && let Some(st) = self.active.borrow_mut().as_mut()
-                        {
-                            st.overlay.rollback_savepoint();
-                        }
-                        results.push(Err(err));
-                    }
-                },
-                Err(err) => {
-                    if !item.read_only
-                        && let Some(st) = self.active.borrow_mut().as_mut()
-                    {
-                        st.overlay.rollback_savepoint();
-                    }
-                    if matches!(err, mlua::Error::MemoryError(_)) {
-                        let _ = self.lua.gc_collect();
-                    }
-                    install_exec_hook(&self.lua, &self.active, self.timeout);
-                    results.push(Err(translate_runtime_error(err)));
-                }
-            }
-        }
-
-        let exec_state = self.active.borrow_mut().take();
-        let batch = if let Some(mut st) = exec_state {
-            st.args_buf.clear();
-            self.scratch_args = st.args_buf;
-            st.overlay.into_batch()
-        } else {
-            StorageBatch::new()
-        };
-        Ok(ScriptBatchOutput { results, batch })
     }
 
     fn prepare_invocation_env(&self, keys: &[Bytes], argv: &[Bytes]) -> mlua::Result<()> {
@@ -630,12 +511,23 @@ fn install_exec_hook(lua: &Lua, active: &Rc<RefCell<Option<ActiveExec>>>, timeou
             if let Some(fatal) = &st.fatal {
                 return Err(mlua::Error::RuntimeError(fatal.clone()));
             }
+            if st
+                .item_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(mlua::Error::RuntimeError(
+                    "Script killed by user with SCRIPT KILL.".into(),
+                ));
+            }
             if st.slot.is_cancelled(st.req_id) {
                 return Err(mlua::Error::RuntimeError(
                     "Script killed by user with SCRIPT KILL.".into(),
                 ));
             }
-            if st.started.elapsed() >= timeout {
+            if st.started.elapsed() >= timeout
+                || st.item_deadline.is_some_and(|d| Instant::now() >= d)
+            {
                 return Err(mlua::Error::RuntimeError("Script timed out".into()));
             }
             Ok(VmState::Continue)
@@ -760,6 +652,30 @@ fn redis_dispatch(
     if !st.dirty && (meta.flags.contains(CommandFlags::WRITE) || !st.overlay.is_empty()) {
         st.dirty = true;
         st.slot.mark_dirty(st.req_id);
+    }
+    if !st.read_only && res.is_ok() {
+        let cur_item_bytes = st
+            .overlay
+            .approx_write_bytes()
+            .saturating_sub(st.item_write_start);
+        if cur_item_bytes > batch::MAX_SCRIPT_WRITE_BYTES {
+            let msg = format!(
+                "ERR script write set exceeded limit ({cur_item_bytes} > {} bytes)",
+                batch::MAX_SCRIPT_WRITE_BYTES
+            );
+            st.fatal = Some(msg.clone());
+            drop(guard);
+            return Err(mlua::Error::RuntimeError(msg));
+        }
+        if st.batch_committed_bytes > 0
+            && st.batch_committed_bytes.saturating_add(cur_item_bytes)
+                > batch::MAX_SCRIPT_BATCH_WRITE_BYTES
+        {
+            let msg = "TRYAGAIN script batch write limit reached".to_string();
+            st.fatal = Some(msg.clone());
+            drop(guard);
+            return Err(mlua::Error::RuntimeError(msg));
+        }
     }
     drop(guard);
     match res {

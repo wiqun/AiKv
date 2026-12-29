@@ -3,14 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use openraft::async_runtime::watch::WatchReceiver;
-use openraft::{BasicNode, ChangeMembers, ServerState};
 use tokio::sync::watch;
 
+use crate::cluster::consensus::GroupHandle;
 use crate::cluster::control::ClusterControl;
-use crate::cluster::node::ClusterRaft;
 use crate::cluster::route::{
-    GroupTopology, MembershipChange, MembershipChangePhase, MetaCommand, RouteSnapshot, SlotState,
+    GroupTopology, MembershipChange, MembershipChangePhase, MetaCommand, ReplicaRole,
+    RouteSnapshot, SlotState,
 };
 use crate::cluster::types::{GroupId, NodeId};
 use crate::common::{Error, Result};
@@ -21,6 +20,7 @@ const MAX_CONCURRENT_RECONCILES: usize = 2;
 pub(crate) async fn schedule_rebalance(
     control: &ClusterControl,
     replication_factor: u16,
+    witness_replicas: u16,
     drain_node: Option<NodeId>,
 ) -> Result<usize> {
     let snap = control.route_store().load();
@@ -31,14 +31,24 @@ pub(crate) async fn schedule_rebalance(
         if !snap.nodes.contains_key(&dn) {
             return Err(Error::Command(format!("node {dn} not found")));
         }
-        if snap.nodes.len().saturating_sub(1) < usize::from(replication_factor) {
+        let remaining = snap.nodes.len().saturating_sub(1);
+        if remaining < usize::from(replication_factor) {
             return Err(Error::Command(format!(
-                "cannot drain node {dn}: remaining nodes {} < replication_factor {replication_factor}",
-                snap.nodes.len().saturating_sub(1)
+                "cannot drain node {dn}: remaining nodes {remaining} < replication_factor {replication_factor}",
+            )));
+        }
+        if witness_replicas > 0 && remaining.saturating_sub(usize::from(witness_replicas)) < 2 {
+            return Err(Error::Command(format!(
+                "cannot drain node {dn}: remaining nodes {remaining} would leave < 2 DataReplicas",
             )));
         }
     }
-    let plan = plan_replica_rebalance(&snap, usize::from(replication_factor), drain_node);
+    let plan = plan_replica_rebalance_with_witness(
+        &snap,
+        usize::from(replication_factor),
+        usize::from(witness_replicas),
+        drain_node,
+    );
     let mut scheduled = 0usize;
     for (gid, change) in plan {
         let ver = control
@@ -56,9 +66,20 @@ pub(crate) async fn schedule_rebalance(
 }
 
 /// 纯函数: 基于当前 `RouteSnapshot` 规划最小副本迁移步数 (`RF = target_rf`, 可选 `drain_node`).
+#[cfg(test)]
 pub(crate) fn plan_replica_rebalance(
     snap: &RouteSnapshot,
     target_rf: usize,
+    drain_node: Option<NodeId>,
+) -> Vec<(GroupId, MembershipChange)> {
+    plan_replica_rebalance_with_witness(snap, target_rf, 0, drain_node)
+}
+
+/// 纯函数: 规划副本均衡并保障每个启用 Witness 的组严格维持至少 2 个 `DataReplica`.
+pub(crate) fn plan_replica_rebalance_with_witness(
+    snap: &RouteSnapshot,
+    target_rf: usize,
+    target_witnesses: usize,
     drain_node: Option<NodeId>,
 ) -> Vec<(GroupId, MembershipChange)> {
     let eligible: Vec<NodeId> = snap
@@ -80,9 +101,11 @@ pub(crate) fn plan_replica_rebalance(
 
     if let Some(drain_id) = drain_node {
         plan_drain_pass(
+            snap,
             &schedulable,
             drain_id,
             effective_rf,
+            target_witnesses,
             &mut sim_members,
             &mut counts,
             &mut scheduled,
@@ -98,8 +121,10 @@ pub(crate) fn plan_replica_rebalance(
         &mut plan,
     );
     plan_over_replicated_pass(
+        snap,
         &schedulable,
         effective_rf,
+        target_witnesses,
         &mut sim_members,
         &mut counts,
         &mut scheduled,
@@ -107,7 +132,9 @@ pub(crate) fn plan_replica_rebalance(
     );
     if drain_node.is_none() {
         plan_balance_pass(
+            snap,
             &schedulable,
+            target_witnesses,
             &mut sim_members,
             &mut counts,
             &mut scheduled,
@@ -177,10 +204,13 @@ fn pick_least_loaded(
         .map(|(&nid, _)| nid)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_drain_pass(
+    snap: &RouteSnapshot,
     schedulable: &[GroupId],
     drain_id: NodeId,
     effective_rf: usize,
+    target_witnesses: usize,
     sim_members: &mut BTreeMap<GroupId, BTreeSet<NodeId>>,
     counts: &mut BTreeMap<NodeId, usize>,
     scheduled: &mut BTreeSet<GroupId>,
@@ -197,6 +227,16 @@ fn plan_drain_pass(
             pick_least_loaded(counts, m)
         } else {
             None
+        };
+        let add_role = if target_witnesses > 0
+            && snap
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.is_witness(drain_id))
+        {
+            ReplicaRole::Witness
+        } else {
+            ReplicaRole::DataReplica
         };
         let phase = if add_node.is_some() {
             MembershipChangePhase::AddingLearner
@@ -219,6 +259,7 @@ fn plan_drain_pass(
                 phase,
                 add_node,
                 remove_node: Some(drain_id),
+                add_role,
             },
         ));
     }
@@ -258,14 +299,18 @@ fn plan_under_replicated_pass(
                 phase: MembershipChangePhase::AddingLearner,
                 add_node: Some(add_id),
                 remove_node: None,
+                add_role: ReplicaRole::DataReplica,
             },
         ));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_over_replicated_pass(
+    snap: &RouteSnapshot,
     schedulable: &[GroupId],
     effective_rf: usize,
+    target_witnesses: usize,
     sim_members: &mut BTreeMap<GroupId, BTreeSet<NodeId>>,
     counts: &mut BTreeMap<NodeId, usize>,
     scheduled: &mut BTreeSet<GroupId>,
@@ -281,8 +326,24 @@ fn plan_over_replicated_pass(
         if m.len() <= effective_rf {
             continue;
         }
+        let topo = snap.groups.get(&gid);
+        let protect_data = target_witnesses > 0 || topo.is_some_and(|t| !t.witnesses.is_empty());
         let Some(&rem_id) = m
             .iter()
+            .filter(|&&cand| {
+                if !protect_data {
+                    return true;
+                }
+                let is_wit = topo.is_some_and(|t| t.is_witness(cand));
+                if is_wit {
+                    return true;
+                }
+                let remaining_data = m
+                    .iter()
+                    .filter(|&&x| x != cand && !topo.is_some_and(|t| t.is_witness(x)))
+                    .count();
+                remaining_data >= 2
+            })
             .max_by_key(|&&nid| (counts.get(&nid).copied().unwrap_or(0), nid))
         else {
             continue;
@@ -300,13 +361,16 @@ fn plan_over_replicated_pass(
                 phase: MembershipChangePhase::RemovingOld,
                 add_node: None,
                 remove_node: Some(rem_id),
+                add_role: ReplicaRole::DataReplica,
             },
         ));
     }
 }
 
 fn plan_balance_pass(
+    snap: &RouteSnapshot,
     schedulable: &[GroupId],
+    target_witnesses: usize,
     sim_members: &mut BTreeMap<GroupId, BTreeSet<NodeId>>,
     counts: &mut BTreeMap<NodeId, usize>,
     scheduled: &mut BTreeSet<GroupId>,
@@ -328,6 +392,16 @@ fn plan_balance_pass(
         let Some(gid) = candidate else {
             break;
         };
+        let add_role = if target_witnesses > 0
+            && snap
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.is_witness(max_node))
+        {
+            ReplicaRole::Witness
+        } else {
+            ReplicaRole::DataReplica
+        };
         if let Some(m_mut) = sim_members.get_mut(&gid) {
             m_mut.remove(&max_node);
             m_mut.insert(min_node);
@@ -345,6 +419,7 @@ fn plan_balance_pass(
                 phase: MembershipChangePhase::AddingLearner,
                 add_node: Some(min_node),
                 remove_node: Some(max_node),
+                add_role,
             },
         ));
     }
@@ -407,17 +482,13 @@ pub(crate) async fn reconcile_local_groups(control: &ClusterControl, snap: &Rout
             && let Some(raft) = registry.get(gid)
             && !raft.is_initialized().await.unwrap_or(true)
         {
-            let member_nodes: BTreeMap<NodeId, BasicNode> = topo
+            let members: Vec<_> = topo
                 .members
                 .iter()
-                .filter_map(|nid| {
-                    snap.nodes
-                        .get(nid)
-                        .map(|ep| (*nid, BasicNode::new(ep.raft_addr.clone())))
-                })
+                .filter_map(|nid| snap.nodes.get(nid).cloned())
                 .collect();
-            if member_nodes.len() == topo.members.len() && !member_nodes.is_empty() {
-                let _ = raft.initialize(member_nodes).await;
+            if members.len() == topo.members.len() && !members.is_empty() {
+                let _ = raft.initialize_group(&members).await;
             }
         }
     }
@@ -435,7 +506,7 @@ async fn reconcile_pending_changes(control: &ClusterControl, snap: &RouteSnapsho
         let Some(raft) = control.registry().get(gid) else {
             continue;
         };
-        if raft.metrics().borrow_watched().state != ServerState::Leader {
+        if !raft.is_leader() {
             continue;
         }
         tasks.push(drive_group_change(control, snap, gid, topo, change, raft));
@@ -451,7 +522,7 @@ async fn drive_group_change(
     gid: GroupId,
     _topo: &GroupTopology,
     change: MembershipChange,
-    raft: ClusterRaft,
+    raft: GroupHandle,
 ) {
     match change.phase {
         MembershipChangePhase::AddingLearner => {
@@ -471,25 +542,14 @@ async fn drive_adding_learner(
     snap: &RouteSnapshot,
     gid: GroupId,
     change: MembershipChange,
-    raft: &ClusterRaft,
+    raft: &GroupHandle,
 ) {
     if let Some(add_id) = change.add_node {
         let Some(ep) = snap.nodes.get(&add_id) else {
             return;
         };
-        let already_voter = raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .any(|id| id == add_id);
-        if !already_voter
-            && raft
-                .add_learner(add_id, BasicNode::new(ep.raft_addr.clone()), true)
-                .await
-                .is_err()
-        {
+        let already_voter = raft.metrics_snapshot().is_voter(add_id);
+        if !already_voter && raft.add_learner(ep, true).await.is_err() {
             return;
         }
         let _ = control
@@ -512,19 +572,13 @@ async fn drive_promoting_voter(
     control: &ClusterControl,
     gid: GroupId,
     change: MembershipChange,
-    raft: &ClusterRaft,
+    raft: &GroupHandle,
 ) {
     if let Some(add_id) = change.add_node {
-        let already_voter = raft
-            .metrics()
-            .borrow_watched()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .any(|id| id == add_id);
+        let already_voter = raft.metrics_snapshot().is_voter(add_id);
         if !already_voter
             && raft
-                .change_membership(ChangeMembers::AddVoterIds(BTreeSet::from([add_id])), true)
+                .add_voters(BTreeSet::from([add_id]), true)
                 .await
                 .is_err()
         {
@@ -540,13 +594,7 @@ async fn drive_promoting_voter(
             .await;
         return;
     }
-    let members: BTreeSet<NodeId> = raft
-        .metrics()
-        .borrow_watched()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .collect();
+    let members = raft.metrics_snapshot().voters;
     let _ = control
         .propose_meta(MetaCommand::CommitMembershipChange {
             group_id: gid,
@@ -559,54 +607,34 @@ async fn drive_removing_old(
     control: &ClusterControl,
     gid: GroupId,
     change: MembershipChange,
-    raft: &ClusterRaft,
+    raft: &GroupHandle,
 ) {
     if let Some(rem_id) = change.remove_node {
+        let m = raft.metrics_snapshot();
         if rem_id == control.node_id() {
-            let target = raft
-                .metrics()
-                .borrow_watched()
-                .membership_config
-                .membership()
-                .voter_ids()
-                .find(|&id| id != rem_id);
-            if let Some(other) = target {
-                let _ = raft.trigger().transfer_leader(other).await;
+            if let Some(other) = m.voters.iter().copied().find(|&id| id != rem_id) {
+                let _ = raft.transfer_leader(other).await;
             }
             return;
         }
-        let (is_voter, is_learner) = {
-            let m = raft.metrics().borrow_watched().clone();
-            let mem = m.membership_config.membership();
-            (
-                mem.voter_ids().any(|id| id == rem_id),
-                mem.non_write_voter_ids().any(|id| id == rem_id),
-            )
-        };
-        if is_voter {
+        if m.is_voter(rem_id) {
             if raft
-                .change_membership(ChangeMembers::RemoveVoters(BTreeSet::from([rem_id])), false)
+                .remove_voters(BTreeSet::from([rem_id]), false)
                 .await
                 .is_err()
             {
                 return;
             }
-        } else if is_learner
+        } else if m.is_learner(rem_id)
             && raft
-                .change_membership(ChangeMembers::RemoveNodes(BTreeSet::from([rem_id])), false)
+                .remove_nodes(BTreeSet::from([rem_id]), false)
                 .await
                 .is_err()
         {
             return;
         }
     }
-    let members: BTreeSet<NodeId> = raft
-        .metrics()
-        .borrow_watched()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .collect();
+    let members = raft.metrics_snapshot().voters;
     let _ = control
         .propose_meta(MetaCommand::CommitMembershipChange {
             group_id: gid,

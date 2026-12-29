@@ -9,10 +9,6 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use openraft::EntryPayload;
-use openraft::raft::{
-    AppendEntriesRequest, TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
-};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -22,12 +18,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::cluster::raft_core::RaftWireMsg;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
 use crate::cluster::snapshot_transfer::SnapshotTransferHeader;
-use crate::cluster::types::{
-    AppendReply, ClusterEntry, ClusterSnapshotMeta, ClusterTypeConfig, ClusterVote, GroupId,
-    NodeEndpoint, NodeId, RaftPayload, StagedMigrationManifest, decode_bin,
-};
+use crate::cluster::types::{GroupId, NodeEndpoint, NodeId, StagedMigrationManifest, decode_bin};
 use crate::common::{Error, Result};
 
 const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -39,32 +33,16 @@ const MAX_INFLIGHT_RPC_PER_CONN: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChannelKind {
     Replication,
+    #[allow(dead_code)]
     Heartbeat,
     Snapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum RpcRequest {
-    AppendEntries {
-        group_id: GroupId,
-        rpc: AppendEntriesRequest<ClusterTypeConfig>,
-    },
-    AppendBatch {
-        items: Vec<(GroupId, AppendEntriesRequest<ClusterTypeConfig>)>,
-    },
-    Vote {
-        group_id: GroupId,
-        rpc: VoteRequest<ClusterTypeConfig>,
-    },
-    PreVote {
-        group_id: GroupId,
-        rpc: VoteRequest<ClusterTypeConfig>,
-    },
-    InstallFullSnapshot {
-        group_id: GroupId,
-        vote: ClusterVote,
-        meta: ClusterSnapshotMeta,
-        data: Vec<u8>,
+    /// `ADR-0027` 同步 `Ready`-Loop 跨组单帧合并消息 (`AppendEntries` / `Resp` / `Vote` / `TimeoutNow`).
+    MultiRaftBatch {
+        msgs: Vec<RaftWireMsg>,
     },
     SnapshotBegin(SnapshotTransferHeader),
     SnapshotChunk {
@@ -79,10 +57,6 @@ pub(crate) enum RpcRequest {
     },
     SnapshotAbort {
         transfer_id: u64,
-    },
-    TransferLeader {
-        group_id: GroupId,
-        req: TransferLeaderRequest<ClusterTypeConfig>,
     },
     PubSubBroadcast {
         channel: Vec<u8>,
@@ -122,15 +96,9 @@ pub(crate) enum RpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum RpcResponse {
-    AppendEntries(std::result::Result<AppendReply, String>),
-    AppendBatch(Vec<std::result::Result<AppendReply, String>>),
-    Vote(std::result::Result<VoteResponse<ClusterTypeConfig>, String>),
-    InstallFullSnapshot(
-        std::result::Result<openraft::raft::SnapshotResponse<ClusterTypeConfig>, String>,
-    ),
+    MultiRaftBatchAck,
     SnapshotAck(std::result::Result<(), String>),
     SnapshotCommitMigration(std::result::Result<(), String>),
-    TransferLeader(std::result::Result<TransferLeaderResponse<ClusterTypeConfig>, String>),
     PubSubAck(usize),
     ProposeMeta(std::result::Result<u64, String>),
     AddNode(std::result::Result<(), String>),
@@ -145,26 +113,19 @@ pub(crate) enum RpcResponse {
 pub(crate) type RpcFuture = Pin<Box<dyn Future<Output = RpcResponse> + Send>>;
 pub(crate) type RpcDispatchFn = Arc<dyn Fn(RpcRequest) -> RpcFuture + Send + Sync>;
 
-fn entry_encode_capacity(entry: &ClusterEntry) -> usize {
-    match &entry.payload {
-        EntryPayload::Normal(RaftPayload::DataBatch(raw)) => raw.len().saturating_add(64),
-        _ => 128,
-    }
-}
-
-fn encode_rpc_request(req: &RpcRequest) -> Result<Vec<u8>> {
+pub(crate) fn encode_rpc_request(req: &RpcRequest) -> Result<Vec<u8>> {
     let cap = match req {
-        RpcRequest::AppendEntries { rpc, .. } => {
-            64 + rpc.entries.iter().map(entry_encode_capacity).sum::<usize>()
-        }
-        RpcRequest::AppendBatch { items } => {
-            64 + items
+        RpcRequest::MultiRaftBatch { msgs } => {
+            let payload_bytes: usize = msgs
                 .iter()
-                .map(|(_, rpc)| 32 + rpc.entries.iter().map(entry_encode_capacity).sum::<usize>())
-                .sum::<usize>()
-        }
-        RpcRequest::Vote { rpc, .. } | RpcRequest::PreVote { rpc, .. } => {
-            128 + rpc.last_log_id.as_ref().map_or(0, |_| 32)
+                .map(|m| match &m.payload {
+                    crate::cluster::raft_core::RaftMsgPayload::AppendEntries {
+                        entries, ..
+                    } => 64 + entries.iter().map(|e| 48 + e.payload.len()).sum::<usize>(),
+                    _ => 96,
+                })
+                .sum();
+            64 + payload_bytes
         }
         _ => 256,
     };
@@ -174,10 +135,9 @@ fn encode_rpc_request(req: &RpcRequest) -> Result<Vec<u8>> {
 
 fn encode_rpc_response(resp: &RpcResponse) -> Result<Vec<u8>> {
     let cap = match resp {
-        RpcResponse::AppendEntries(_) | RpcResponse::SnapshotAck(_) | RpcResponse::PubSubAck(_) => {
-            128
-        }
-        RpcResponse::AppendBatch(items) => 32 + items.len().saturating_mul(64),
+        RpcResponse::MultiRaftBatchAck
+        | RpcResponse::SnapshotAck(_)
+        | RpcResponse::PubSubAck(_) => 128,
         _ => 256,
     };
     postcard::to_extend(resp, Vec::with_capacity(cap))
@@ -186,11 +146,25 @@ fn encode_rpc_response(resp: &RpcResponse) -> Result<Vec<u8>> {
 
 struct PeerCmd {
     payload: Vec<u8>,
-    tx: oneshot::Sender<Result<Bytes>>,
+    /// `None` 表示单向零等待帧 (`req_id = 0`), 对端处理完不回包.
+    tx: Option<oneshot::Sender<Result<Bytes>>>,
 }
 
-struct PeerChannel {
+pub(crate) struct PeerChannel {
     tx: mpsc::Sender<PeerCmd>,
+    oneway_tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl PeerChannel {
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.oneway_tx.is_closed()
+    }
+
+    #[inline]
+    pub(crate) fn send_oneway_encoded(&self, payload: Vec<u8>) -> std::result::Result<(), Vec<u8>> {
+        self.oneway_tx.send(payload).map_err(|e| e.0)
+    }
 }
 
 #[derive(Clone)]
@@ -302,10 +276,13 @@ impl RpcClientPool {
         req: &RpcRequest,
     ) -> Result<RpcResponse> {
         let payload = encode_rpc_request(req)?;
-        let ch = self.get_or_spawn_channel(target, channel);
+        let ch = self.get_or_spawn_channel(target, channel, None);
         let (tx, rx) = oneshot::channel();
         ch.tx
-            .send(PeerCmd { payload, tx })
+            .send(PeerCmd {
+                payload,
+                tx: Some(tx),
+            })
             .await
             .map_err(|_| Error::Cluster("RPC peer channel closed".into()))?;
         let timeout = if channel == ChannelKind::Snapshot {
@@ -320,22 +297,51 @@ impl RpcClientPool {
         decode_bin(&raw)
     }
 
-    fn get_or_spawn_channel(&self, target: NodeId, kind: ChannelKind) -> Arc<PeerChannel> {
+    pub(crate) fn get_oneway_channel(
+        &self,
+        target: NodeId,
+        channel: ChannelKind,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> Arc<PeerChannel> {
+        self.get_or_spawn_channel(target, channel, Some(rt_handle))
+    }
+
+    fn get_or_spawn_channel(
+        &self,
+        target: NodeId,
+        kind: ChannelKind,
+        rt_handle: Option<&tokio::runtime::Handle>,
+    ) -> Arc<PeerChannel> {
         let mut guard = self.conns.lock();
         if let Some(ch) = guard.get(&(target, kind))
             && !ch.tx.is_closed()
+            && !ch.oneway_tx.is_closed()
         {
             return Arc::clone(ch);
         }
-        let (tx, rx) = mpsc::channel(1024);
-        let ch = Arc::new(PeerChannel { tx });
+        let (tx, rx) = mpsc::channel(4096);
+        let (oneway_tx, oneway_rx) = mpsc::unbounded_channel();
+        let ch = Arc::new(PeerChannel { tx, oneway_tx });
         guard.insert((target, kind), Arc::clone(&ch));
         let resolver = self.resolver.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let connect_to = self.connect_timeout;
-        tokio::spawn(async move {
-            peer_io_loop(target, resolver, connect_to, rx, &mut shutdown_rx).await;
-        });
+        let fut = async move {
+            peer_io_loop(
+                target,
+                resolver,
+                connect_to,
+                rx,
+                oneway_rx,
+                &mut shutdown_rx,
+            )
+            .await;
+        };
+        if let Some(h) = rt_handle {
+            h.spawn(fut);
+        } else {
+            tokio::spawn(fut);
+        }
         ch
     }
 
@@ -395,10 +401,24 @@ async fn reader_loop(
     }
 }
 
-fn drain_peer_cmds(first: PeerCmd, rx: &mut mpsc::Receiver<PeerCmd>, out: &mut Vec<PeerCmd>) {
+fn drain_peer_cmds(
+    first: PeerCmd,
+    rx: &mut mpsc::Receiver<PeerCmd>,
+    oneway_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    out: &mut Vec<PeerCmd>,
+) {
     out.clear();
     let mut total_bytes = 12 + first.payload.len();
     out.push(first);
+    while out.len() < MAX_WRITE_BATCH_FRAMES && total_bytes < MAX_WRITE_BATCH_BYTES {
+        match oneway_rx.try_recv() {
+            Ok(payload) => {
+                total_bytes = total_bytes.saturating_add(12 + payload.len());
+                out.push(PeerCmd { payload, tx: None });
+            }
+            Err(_) => break,
+        }
+    }
     while out.len() < MAX_WRITE_BATCH_FRAMES && total_bytes < MAX_WRITE_BATCH_BYTES {
         match rx.try_recv() {
             Ok(cmd) => {
@@ -418,12 +438,21 @@ async fn write_batch_on_conn(
     pending: &PendingMap,
 ) -> bool {
     write_buf.clear();
-    {
+    if batch_cmds.iter().any(|c| c.tx.is_some()) {
         let mut guard = pending.lock();
         for cmd in batch_cmds.drain(..) {
-            let id = next_id.fetch_add(1, Ordering::Relaxed);
-            guard.insert(id, cmd.tx);
-            append_frame(write_buf, id, &cmd.payload);
+            if let Some(tx) = cmd.tx {
+                let id = next_id.fetch_add(1, Ordering::Relaxed).max(1);
+                guard.insert(id, tx);
+                append_frame(write_buf, id, &cmd.payload);
+            } else {
+                append_frame(write_buf, 0, &cmd.payload);
+            }
+        }
+    } else {
+        // 纯单向帧 (100% MultiRaftBatch 热路径): 彻底跳过 pending.lock().
+        for cmd in batch_cmds.drain(..) {
+            append_frame(write_buf, 0, &cmd.payload);
         }
     }
     if let Err(err) = conn.writer.write_all(write_buf).await {
@@ -440,6 +469,7 @@ async fn peer_io_loop(
     resolver: PeerResolver,
     connect_timeout: Duration,
     mut rx: mpsc::Receiver<PeerCmd>,
+    mut oneway_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let next_id = AtomicU64::new(1);
@@ -452,6 +482,10 @@ async fn peer_io_loop(
         let Some(active) = conn.as_mut() else {
             let cmd = tokio::select! {
                 _ = shutdown_rx.changed() => break,
+                o = oneway_rx.recv() => match o {
+                    Some(payload) => PeerCmd { payload, tx: None },
+                    None => break,
+                },
                 c = rx.recv() => match c {
                     Some(cmd) => cmd,
                     None => break,
@@ -464,6 +498,7 @@ async fn peer_io_loop(
                 &pending,
                 cmd,
                 &mut rx,
+                &mut oneway_rx,
                 &mut batch_cmds,
                 &mut write_buf,
                 &next_id,
@@ -475,9 +510,16 @@ async fn peer_io_loop(
         let keep = tokio::select! {
             _ = shutdown_rx.changed() => break,
             _ = &mut active.err_rx => false,
+            maybe_ow = oneway_rx.recv() => match maybe_ow {
+                Some(payload) => {
+                    drain_peer_cmds(PeerCmd { payload, tx: None }, &mut rx, &mut oneway_rx, &mut batch_cmds);
+                    write_batch_on_conn(active, &mut batch_cmds, &mut write_buf, &next_id, &pending).await
+                }
+                None => break,
+            },
             maybe_cmd = rx.recv() => match maybe_cmd {
                 Some(cmd) => {
-                    drain_peer_cmds(cmd, &mut rx, &mut batch_cmds);
+                    drain_peer_cmds(cmd, &mut rx, &mut oneway_rx, &mut batch_cmds);
                     write_batch_on_conn(active, &mut batch_cmds, &mut write_buf, &next_id, &pending).await
                 }
                 None => break,
@@ -501,13 +543,14 @@ async fn open_peer_conn(
     pending: &PendingMap,
     cmd: PeerCmd,
     rx: &mut mpsc::Receiver<PeerCmd>,
+    oneway_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     batch_cmds: &mut Vec<PeerCmd>,
     write_buf: &mut BytesMut,
     next_id: &AtomicU64,
 ) -> Option<ActiveConn> {
     match establish_conn(target, resolver, connect_timeout, pending).await {
         Ok(mut c) => {
-            drain_peer_cmds(cmd, rx, batch_cmds);
+            drain_peer_cmds(cmd, rx, oneway_rx, batch_cmds);
             if write_batch_on_conn(&mut c, batch_cmds, write_buf, next_id, pending).await {
                 Some(c)
             } else {
@@ -516,7 +559,23 @@ async fn open_peer_conn(
             }
         }
         Err(err) => {
-            let _ = cmd.tx.send(Err(err));
+            if let Some(tx) = cmd.tx {
+                let _ = tx.send(Err(err));
+            }
+            // 对端不可达时排空积压单向帧, 防止单点宕机反压阻塞其它存活对端的 ReadyDriver 分片.
+            let mut dropped = 0usize;
+            while dropped < 2048 {
+                match rx.try_recv() {
+                    Ok(queued) => {
+                        if let Some(tx) = queued.tx {
+                            let _ =
+                                tx.send(Err(Error::Cluster(format!("peer {target} unreachable"))));
+                        }
+                        dropped += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
             None
         }
     }
@@ -635,6 +694,10 @@ async fn serve_rpc_conn(
             res = frame_reader.read_frame(&mut reader), if inflight.len() < MAX_INFLIGHT_RPC_PER_CONN => {
                 let Ok((req_id, body)) = res else { break; };
                 match decode_bin::<RpcRequest>(&body) {
+                    Ok(req) if req_id == 0 => {
+                        // 单向零等待帧: 直接在读循环内非阻塞派发, 零 FuturesUnordered/回包开销.
+                        drop(handler(req));
+                    }
                     Ok(req) => {
                         let fut = handler(req);
                         inflight.push(drive_rpc_future(req_id, fut));

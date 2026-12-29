@@ -47,11 +47,18 @@ pub(super) fn cmd_hset(
     } else {
         for pair in rest.as_chunks::<2>().0 {
             let sk = encode_subkey(key, version, SubkeyTag::Hash, &pair[0]);
-            if ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_none() {
-                size += 1;
-                added += 1;
+            match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+                None => {
+                    size += 1;
+                    added += 1;
+                    ctx.overlay.put(CfKind::Subkey, sk, pair[1].to_vec());
+                }
+                Some(old) if old.as_ref() != pair[1].as_ref() => {
+                    ctx.overlay.put(CfKind::Subkey, sk, pair[1].to_vec());
+                }
+                // T34: 字段值未变化时跳过重复 Put/Raft 共识写 (保留 100% Redis 语义).
+                Some(_) => {}
             }
-            ctx.overlay.put(CfKind::Subkey, sk, pair[1].to_vec());
         }
     }
     if !existed || size != orig_size {

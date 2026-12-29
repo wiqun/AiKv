@@ -11,7 +11,9 @@
 | `Slot` | 路由槽位 | 覆盖 `0..16384` 的逻辑分片路由单元, 决定数据归属与同槽多键原子操作边界 | `Shard`, `Bucket` |
 | `HashTag` | 分片标签 | 业务键名中首个非空 `{...}` 子串, 用于显式控制多个业务键映射到同一 `Slot` | `ShardTag`, `RouteTag` |
 | `DataDB` | 业务数据实例 | 承载业务键值, 集合子键与状态机提交位点的节点级独立 `AiDb` 实例 | `KvDb`, `MainDb` |
-| `RaftLogDB` | 共识日志实例 | 仅承载共识投票与日志流的节点级独立 `AiDb` 实例, 与 `DataDB` 物理隔离 | `LogDb`, `ConsensusDb` |
+| `NodeSharedWal` | 节点级共享单 WAL | 集群模式下节点内全部共识组共享的单条顺序预零分段 WAL 文件, 与 `DataDB` 物理隔离 | `FlatLog`, `PerGroupWal` |
+| `ReadyDriver` | 同步批驱动器 | 按分片固定 OS 线程同步批量驱动全部 `RaftCore` 状态机实例的共识执行引擎 | `RaftTaskPool`, `GroupLoop` |
+| `Witness` | 轻仲裁副本 | `DataGroup` 中仅参与投票与日志确认, 不落业务列族数据, 不承接客户端读写的轻仲裁副本角色 | `Arbiter`, `VoterOnly` |
 | `MetaCF` | 元数据列族 | `DataDB` 内存储键头信息, 过期时间与内联短值的 `ColumnFamily`, 兼作顶层键遍历视图 | `HeaderCf`, `PrimaryCf` |
 | `SubkeyCF` | 子键列族 | `DataDB` 内存储集合元素, 二级排序索引, 流条目与大字符串分块的 `ColumnFamily` | `ElementCf`, `ChildCf` |
 | `RaftMetaCF` | 状态机元数据列族 | `DataDB` 内与业务数据同批原子提交共识应用位点与成员配置的 `ColumnFamily` | `SmMetaCf`, `ApplyMetaCf` |
@@ -51,7 +53,7 @@
 | 状态标识 | 契约含义与状态转移边界 |
 | :--- | :--- |
 | `Initializing` | 初始态; 解析配置, 校验参数并完成存储与网络资源装配后进入 `Recovering` |
-| `Recovering` | 打开 `DataDB` (集群模式同步打开 `RaftLogDB`), 重放本地状态与共识元信息; 完成后进入 `Running`, 损坏则报错退出 |
+| `Recovering` | 打开 `DataDB` (集群模式同步打开 `NodeSharedWal`), 重放本地状态与共识元信息; 完成后进入 `Running`, 损坏则报错退出 |
 | `Running` | 监听客户端协议连接并正常路由读写与集群协同; 收到关停信号转入 `Draining` |
 | `Draining` | 停止接收新连接, 等待在途提交排空并刷新状态后进入 `Closed` |
 | `Closed` | 释放网络监听句柄, 工作线程与全部 `AiDb` 实例锁的终态 |
@@ -69,7 +71,7 @@
 
 | 状态标识 | 契约含义与状态转移边界 |
 | :--- | :--- |
-| `Initializing` | 创建共识实例并加载 `RaftLogDB` 与 `RaftMetaCF` 持久化位点, 就绪后进入 `Follower` |
+| `Initializing` | 创建共识实例并加载 `NodeSharedWal` 与 `RaftMetaCF` 持久化位点, 就绪后进入 `Follower` |
 | `Follower` | 接收 Leader 日志复制与心跳; 选举超时转入 `Candidate`, 日志落后过多转入 `Snapshotting` |
 | `Candidate` | 发起新一轮任期投票; 赢得多数派转入 `Leader`, 发现更高任期回退 `Follower` |
 | `Leader` | 唯一可承接本组 `Slot` 写入提案与线性一致读的权威角色; 任期落后或失联降级为 `Follower` |

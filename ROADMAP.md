@@ -8,7 +8,7 @@
   1. 修复 `CompactionRemovalListener` 回调对长度 `>= 8` 字节 `UserKey` 的二次截断缺陷;
   2. 修复单次 `Subcompaction` 切分多 `SSTable` 时 `RangeTombstone` 全部落入最后一个文件导致 `L1+` 键范围重叠的隐患;
   3. 补齐 `CompactionPointReader::get_cf(&self, cf_id: u32, user_key: &[u8])` (支撑 `SubkeyFilter` 跨 CF 无锁点查 `MetaCF`);
-  4. 补齐 `WriteOptions { sync: true }` 同步刷盘与 `DB::sync_wal(&self) -> Result<()>` (支撑 `RaftLogDB` 异步 `IOFlushed` 攒批刷盘).
+  4. 补齐 `WriteOptions { sync: true }` 同步刷盘与 `DB::sync_wal(&self) -> Result<()>` (支撑强刷与持久化屏障语义).
 - **P1 增量扩展 (已在 `AiDb` 上游落地并接入)**:
   1. `DB::storage_metrics` (支撑 `INFO # AiDb` LSM 层级观测与 `# Keyspace` 体积/序列号统计);
   2. `DB::delete_files_in_range_cf` (支撑 `SlotMigration`, 离组清理与日志裁剪后零墓碑物理卸载整文件 SST).
@@ -55,7 +55,7 @@ flowchart TD
 
 ### Phase 3: MultiRaft 静态分片集群闭环 (`cluster` -> `server` 集群后端)
 
-7. **Step 7 (`cluster` 共识与传输)**: 加载 `src/cluster/README.md`, `specs/` 与 `common`/`codec`/`storage`/`pubsub` 的 `README.md`, 验收 `cargo test cluster::` 100% 通过 (覆盖 `MetaRaft`, `DataGroup`, `RaftLogDB` 异步刷盘, `AppendBatcher` 心跳合批, `RpcTransport`, `RouteSnapshot`, 安全 `Snapshot` 安装与集群 `Pub/Sub` 广播).
+7. **Step 7 (`cluster` 共识与传输)**: 加载 `src/cluster/README.md`, `specs/` 与 `common`/`codec`/`storage`/`pubsub` 的 `README.md`, 验收 `cargo test cluster::` 100% 通过 (覆盖 `MetaRaft`, `DataGroup`, `ReadyDriver` 同步批驱动, `NodeSharedWal`, `MultiRaftBatch` 跨组合批, `RpcTransport`, `RouteSnapshot`, 安全 `Snapshot` 安装与集群 `Pub/Sub` 广播).
 8. **Step 8 (`server` 集群交付与黑盒门禁)**: 接入集群 `ExecutionBackend` 与 `CLUSTER *` 协议命令; 对多节点集群跑通 [.agents/tests/functional/](./.agents/tests/functional/README.md) 全量功能黑盒 (含全部 `37` 条业务剧本), [.agents/tests/resilience/](./.agents/tests/resilience/README.md) 主从强杀/恢复用例以及 [.agents/tests/benchmark/](./.agents/tests/benchmark/README.md) 单机 vs 集群基准对比.
 
 ### Phase 4: 在线动态 `SlotMigration` 与终验

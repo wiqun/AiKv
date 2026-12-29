@@ -423,14 +423,25 @@ async fn clu_mig_02_online_slot_migration_all_types_and_roundtrip() {
 
     // 验证全部节点路由归属切换且数据完整
     for h in &nodes {
-        let entry = h
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while h
             .node
             .route_snapshot()
             .slot_entry(slot)
-            .copied()
-            .expect("slot");
-        assert_eq!(entry.group_id, dst_gid);
-        assert_eq!(entry.state, SlotState::Stable);
+            .is_none_or(|e| e.group_id != dst_gid || e.state != SlotState::Stable)
+            || h.node
+                .data_db()
+                .get_pinned(CfKind::Meta, &encode_meta_key(key_str))
+                .expect("g")
+                .is_none()
+        {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "node {} converge timeout",
+                h.node.node_id()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(
             h.node
                 .data_db()

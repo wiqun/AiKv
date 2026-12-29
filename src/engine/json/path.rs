@@ -44,6 +44,44 @@ pub(crate) fn split_path_parts(path: &str) -> Vec<String> {
     parts
 }
 
+pub(super) fn split_path_parts_borrowed(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = path.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                if depth == 0 && i > start {
+                    parts.push(&path[start..i]);
+                    start = i;
+                }
+                depth += 1;
+            }
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    parts.push(&path[start..=i]);
+                    start = i + 1;
+                }
+            }
+            b'.' if depth == 0 => {
+                if i > start {
+                    parts.push(&path[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        parts.push(&path[start..]);
+    }
+    parts
+}
+
 pub(crate) fn extract(doc: &JsonValue, path: &str) -> Result<JsonValue> {
     let trimmed = path.trim_start_matches('$').trim_start_matches('.');
     if trimmed.is_empty() {
@@ -55,12 +93,74 @@ pub(crate) fn extract(doc: &JsonValue, path: &str) -> Result<JsonValue> {
             _ => doc.clone(),
         });
     }
-    let parts = split_path_parts(trimmed);
-    let mut cur = doc.clone();
+    // T34: 用 Cow 借用遍历整棵 JSON 树, 仅在投影/过滤构造新数组时分配, 消除无谓 doc.clone().
+    let parts = split_path_parts_borrowed(trimmed);
+    let mut cur = std::borrow::Cow::Borrowed(doc);
     for part in &parts {
-        cur = step_extract(cur, part)?;
+        cur = match cur {
+            std::borrow::Cow::Borrowed(r) => step_extract_borrowed(r, part)?,
+            std::borrow::Cow::Owned(v) => std::borrow::Cow::Owned(step_extract(v, part)?),
+        };
     }
-    Ok(cur)
+    Ok(cur.into_owned())
+}
+
+fn step_extract_borrowed<'a>(
+    cur: &'a JsonValue,
+    part: &str,
+) -> Result<std::borrow::Cow<'a, JsonValue>> {
+    use std::borrow::Cow;
+    if part == "*" {
+        return Ok(match cur {
+            JsonValue::Array(_) => Cow::Borrowed(cur),
+            other => Cow::Owned(JsonValue::Array(vec![other.clone()])),
+        });
+    }
+    if part.starts_with('[') && part.ends_with(']') {
+        let inner = &part[1..part.len() - 1];
+        if inner.starts_with('\'') {
+            return extract_field_selector(cur, inner, part).map(Cow::Owned);
+        }
+        if inner.starts_with("?(") {
+            return extract_filter(cur, inner, part).map(Cow::Owned);
+        }
+        if inner == "*" {
+            return Ok(match cur {
+                JsonValue::Array(_) => Cow::Borrowed(cur),
+                other => Cow::Owned(JsonValue::Array(vec![other.clone()])),
+            });
+        }
+        if inner.starts_with('-') || inner.parse::<i64>().is_ok_and(|n| n < 0) {
+            return Err(jp_err(format!(
+                "Array index must be non-negative: [{inner}]"
+            )));
+        }
+        if let Ok(idx) = inner.parse::<usize>() {
+            return match cur {
+                JsonValue::Array(arr) => arr
+                    .get(idx)
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| jp_err(format!("Array index out of bounds: {idx}"))),
+                _ => Err(jp_err(format!("Cannot index non-array: {part}"))),
+            };
+        }
+        return Err(jp_err(format!("Invalid bracket selector: {part}")));
+    }
+    match cur {
+        JsonValue::Object(obj) => obj
+            .get(part)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| jp_err(format!("Path not found: {part}"))),
+        JsonValue::Array(arr) => Ok(Cow::Owned(JsonValue::Array(
+            arr.iter()
+                .filter_map(|item| match item {
+                    JsonValue::Object(obj) => obj.get(part).cloned(),
+                    _ => None,
+                })
+                .collect(),
+        ))),
+        _ => Err(jp_err(format!("Cannot traverse non-object at: {part}"))),
+    }
 }
 
 fn step_extract(cur: JsonValue, part: &str) -> Result<JsonValue> {

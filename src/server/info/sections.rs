@@ -271,6 +271,7 @@ pub(super) fn write_cluster_section(out: &mut String, ctx: &ServerContext) {
              raft_groups_total:{}\r\n\
              raft_leader_groups:{}\r\n\
              raft_follower_groups:{}\r\n\
+             raft_witness_groups:{}\r\n\
              raft_migration_active:{}\r\n\
              raft_pending_membership_changes:{}\r\n\
              raft_batcher_flushes:{}\r\n\
@@ -281,6 +282,7 @@ pub(super) fn write_cluster_section(out: &mut String, ctx: &ServerContext) {
             s.groups_total,
             s.leader_groups,
             s.follower_groups,
+            s.witness_groups,
             u8::from(s.migration_active),
             s.pending_membership_changes,
             s.batcher_flushes,

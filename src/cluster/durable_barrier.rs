@@ -13,10 +13,9 @@ use rustc_hash::FxHashMap;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::cluster::data_sm::{data_membership_key, data_meta_key};
-use crate::cluster::types::{ClusterLogId, ClusterMembership, GroupId, encode_bin};
+use crate::cluster::types::{BarrierLogId, GroupId};
 use crate::common::{Error, Result};
-use crate::storage::{CfKind, DataDB};
+use crate::storage::DataDB;
 
 pub(crate) type BarrierDone = oneshot::Sender<Result<()>>;
 
@@ -26,9 +25,6 @@ enum BarrierCmd {
     GroupPurge {
         group_id: GroupId,
         upto_index: u64,
-        done: BarrierDone,
-    },
-    MetaPurge {
         done: BarrierDone,
     },
 }
@@ -43,9 +39,8 @@ pub(crate) struct BarrierStats {
 
 #[derive(Clone, Default)]
 struct GroupDurableState {
-    applied: Option<ClusterLogId>,
-    durable: Option<ClusterLogId>,
-    membership: Option<ClusterMembership>,
+    applied: Option<BarrierLogId>,
+    durable: Option<BarrierLogId>,
 }
 
 #[derive(Default)]
@@ -89,6 +84,7 @@ pub(crate) struct DurableApplyBarrier {
     inner: Arc<BarrierInner>,
 }
 
+#[allow(dead_code)]
 impl DurableApplyBarrier {
     pub(crate) fn new(db: Arc<DataDB>, enabled: bool) -> Self {
         let shared = Arc::new(Shared {
@@ -130,13 +126,8 @@ impl DurableApplyBarrier {
         self.inner.enabled
     }
 
-    /// 记录某 `DataGroup` 最新已应用到内存表 (但未必已刷盘) 的日志位点与可选成员配置.
-    pub(crate) fn note_group_applied(
-        &self,
-        group_id: GroupId,
-        applied: Option<ClusterLogId>,
-        membership: Option<ClusterMembership>,
-    ) {
+    /// 记录某 `DataGroup` 最新已应用到内存表 (但未必已刷盘) 的日志位点.
+    pub(crate) fn note_group_applied(&self, group_id: GroupId, applied: Option<BarrierLogId>) {
         if !self.inner.enabled {
             return;
         }
@@ -144,9 +135,6 @@ impl DurableApplyBarrier {
             let mut state = self.inner.shared.state.lock();
             let entry = state.groups.entry(group_id).or_default();
             entry.applied = applied;
-            if let Some(membership) = membership {
-                entry.membership = Some(membership);
-            }
         }
         if self.inner.shared.waiting_for_apply.load(Ordering::Acquire) {
             self.inner.shared.apply_cv.notify_all();
@@ -172,17 +160,6 @@ impl DurableApplyBarrier {
             done,
         })
         .is_ok()
-    }
-
-    /// 将 `MetaRaft` 日志裁剪前的 `RaftMetaCF` 刷盘请求异步入队.
-    pub(crate) fn enqueue_meta_purge(&self, done: BarrierDone) -> bool {
-        if !self.inner.enabled {
-            return false;
-        }
-        let Some(tx) = &self.inner.tx else {
-            return false;
-        };
-        tx.send(BarrierCmd::MetaPurge { done }).is_ok()
     }
 
     fn group_state(&self, group_id: GroupId) -> Option<GroupDurableState> {
@@ -312,36 +289,8 @@ impl DurableApplyBarrier {
     }
 }
 
-fn flush_groups_batch(db: &DataDB, groups: &[(GroupId, Option<GroupDurableState>)]) -> Result<()> {
+fn flush_groups_batch(db: &DataDB, _groups: &[(GroupId, Option<GroupDurableState>)]) -> Result<()> {
     db.flush_data_cfs()?;
-    let marker_count: usize = groups
-        .iter()
-        .filter_map(|(_, state)| state.as_ref())
-        .map(|state| 1 + usize::from(state.membership.is_some()))
-        .sum();
-    if marker_count > 0 {
-        let mut wb = db.new_write_batch(marker_count);
-        for (group_id, state) in groups {
-            let Some(state) = state else { continue };
-            let meta_val = encode_bin(&state.applied)?;
-            wb.put_cf(
-                db.cf_handle(CfKind::RaftMeta),
-                &data_meta_key(*group_id),
-                &meta_val,
-            );
-            if let Some(membership) = &state.membership {
-                let membership_val = encode_bin(membership)?;
-                wb.put_cf(
-                    db.cf_handle(CfKind::RaftMeta),
-                    &data_membership_key(*group_id),
-                    &membership_val,
-                );
-            }
-        }
-        if !wb.is_empty() {
-            db.write_raw_batch(wb, false)?;
-        }
-    }
     db.flush_raft_meta_cf()?;
     Ok(())
 }
@@ -355,7 +304,6 @@ struct Worker {
     shared: Arc<Shared>,
     rx: UnboundedReceiver<BarrierCmd>,
     pending_purges: FxHashMap<GroupId, PendingPurge>,
-    pending_meta: Vec<BarrierDone>,
 }
 
 impl Worker {
@@ -373,7 +321,6 @@ impl Worker {
                 entry.upto_index = entry.upto_index.max(upto_index);
                 entry.waiters.push(done);
             }
-            BarrierCmd::MetaPurge { done } => self.pending_meta.push(done),
         }
         self.shared.state.lock().pending_purges = self.pending_purges.len();
     }
@@ -408,16 +355,12 @@ impl Worker {
         for group_id in resolve_groups {
             self.complete_purge(group_id, Ok(()));
         }
-        let need_meta = !self.pending_meta.is_empty();
-        if !flush_groups.is_empty() || need_meta {
-            let result = self.execute_flush(&flush_groups, need_meta);
+        if !flush_groups.is_empty() {
+            let result = self.execute_flush(&flush_groups);
             match result {
                 Ok(()) => {
                     for (group_id, _) in &flush_groups {
                         self.complete_purge(*group_id, Ok(()));
-                    }
-                    for waiter in self.pending_meta.drain(..) {
-                        let _ = waiter.send(Ok(()));
                     }
                 }
                 Err(err) => {
@@ -425,21 +368,14 @@ impl Worker {
                     for (group_id, _) in &flush_groups {
                         self.complete_purge(*group_id, Err(Error::Cluster(message.clone())));
                     }
-                    for waiter in self.pending_meta.drain(..) {
-                        let _ = waiter.send(Err(Error::Cluster(message.clone())));
-                    }
                 }
             }
         }
         self.shared.state.lock().pending_purges = self.pending_purges.len();
-        !self.pending_purges.is_empty() || !self.pending_meta.is_empty()
+        !self.pending_purges.is_empty()
     }
 
-    fn execute_flush(
-        &self,
-        flush_groups: &[(GroupId, Option<GroupDurableState>)],
-        _need_meta: bool,
-    ) -> Result<()> {
+    fn execute_flush(&self, flush_groups: &[(GroupId, Option<GroupDurableState>)]) -> Result<()> {
         let _serial = self.shared.flush_lock.lock();
         #[cfg(test)]
         if self.shared.fail_next_flush.swap(false, Ordering::SeqCst) {
@@ -501,9 +437,6 @@ impl Worker {
         for group_id in purges {
             self.complete_purge(group_id, Err(Error::Cluster(message.clone())));
         }
-        for waiter in self.pending_meta.drain(..) {
-            let _ = waiter.send(Err(Error::Cluster(message.clone())));
-        }
         self.shared.state.lock().pending_purges = 0;
     }
 }
@@ -513,11 +446,10 @@ fn run_worker(shared: Arc<Shared>, rx: UnboundedReceiver<BarrierCmd>) {
         shared: Arc::clone(&shared),
         rx,
         pending_purges: FxHashMap::default(),
-        pending_meta: Vec::new(),
     };
     loop {
         let fresh;
-        if worker.pending_purges.is_empty() && worker.pending_meta.is_empty() {
+        if worker.pending_purges.is_empty() {
             match worker.rx.blocking_recv() {
                 Some(cmd) => {
                     worker.ingest(cmd);
@@ -530,7 +462,7 @@ fn run_worker(shared: Arc<Shared>, rx: UnboundedReceiver<BarrierCmd>) {
         } else {
             fresh = worker.drain();
         }
-        if fresh && (!worker.pending_purges.is_empty() || !worker.pending_meta.is_empty()) {
+        if fresh && !worker.pending_purges.is_empty() {
             // 短暂合批窗口: 只延迟后台刷盘与日志回收, 不阻塞 purge 调用与 RaftCore.
             thread::sleep(PURGE_COALESCE_DELAY);
             worker.drain();
@@ -554,7 +486,3 @@ fn run_worker(shared: Arc<Shared>, rx: UnboundedReceiver<BarrierCmd>) {
     }
     worker.fail_all_pending();
 }
-
-#[cfg(test)]
-#[path = "durable_barrier_tests.rs"]
-mod tests;

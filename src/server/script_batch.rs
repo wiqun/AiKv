@@ -103,6 +103,8 @@ pub(crate) async fn execute_standalone_script_pipeline(
                 keys,
                 argv,
                 read_only: ro,
+                deadline: None,
+                cancel: None,
             },
         });
     }
@@ -202,6 +204,8 @@ pub(crate) async fn execute_cluster_script_pipeline(
                     keys,
                     argv,
                     read_only: ro,
+                    deadline: None,
+                    cancel: None,
                 },
             });
             continue;
@@ -254,6 +258,8 @@ pub(crate) async fn execute_cluster_script_pipeline(
             keys,
             argv,
             read_only: ro,
+            deadline: None,
+            cancel: None,
         });
         chunk.orig_indices.push(orig_idx);
     }

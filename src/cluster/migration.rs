@@ -4,12 +4,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::error::{LinearizableReadError, RaftError};
 use parking_lot::RwLock as SyncRwLock;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::cluster::consensus::{GroupHandle, ReadError};
 use crate::cluster::control::ClusterControl;
-use crate::cluster::node::{ClusterRaft, lease_or_read_index_option};
 use crate::cluster::route::{MetaCommand, RouteSnapshot, SlotState};
 use crate::cluster::rpc::{ChannelKind, RpcRequest, RpcResponse};
 pub(crate) use crate::cluster::slot_fence::SlotOwnerFence;
@@ -136,9 +135,14 @@ impl MigrationManager {
             .groups
             .get(&target_group)
             .ok_or_else(|| Error::Command(format!("target group {target_group} not found")))?;
-        if target_topo.leader.is_none() {
+        let Some(target_leader) = target_topo.leader else {
             return Err(Error::TryAgain(format!(
                 "target group {target_group} has no leader"
+            )));
+        };
+        if target_topo.is_witness(target_leader) {
+            return Err(Error::TryAgain(format!(
+                "target group {target_group} leader is witness; wait transfer"
             )));
         }
         if target_topo.pending_change.is_some() {
@@ -156,9 +160,14 @@ impl MigrationManager {
                 "source group {source_group} membership change in progress"
             )));
         }
-        if src_topo.leader.is_none() {
+        let Some(src_leader) = src_topo.leader else {
             return Err(Error::TryAgain(format!(
                 "source group {source_group} has no leader"
+            )));
+        };
+        if src_topo.is_witness(src_leader) {
+            return Err(Error::TryAgain(format!(
+                "source group {source_group} leader is witness; wait transfer"
             )));
         }
         Ok(source_group)
@@ -248,7 +257,7 @@ impl MigrationManager {
             .load()
             .groups
             .get(&target_group)
-            .map(|g| g.members.iter().copied().collect())
+            .map(|g| g.data_replicas().collect())
             .unwrap_or_default();
         self.set_phase("exporting");
         let manifest = match self
@@ -522,13 +531,13 @@ impl MigrationManager {
             .registry()
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
-        raft.client_write(RaftPayload::InstallSlotRange {
+        raft.propose(RaftPayload::InstallSlotRange {
             migration_version,
             manifest,
         })
         .await
         .map_err(|e| Error::Cluster(e.to_string()))?;
-        let _ = raft.trigger().snapshot().await;
+        let _ = raft.trigger_snapshot().await;
         self.snap_receiver
             .prune_migrations(group_id, migration_version);
         Ok(())
@@ -596,7 +605,7 @@ impl MigrationManager {
         .await;
         let _ = std::fs::remove_dir_all(&dir);
         if let Some(raft) = self.control.registry().get(group_id) {
-            let _ = raft.trigger().snapshot().await;
+            let _ = raft.trigger_snapshot().await;
         }
         res
     }
@@ -614,7 +623,7 @@ impl MigrationManager {
             .registry()
             .get(group_id)
             .ok_or_else(|| Error::Cluster(format!("group {group_id} missing")))?;
-        raft.client_write(RaftPayload::PurgeMigratedSlot {
+        raft.propose(RaftPayload::PurgeMigratedSlot {
             slot_start,
             slot_end,
             target_group,
@@ -686,22 +695,15 @@ fn validate_source_slots(
     source_group.ok_or_else(|| Error::Command("empty slot range".into()))
 }
 
-async fn ensure_linearizable_read_raft(raft: &ClusterRaft) -> Result<()> {
-    let linearizer = raft
-        .get_local_read_linearizer(lease_or_read_index_option())
+async fn ensure_linearizable_read_raft(raft: &GroupHandle) -> Result<()> {
+    raft.read_linearizable(Duration::from_secs(3))
         .await
         .map_err(|err| match err {
-            RaftError::APIError(LinearizableReadError::QuorumNotEnough(e)) => {
+            ReadError::QuorumNotEnough(e) => {
                 Error::TryAgain(format!("migration quorum not ready: {e}"))
             }
             other => Error::Cluster(other.to_string()),
-        })?;
-    linearizer
-        .try_await_ready(raft, Some(Duration::from_secs(3)))
-        .await
-        .map_err(|e| Error::Cluster(e.to_string()))?
-        .map(|_| ())
-        .map_err(|_| Error::TryAgain("linearizable read timeout".into()))
+        })
 }
 
 #[cfg(test)]

@@ -118,23 +118,26 @@ flowchart LR
 | `aikv_io_queue_depth` | gauge | — | `io_uring` 队列深度配置 |
 | `aikv_io_backend` | gauge | `backend`, `effective` | 当前配置与生效 I/O 后端 (值为 1) |
 
-### 3.3 集群与 `RaftLogDB` (仅集群模式输出)
+### 3.3 集群与共识日志 (`NodeSharedWal`, 仅集群模式输出)
 
 | 指标名 | TYPE | 标签 | 语义 |
 | :--- | :--- | :--- | :--- |
 | `aikv_cluster_route_version` | gauge | — | 集群路由版本号 |
 | `aikv_cluster_meta_raft_is_leader` | gauge | — | `MetaRaft` 是否为 Leader (`0/1`) |
-| `aikv_cluster_groups` | gauge | `role="total\|leader\|follower"` | MultiRaft Group 总数与角色分布 |
+| `aikv_cluster_groups` | gauge | `role="total\|leader\|follower\|witness"` | MultiRaft Group 总数与角色分布 (含 `Log-Only Witness` 承载组数) |
 | `aikv_cluster_migration_active` | gauge | — | 是否存在活跃槽迁移 (`0/1`) |
 | `aikv_cluster_pending_membership_changes` | gauge | — | 待处理成员变更数 |
 | `aikv_cluster_write_queue_{depth,bytes,in_flight}` | gauge | — | 集群写合批队列深度/排队字节/执行中 lane 数 |
-| `aikv_cluster_batcher_{flushes,entries}_total` | counter | — | Raft AppendBatcher 刷批次数与条目数 |
-| `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | `RaftLogDB` 存储与内存占用 |
-| `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `RaftLogDB` WAL 写入字节与写停顿次数 |
-| `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `RaftLogDB` 当前存活 WAL 字节数与文件个数 |
-| `aikv_raft_log_group_cache_{entries,bytes}` | gauge | — | `RaftLogDB` 每组热尾缓存条目数与估算数据字节数 |
+| `aikv_cluster_batcher_{flushes,entries}_total` | counter | — | 跨组 `MultiRaftBatch` 发送帧数与批内消息数 |
+| `aidb_raft_log_{sst_bytes,memtable_bytes,block_cache_usage_bytes,write_buffer_used_bytes}` | gauge | — | 兼容保留字段 (顺序 WAL 模式下恒为 `0`) |
+| `aidb_raft_log_{wal_written_bytes_total,write_stall_count_total}` | counter | — | `NodeSharedWal` 累计写入字节与兼容保留写停顿计数 |
+| `aidb_raft_log_{wal_bytes,wal_files}` | gauge | — | `NodeSharedWal` 当前存活段字节数与文件个数 |
+| `aikv_raft_log_group_cache_{entries,bytes}` | gauge | — | 共识组内存热尾条目数与估算字节数 |
 | `aidb_raft_durable_flush_batches_total` / `aidb_raft_durable_flush_failures_total` | counter | — | 持久化屏障批量刷盘次数与失败次数 (`disable_data_wal=true`); `flush_failures` 增量 `> 0` 立即告警 |
 | `aidb_raft_durable_pending_purges` / `aidb_raft_durable_applied_lag_max` | gauge | — | 待回收日志组数与最大已应用未持久化位点差; `pending_purges` 持续 `> 0` 超过 `30s` 或超过 `data_group_count` 告警, `applied_lag_max` 持续超过 `snapshot_logs_threshold + 64 + 128` 或长期不下降告警 |
+| `aikv_raft_sync_log` / `aikv_raft_log_async_sync_interval_ms` | gauge | — | 当前 `raft_sync_log` 开关 (`0/1`) 与后台定时 `sync_wal` 毫秒间隔 |
+| `aikv_raft_log_meta_forced_syncs_total` / `aikv_raft_log_unsynced_append_batches_total` | counter | — | `META_GROUP_ID` 强制同步刷盘批次数与数据面非同步追加批次数 |
+| `aikv_raft_log_async_sync_total` / `aikv_raft_log_async_sync_failures_total` | counter | — | 后台定时与停机 `sync_wal` 成功次数与失败次数 |
 
 ---
 

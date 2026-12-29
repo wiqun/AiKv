@@ -276,7 +276,13 @@ fn write_raft_log_metrics(out: &mut String, rl: &crate::cluster::RaftLogMetrics)
          raft_durable_flush_batches:{}\r\n\
          raft_durable_flush_failures:{}\r\n\
          raft_durable_pending_purges:{}\r\n\
-         raft_durable_applied_lag_max:{}\r\n",
+         raft_durable_applied_lag_max:{}\r\n\
+         raft_sync_log:{}\r\n\
+         raft_log_async_sync_interval_ms:{}\r\n\
+         raft_log_meta_forced_syncs:{}\r\n\
+         raft_log_unsynced_append_batches:{}\r\n\
+         raft_log_async_sync_count:{}\r\n\
+         raft_log_async_sync_failures:{}\r\n",
         rl.storage.total_sst_bytes,
         rl.block_cache_usage_bytes,
         rl.write_buffer_manager_used_bytes,
@@ -288,5 +294,11 @@ fn write_raft_log_metrics(out: &mut String, rl: &crate::cluster::RaftLogMetrics)
         rl.barrier_flush_failures,
         rl.barrier_pending_purges,
         rl.barrier_max_applied_durable_lag,
+        u8::from(rl.raft_sync_log),
+        rl.raft_log_async_sync_interval_ms,
+        rl.meta_forced_syncs,
+        rl.unsynced_append_batches,
+        rl.async_sync_count,
+        rl.async_sync_failures,
     );
 }

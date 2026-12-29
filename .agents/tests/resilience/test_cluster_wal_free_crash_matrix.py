@@ -224,7 +224,7 @@ def test_wal_free_cluster_sigkill_and_follower_snapshot_install() -> None:
         before = _aidb_info(mc, leader_nid)
         before_flushes = int(before["raft_durable_flush_batches"])
         mc.kill_node(victim)
-        rc = mc.cluster_client()
+        rc = mc.cluster_client(leader_nid)
         try:
             tag = target_key.split(":", 1)[0]
             def _write_same_slot() -> bool:

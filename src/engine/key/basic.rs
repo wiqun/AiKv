@@ -14,8 +14,13 @@ use crate::storage::{CfKind, StoreView};
 pub(super) fn cmd_del(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let mut deleted = 0i64;
     for key in args {
-        if load_live_meta(ctx.overlay, key, ctx.now_ms)?.is_some() {
-            ctx.overlay.delete(CfKind::Meta, encode_meta_key(key));
+        let mk = encode_meta_key(key);
+        let Some(raw) = ctx.overlay.get_pinned(CfKind::Meta, &mk)? else {
+            continue;
+        };
+        let hdr = crate::codec::decode_meta_header(&raw)?;
+        if !crate::engine::context::is_expired(hdr.expire_ms, ctx.now_ms) {
+            ctx.overlay.delete(CfKind::Meta, mk);
             deleted += 1;
         }
     }

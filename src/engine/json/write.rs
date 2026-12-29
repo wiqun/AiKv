@@ -49,6 +49,42 @@ pub(super) fn cmd_json_set(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<
     let key = &args[0];
     let path = String::from_utf8_lossy(&args[1]).to_string();
     let opts = parse_json_set_opts(&args[3..])?;
+
+    // T34/T35: 根路径无条件覆盖跳过 SubkeyCF 与旧 DOM 解析, 但必须先校验 MetaCF 类型防 WRONGTYPE 漏洞.
+    if is_root(&path) && !opts.nx && !opts.xx && !opts.xe {
+        let existing = crate::engine::context::load_typed_meta(
+            ctx.overlay,
+            key,
+            ctx.now_ms,
+            crate::codec::DataType::Json,
+        )?;
+        serde_json::from_slice::<serde::de::IgnoredAny>(&args[2])
+            .map_err(|e| Error::Command(format!("invalid JSON: {e}")))?;
+        let trimmed = args[2].trim_ascii();
+        let expire_ms = opts.ttl_secs.map_or(0, |secs| {
+            ctx.now_ms.saturating_add(secs.saturating_mul(1000))
+        });
+        if let Some(crate::codec::MetaValue::InlineJson {
+            expire_ms: cur_exp,
+            data: cur_data,
+        }) = existing
+            && cur_exp == expire_ms
+            && cur_data.as_slice() == trimmed
+        {
+            return Ok(ok_resp());
+        }
+        crate::engine::context::write_blob(
+            ctx.overlay,
+            ctx.engine.versions(),
+            ctx.now_ms,
+            key,
+            crate::codec::DataType::Json,
+            expire_ms,
+            trimmed,
+        )?;
+        return Ok(ok_resp());
+    }
+
     let existing = load_json_doc(ctx, key)?;
 
     if opts.xe && existing.is_some() {

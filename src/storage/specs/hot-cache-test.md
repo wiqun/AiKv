@@ -24,4 +24,4 @@ cargo test --lib storage::data_db
 | `[W] 共享 Bytes 键与分片计数` | 连续写入/淘汰/失效条目并读取统计快照 | 索引与淘汰队列共享 `Bytes` 键, 分片计数汇总与命中/插入/淘汰事件一致 |
 | `[W] 失效批处理` | 对 `MetaCF` 精确失效与对 `SubkeyCF` 清空列族 | 条目按范围清除且 `invalidations` 计数准确 |
 | `[W] DataDB 读穿透与多入口失效` | 启用热缓存后分别经 `apply_batch`, `apply_batch_owned`, 原始批写与 `DeleteRange` 修改数据, 并执行 `multi_get_pinned` 与快照读 | 点查与批量查询命中缓存且更新后绝不返回旧值; 删除范围清空条目; 快照读保持历史版本隔离; 原始批写保守清空缓存 |
-| `[W] 集群状态机应用失效热缓存` | 启用热缓存的 `DataDB` 经 `DataStateMachine::apply` 连续应用两个同键不同值 `DataBatch` | 预热命中后应用新批次可读到新值, `invalidations` 递增 |
+| `[W] 集群状态机应用失效热缓存` | 启用热缓存的 `DataDB` 经集群应用路径连续应用两个同键不同值 `DataBatch` | 预热命中后应用新批次可读到新值, `invalidations` 递增 |

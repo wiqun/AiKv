@@ -20,7 +20,7 @@ flowchart LR
 
 ## 2. JSON.* 命令契约
 
-- `JSON.GET`, `JSON.MGET`: 提取目标路径并序列化 JSON; 根路径返回原文档, 缺失键返回 Nil;
+- `JSON.GET`, `JSON.MGET`: 提取目标路径并序列化 JSON; 根路径校验 `DataType::Json` 后直接返回原字节, 缺失键返回 Nil; `JSON.GET` 对 `$[*]['f1','f2',...]` 与 `$.a.b` 启用固定槽位流式零 DOM 快路径 (`stream_proj`), 遇 `\uXXXX` 转义/浮点/`-0`/嵌套值/复杂过滤表达式透明回退 `extract` 保证逐字节等价;
 - `JSON.SET`: 参数 `key path json [ttl_secs] [NX|XX|NN|XE]`; `XE` 在键已存在时报错, `NN`/`XX` 在键不存在时返回 Nil; 根路径覆写时未传正数 `ttl_secs` 清空 TTL, 子路径保留原 TTL;
 - `JSON.UPDATE`: 参数 `key where_path (path val)+ [""|"NN"]`; `where_path` 条件不匹配或键不存在时, 尾部 `"NN"` 返回 `OK` 空操作, 否则报错; 保留原 TTL;
 - `JSON.DEL`, `JSON.NUMINCRBY`, `JSON.ARRAPPEND`, `JSON.MSET`, `JSON.TYPE`, `JSON.STRLEN`, `JSON.ARRLEN`, `JSON.OBJLEN`: 保留既有键 TTL, 对非数值/非数组等类型错误返回清晰错误.

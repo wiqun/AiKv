@@ -48,11 +48,12 @@ pub(super) fn cmd_setbit(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
     let byte_idx = (offset >> 3) as usize;
     let shift = 7 - (offset & 7);
     let existing = load_typed_meta(ctx.overlay, &args[0], ctx.now_ms, DataType::String)?;
-    let old_byte = match &existing {
-        Some(meta) if byte_idx < blob_byte_len(meta)? => {
-            read_string_slice(ctx.overlay, &args[0], meta, byte_idx, 1)?[0]
-        }
-        _ => 0,
+    let (old_byte, covers_byte) = match &existing {
+        Some(meta) if byte_idx < blob_byte_len(meta)? => (
+            read_string_slice(ctx.overlay, &args[0], meta, byte_idx, 1)?[0],
+            true,
+        ),
+        _ => (0, false),
     };
     let old_bit = (old_byte >> shift) & 1;
     let new_byte = if bit_val == 1 {
@@ -60,7 +61,10 @@ pub(super) fn cmd_setbit(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
     } else {
         old_byte & !(1u8 << shift)
     };
-    mutate_string_region(ctx, &args[0], existing, byte_idx, &[new_byte])?;
+    // T34: 已覆盖字节且位值未变时跳过冗余重写与 Raft 日志 (未覆盖时仍须执行零扩展).
+    if !(covers_byte && new_byte == old_byte) {
+        mutate_string_region(ctx, &args[0], existing, byte_idx, &[new_byte])?;
+    }
     Ok(RespValue::Integer(i64::from(old_bit)))
 }
 

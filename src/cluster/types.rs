@@ -1,18 +1,11 @@
-//! `cluster` 组件核心类型定义 (`ClusterTypeConfig`, `RaftPayload`, `AppendReply`, 二进制编解码).
+//! `cluster` 组件核心类型定义 (`RaftPayload`, `RaftResponse`, `RaftLogMetrics`, 二进制编解码).
 
 use std::fmt;
 
-use openraft::raft::{AppendError, AppendResult, ConflictHint};
-#[cfg(test)]
-use openraft::type_config::alias::LeaderIdOf;
-use openraft::type_config::alias::{
-    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
-};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::route::MetaCommand;
-use crate::cluster::snapshot_transfer::StagedSnapshot;
 use crate::common::{Error, Result};
 
 pub type NodeId = u64;
@@ -107,57 +100,65 @@ pub enum RaftResponse {
     TopologyVersion(u64),
 }
 
-openraft::declare_raft_types!(
-    /// `AiKv` MultiRaft 类型配置 (`openraft 0.10.2`).
-    pub ClusterTypeConfig:
-        D = RaftPayload,
-        R = RaftResponse,
-        Node = openraft::BasicNode,
-);
-
-pub type ClusterLogId = LogIdOf<ClusterTypeConfig>;
-#[cfg(test)]
-pub type ClusterLeaderId = LeaderIdOf<ClusterTypeConfig>;
-pub type ClusterVote = VoteOf<ClusterTypeConfig>;
-pub type ClusterEntry = EntryOf<ClusterTypeConfig>;
-pub type ClusterMembership = StoredMembershipOf<ClusterTypeConfig>;
-pub type ClusterSnapshotMeta = SnapshotMetaOf<ClusterTypeConfig>;
-pub type ClusterSnapshot = SnapshotOf<ClusterTypeConfig, StagedSnapshot>;
-
-/// 可序列化的 `AppendEntries` 响应线格式 (保留冲突提示).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AppendReply {
-    Accepted(Option<ClusterLogId>),
-    Conflict {
-        log_id: ClusterLogId,
-        hint: Option<Vec<ClusterLogId>>,
-    },
-    HigherVote(ClusterVote),
+/// 共识日志与持久化屏障精简观测快照 (保留 `INFO aidb` / `/metrics` 兼容字段名).
+#[derive(Debug, Clone, Default)]
+pub struct RaftLogMetrics {
+    pub storage: aidb::StorageMetrics,
+    pub block_cache_usage_bytes: usize,
+    pub write_buffer_manager_used_bytes: usize,
+    pub wal_written_bytes: u64,
+    pub write_stall_count: u64,
+    pub group_cache_entries: usize,
+    pub group_cache_bytes: usize,
+    pub barrier_flush_batches: u64,
+    pub barrier_flush_failures: u64,
+    pub barrier_pending_purges: usize,
+    pub barrier_max_applied_durable_lag: u64,
+    pub raft_sync_log: bool,
+    pub raft_log_async_sync_interval_ms: u64,
+    pub meta_forced_syncs: u64,
+    pub unsynced_append_batches: u64,
+    pub async_sync_count: u64,
+    pub async_sync_failures: u64,
 }
 
-impl From<AppendResult<ClusterTypeConfig>> for AppendReply {
-    fn from(result: AppendResult<ClusterTypeConfig>) -> Self {
-        match result {
-            Ok(log_id) => Self::Accepted(log_id),
-            Err(AppendError::Conflict { log_id, hint }) => Self::Conflict {
-                log_id,
-                hint: hint.map(|h| h.log_ids),
-            },
-            Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote),
+/// 单节点 MultiRaft 与 `NodeSharedWal` 精简只读摘要.
+#[derive(Debug, Clone, Default)]
+pub struct ClusterInfoSummary {
+    pub node_id: u64,
+    pub route_version: u64,
+    pub meta_raft_role: &'static str,
+    pub groups_total: usize,
+    pub leader_groups: usize,
+    pub follower_groups: usize,
+    pub migration_active: bool,
+    pub pending_membership_changes: usize,
+    pub witness_groups: usize,
+    pub batcher_flushes: u64,
+    pub batcher_entries: u64,
+    pub raft_log: RaftLogMetrics,
+}
+
+/// 持久化屏障使用的轻量日志位点 (`term`, `node_id`, `index`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BarrierLogId {
+    pub(crate) term: u64,
+    pub(crate) node_id: NodeId,
+    pub(crate) index: u64,
+}
+
+impl BarrierLogId {
+    pub(crate) const fn new(term: u64, node_id: NodeId, index: u64) -> Self {
+        Self {
+            term,
+            node_id,
+            index,
         }
     }
-}
 
-impl From<AppendReply> for AppendResult<ClusterTypeConfig> {
-    fn from(reply: AppendReply) -> Self {
-        match reply {
-            AppendReply::Accepted(log_id) => Ok(log_id),
-            AppendReply::Conflict { log_id, hint } => Err(AppendError::Conflict {
-                log_id,
-                hint: hint.map(ConflictHint::new),
-            }),
-            AppendReply::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
-        }
+    #[inline]
+    pub(crate) const fn index(&self) -> u64 {
+        self.index
     }
 }
 

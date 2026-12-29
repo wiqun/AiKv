@@ -7,7 +7,7 @@ fn echo_handler() -> RpcDispatchFn {
                 RpcRequest::PubSubBroadcast { payload, .. } => {
                     RpcResponse::Err(format!("echo:{}", payload.len()))
                 }
-                RpcRequest::InstallFullSnapshot { data, .. } => {
+                RpcRequest::SnapshotChunk { data, .. } => {
                     let tag = format!("{:08x}:", data.len());
                     let mut msg = String::with_capacity(data.len() + tag.len());
                     msg.push_str(&tag);
@@ -47,11 +47,12 @@ async fn clu_rpc_01_concurrent_large_and_small_frames_no_framing_corruption() {
                 } else {
                     128
                 };
-                let req = RpcRequest::InstallFullSnapshot {
-                    group_id: 1,
-                    vote: ClusterVote::new(1, 1),
-                    meta: ClusterSnapshotMeta::default(),
+                let req = RpcRequest::SnapshotChunk {
+                    transfer_id: 1,
+                    file_name: "f".into(),
+                    offset: 0,
                     data: vec![0xab; size],
+                    crc32c: 0,
                 };
                 let resp = p
                     .call(1, ChannelKind::Replication, &req)
