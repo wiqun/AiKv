@@ -271,3 +271,20 @@ async fn clu_rpc_03_pipelined_burst_concurrent_out_of_order_responses() {
     pool.shutdown();
     server.shutdown().await;
 }
+
+#[test]
+fn rpc_t42_bounded_oneway_drops_without_blocking_when_full() {
+    let (tx, _rx) = mpsc::channel(4);
+    let (oneway_tx, _oneway_rx) = mpsc::channel(2);
+    let ch = PeerChannel {
+        tx,
+        oneway_tx,
+        oneway_dropped: AtomicU64::new(0),
+    };
+    assert_eq!(ch.send_oneway_encoded(vec![1]), Ok(true));
+    assert_eq!(ch.send_oneway_encoded(vec![2]), Ok(true));
+    assert_eq!(ch.send_oneway_encoded(vec![3]), Ok(false));
+    assert_eq!(ch.oneway_dropped(), 1);
+    drop(_oneway_rx);
+    assert!(ch.send_oneway_encoded(vec![4]).is_err());
+}

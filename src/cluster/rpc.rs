@@ -7,16 +7,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+
+#[path = "rpc_wire.rs"]
+mod wire;
+use wire::{
+    FrameReader, MAX_WRITE_BATCH_BYTES, RPC_IO_BUF_BYTES, append_frame, maybe_shrink_write_buf,
+    write_single_oneway_vectored,
+};
 
 use crate::cluster::raft_core::RaftWireMsg;
 use crate::cluster::route::{MetaCommand, RouteSnapshot, RouteStore};
@@ -24,10 +31,7 @@ use crate::cluster::snapshot_transfer::SnapshotTransferHeader;
 use crate::cluster::types::{GroupId, NodeEndpoint, NodeId, StagedMigrationManifest, decode_bin};
 use crate::common::{Error, Result};
 
-const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const RPC_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_WRITE_BATCH_FRAMES: usize = 64;
-const MAX_WRITE_BATCH_BYTES: usize = 256 * 1024;
 const MAX_INFLIGHT_RPC_PER_CONN: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,8 +156,11 @@ struct PeerCmd {
 
 pub(crate) struct PeerChannel {
     tx: mpsc::Sender<PeerCmd>,
-    oneway_tx: mpsc::UnboundedSender<Vec<u8>>,
+    oneway_tx: mpsc::Sender<Vec<u8>>,
+    oneway_dropped: AtomicU64,
 }
+
+const ONEWAY_CHANNEL_CAP: usize = 4096;
 
 impl PeerChannel {
     #[inline]
@@ -161,9 +168,26 @@ impl PeerChannel {
         self.tx.is_closed() || self.oneway_tx.is_closed()
     }
 
+    /// 有界非阻塞投递: 满队 (`Full`) 丢弃交由 Raft 重传并计数 (防慢节点 OOM/锁抖动);
+    /// 仅通道关闭 (`Closed`) 返回 `Err(payload)` 触发上层重连.
     #[inline]
-    pub(crate) fn send_oneway_encoded(&self, payload: Vec<u8>) -> std::result::Result<(), Vec<u8>> {
-        self.oneway_tx.send(payload).map_err(|e| e.0)
+    pub(crate) fn send_oneway_encoded(
+        &self,
+        payload: Vec<u8>,
+    ) -> std::result::Result<bool, Vec<u8>> {
+        match self.oneway_tx.try_send(payload) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.oneway_dropped.fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(mpsc::error::TrySendError::Closed(p)) => Err(p),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn oneway_dropped(&self) -> u64 {
+        self.oneway_dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -320,8 +344,12 @@ impl RpcClientPool {
             return Arc::clone(ch);
         }
         let (tx, rx) = mpsc::channel(4096);
-        let (oneway_tx, oneway_rx) = mpsc::unbounded_channel();
-        let ch = Arc::new(PeerChannel { tx, oneway_tx });
+        let (oneway_tx, oneway_rx) = mpsc::channel(ONEWAY_CHANNEL_CAP);
+        let ch = Arc::new(PeerChannel {
+            tx,
+            oneway_tx,
+            oneway_dropped: AtomicU64::new(0),
+        });
         guard.insert((target, kind), Arc::clone(&ch));
         let resolver = self.resolver.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -404,7 +432,7 @@ async fn reader_loop(
 fn drain_peer_cmds(
     first: PeerCmd,
     rx: &mut mpsc::Receiver<PeerCmd>,
-    oneway_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    oneway_rx: &mut mpsc::Receiver<Vec<u8>>,
     out: &mut Vec<PeerCmd>,
 ) {
     out.clear();
@@ -437,6 +465,16 @@ async fn write_batch_on_conn(
     next_id: &AtomicU64,
     pending: &PendingMap,
 ) -> bool {
+    if batch_cmds.len() == 1 && batch_cmds[0].tx.is_none() {
+        let payload = batch_cmds.drain(..).next().map(|c| c.payload);
+        if let Some(p) = payload
+            && let Err(err) = write_single_oneway_vectored(&mut conn.writer, &p).await
+        {
+            fail_all_pending(pending, &format!("RPC write failed: {err}"));
+            return false;
+        }
+        return true;
+    }
     write_buf.clear();
     if batch_cmds.iter().any(|c| c.tx.is_some()) {
         let mut guard = pending.lock();
@@ -469,7 +507,7 @@ async fn peer_io_loop(
     resolver: PeerResolver,
     connect_timeout: Duration,
     mut rx: mpsc::Receiver<PeerCmd>,
-    mut oneway_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut oneway_rx: mpsc::Receiver<Vec<u8>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     let next_id = AtomicU64::new(1);
@@ -543,7 +581,7 @@ async fn open_peer_conn(
     pending: &PendingMap,
     cmd: PeerCmd,
     rx: &mut mpsc::Receiver<PeerCmd>,
-    oneway_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    oneway_rx: &mut mpsc::Receiver<Vec<u8>>,
     batch_cmds: &mut Vec<PeerCmd>,
     write_buf: &mut BytesMut,
     next_id: &AtomicU64,
@@ -717,80 +755,8 @@ async fn serve_rpc_conn(
     let _ = writer_task.await;
 }
 
-fn append_frame(buf: &mut BytesMut, req_id: u64, body: &[u8]) {
-    buf.reserve(12 + body.len());
-    buf.put_u32(body.len() as u32);
-    buf.put_u64(req_id);
-    buf.put_slice(body);
-}
-
-fn maybe_shrink_write_buf(buf: &mut BytesMut) {
-    if buf.capacity() > MAX_WRITE_BATCH_BYTES * 2 {
-        *buf = BytesMut::with_capacity(RPC_IO_BUF_BYTES);
-    }
-}
-
-struct FrameReader {
-    buf: BytesMut,
-}
-
-impl FrameReader {
-    fn new() -> Self {
-        Self {
-            buf: BytesMut::with_capacity(RPC_IO_BUF_BYTES),
-        }
-    }
-
-    async fn read_frame<R: AsyncReadExt + Unpin>(
-        &mut self,
-        reader: &mut R,
-    ) -> Result<(u64, Bytes)> {
-        loop {
-            if self.buf.len() >= 12 {
-                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                    as usize;
-                if len > MAX_RPC_FRAME_BYTES {
-                    return Err(Error::Protocol("RPC frame exceeds max size".into()));
-                }
-                let total = 12usize
-                    .checked_add(len)
-                    .ok_or_else(|| Error::Protocol("RPC frame size overflow".into()))?;
-                if self.buf.len() >= total {
-                    let req_id = u64::from_be_bytes([
-                        self.buf[4],
-                        self.buf[5],
-                        self.buf[6],
-                        self.buf[7],
-                        self.buf[8],
-                        self.buf[9],
-                        self.buf[10],
-                        self.buf[11],
-                    ]);
-                    self.buf.advance(12);
-                    let body = self.buf.split_to(len).freeze();
-                    return Ok((req_id, body));
-                }
-                let missing = total - self.buf.len();
-                let spare = self.buf.capacity().saturating_sub(self.buf.len());
-                if spare < missing {
-                    self.buf.reserve(missing);
-                }
-            } else {
-                let spare = self.buf.capacity().saturating_sub(self.buf.len());
-                if spare < 4096 {
-                    self.buf.reserve(RPC_IO_BUF_BYTES);
-                }
-            }
-            if reader.read_buf(&mut self.buf).await? == 0 {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "RPC connection closed",
-                )));
-            }
-        }
-    }
-}
-
+#[cfg(test)]
+use wire::MAX_RPC_FRAME_BYTES;
 #[cfg(test)]
 #[path = "rpc_tests.rs"]
 mod tests;

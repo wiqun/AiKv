@@ -484,31 +484,53 @@ impl DriverRunner {
             }
         }
 
-        // Step 4: 应用已提交条目至 MetaState / DataDB (Witness 跳过业务 CF) 并立即唤醒客户端 waiters.
+        // Step 4: 跨组收集已提交 DataGroup 写入至单个节点级 WriteBatch (T41: 1 次 AiDb::write 提交),
+        // 严格在写批提交完成后再推进 on_applied 并唤醒客户端 waiters.
         let mut follow_outbound = Vec::new();
         let mut snap_jobs: Vec<(GroupId, Vec<NodeId>)> = Vec::new();
-        for gid in dirty_groups {
+        let mut shared_wb = aidb::WriteBatch::with_capacity(256);
+        let mut shared_inv = Vec::new();
+        let mut shared_wrote = false;
+        let mut deferred = Vec::with_capacity(dirty_groups.len());
+        for &gid in &dirty_groups {
             let Some(rb) = readys.get_mut(&gid) else {
                 continue;
             };
             let committed = std::mem::take(&mut rb.committed_entries);
-            let mut ready_reads = std::mem::take(&mut rb.ready_reads);
+            let ready_reads = std::mem::take(&mut rb.ready_reads);
             let snap_targets = std::mem::take(&mut rb.need_send_snapshot_to);
             if !snap_targets.is_empty() {
                 snap_jobs.push((gid, snap_targets));
             }
             if !committed.is_empty() {
-                self.apply_committed_batch(gid, committed, &mut ready_reads);
-            }
-            if let Some(mg) = self.groups.get_mut(&gid) {
+                if let Some(d) = self.stage_committed_batch(
+                    gid,
+                    committed,
+                    ready_reads,
+                    &mut shared_wb,
+                    &mut shared_inv,
+                    &mut shared_wrote,
+                ) {
+                    deferred.push(d);
+                }
+            } else if let Some(mg) = self.groups.get_mut(&gid) {
                 for ctx in ready_reads {
                     if let Some(tx) = mg.pending_reads.remove(&ctx) {
                         let _ = tx.send(Ok(()));
                     }
                 }
-                if !rb.outbound_msgs.is_empty() {
-                    follow_outbound.append(&mut rb.outbound_msgs);
-                }
+            }
+        }
+        if !deferred.is_empty() {
+            self.finalize_deferred_applies(shared_wb, &shared_inv, shared_wrote, deferred);
+        }
+        for gid in dirty_groups {
+            if let Some(rb) = readys.get_mut(&gid)
+                && !rb.outbound_msgs.is_empty()
+            {
+                follow_outbound.append(&mut rb.outbound_msgs);
+            }
+            if let Some(mg) = self.groups.get_mut(&gid) {
                 // 切主/降级为 Follower 时立即退回未提交的写/读等待者, 严禁客户端请求挂死等待下一次当选.
                 if mg.core.role() != crate::cluster::raft_core::CoreRole::Leader {
                     let lid = mg.core.current_leader();
@@ -539,261 +561,178 @@ impl DriverRunner {
         }
     }
 
-    fn apply_committed_batch(
+    fn stage_committed_batch(
         &mut self,
         gid: GroupId,
         entries: Vec<WalEntry>,
-        ready_reads: &mut Vec<u64>,
-    ) {
+        ready_reads: Vec<u64>,
+        shared_wb: &mut aidb::WriteBatch,
+        shared_inv: &mut Vec<crate::storage::CacheInvalidation>,
+        shared_wrote: &mut bool,
+    ) -> Option<ops::DeferredApply> {
         let mut heavy_to_spawn: Option<(WalEntry, bool)> = None;
-        let mut should_auto_snap = false;
-        {
-            let Some(mg) = self.groups.get_mut(&gid) else {
-                return;
-            };
-            if mg.heavy_op_inflight {
-                mg.pending_apply_queue.extend(entries);
-                return;
-            }
-            let mut last_idx = mg.core.applied_index();
-            let mut last_term = mg.core.applied_term();
-            let mut meta_ver = 0u64;
-            let mut wb = aidb::WriteBatch::with_capacity(256);
-            let mut cache_inv = Vec::new();
-            let cache_enabled = self.data_db.hot_cache_enabled();
-            let mut wrote_data = false;
-            let mut conf_changed = false;
-            let route_snap = self.route_store.load();
-            let is_witness = gid != META_GROUP_ID
-                && route_snap
-                    .groups
-                    .get(&gid)
-                    .is_some_and(|g| g.is_witness(self.node_id));
+        let mg = self.groups.get_mut(&gid)?;
+        if mg.heavy_op_inflight {
+            mg.pending_apply_queue.extend(entries);
+            return None;
+        }
+        let mut last_idx = mg.core.applied_index();
+        let mut last_term = mg.core.applied_term();
+        let mut meta_ver = 0u64;
+        let cache_enabled = self.data_db.hot_cache_enabled();
+        let mut wrote_data = false;
+        let mut conf_changed = false;
+        let route_snap = self.route_store.load();
+        let is_witness = gid != META_GROUP_ID
+            && route_snap
+                .groups
+                .get(&gid)
+                .is_some_and(|g| g.is_witness(self.node_id));
 
-            let mut iter = entries.into_iter();
-            while let Some(e) = iter.next() {
-                if e.kind == WalRecordKind::EntrySlotControl && gid != META_GROUP_ID {
-                    mg.heavy_op_inflight = true;
-                    mg.lease_until_ns
-                        .store(0, std::sync::atomic::Ordering::Release);
-                    mg.pending_apply_queue.extend(iter);
-                    heavy_to_spawn = Some((e, is_witness));
-                    break;
-                }
-                last_idx = e.index;
-                last_term = e.term;
-                match e.kind {
-                    WalRecordKind::EntryBlank => {}
-                    WalRecordKind::EntryConfChange => {
-                        if let Ok(cc) = postcard::from_bytes::<ConfChangeCmd>(&e.payload) {
-                            let mut voters = mg.core.voters().clone();
-                            let mut learners = mg.core.learners().clone();
-                            match cc {
-                                ConfChangeCmd::SetMembership {
-                                    voters: v,
-                                    learners: l,
-                                } => {
-                                    voters = v;
-                                    learners = l;
-                                }
-                                ConfChangeCmd::AddLearner { node_id } => {
-                                    if !voters.contains(&node_id) {
-                                        learners.insert(node_id);
-                                    }
-                                }
-                                ConfChangeCmd::AddVoter { node_id } => {
-                                    learners.remove(&node_id);
-                                    voters.insert(node_id);
-                                }
-                                ConfChangeCmd::RemoveVoter { node_id } => {
-                                    voters.remove(&node_id);
-                                }
-                                ConfChangeCmd::RemoveNode { node_id } => {
-                                    voters.remove(&node_id);
-                                    learners.remove(&node_id);
+        let mut iter = entries.into_iter();
+        while let Some(e) = iter.next() {
+            if e.kind == WalRecordKind::EntrySlotControl && gid != META_GROUP_ID {
+                mg.heavy_op_inflight = true;
+                mg.lease_until_ns
+                    .store(0, std::sync::atomic::Ordering::Release);
+                mg.pending_apply_queue.extend(iter);
+                heavy_to_spawn = Some((e, is_witness));
+                break;
+            }
+            last_idx = e.index;
+            last_term = e.term;
+            match e.kind {
+                WalRecordKind::EntryBlank => {}
+                WalRecordKind::EntryConfChange => {
+                    if let Ok(cc) = postcard::from_bytes::<ConfChangeCmd>(&e.payload) {
+                        let mut voters = mg.core.voters().clone();
+                        let mut learners = mg.core.learners().clone();
+                        match cc {
+                            ConfChangeCmd::SetMembership {
+                                voters: v,
+                                learners: l,
+                            } => {
+                                voters = v;
+                                learners = l;
+                            }
+                            ConfChangeCmd::AddLearner { node_id } => {
+                                if !voters.contains(&node_id) {
+                                    learners.insert(node_id);
                                 }
                             }
-                            mg.core.set_membership(voters, learners);
-                            conf_changed = true;
-                        }
-                    }
-                    WalRecordKind::EntryNormal => {
-                        if gid == META_GROUP_ID {
-                            if let Ok(RaftPayload::Meta(cmd)) =
-                                decode_bin::<RaftPayload>(&e.payload)
-                                && let Some(ms) = mg.meta_snapshot.as_mut()
-                            {
-                                apply_meta_command(ms, &cmd);
-                                meta_ver = ms.version;
+                            ConfChangeCmd::AddVoter { node_id } => {
+                                learners.remove(&node_id);
+                                voters.insert(node_id);
                             }
-                        } else if !is_witness {
-                            let _ = StorageBatch::visit_encoded_bytes(&e.payload, |op| {
-                                if !self.slot_fence.should_apply_slot(gid, op.single_slot()) {
-                                    return;
-                                }
-                                if cache_enabled {
-                                    match &op {
-                                        crate::storage::EncodedStorageOp::Put {
-                                            cf, key, ..
-                                        }
-                                        | crate::storage::EncodedStorageOp::Delete { cf, key } => {
-                                            cache_inv.push(crate::storage::CacheInvalidation::Key(
-                                                *cf,
-                                                key.clone(),
-                                            ));
-                                        }
-                                        crate::storage::EncodedStorageOp::DeleteRange {
-                                            cf,
-                                            ..
-                                        } => {
-                                            cache_inv.push(
-                                                crate::storage::CacheInvalidation::ClearCf(*cf),
-                                            );
-                                        }
+                            ConfChangeCmd::RemoveVoter { node_id } => {
+                                voters.remove(&node_id);
+                            }
+                            ConfChangeCmd::RemoveNode { node_id } => {
+                                voters.remove(&node_id);
+                                learners.remove(&node_id);
+                            }
+                        }
+                        mg.core.set_membership(voters, learners);
+                        conf_changed = true;
+                    }
+                }
+                WalRecordKind::EntryNormal => {
+                    if gid == META_GROUP_ID {
+                        if let Ok(RaftPayload::Meta(cmd)) = decode_bin::<RaftPayload>(&e.payload)
+                            && let Some(ms) = mg.meta_snapshot.as_mut()
+                        {
+                            apply_meta_command(ms, &cmd);
+                            meta_ver = ms.version;
+                        }
+                    } else if !is_witness {
+                        let _ = StorageBatch::visit_encoded_bytes(&e.payload, |op| {
+                            if !self.slot_fence.should_apply_slot(gid, op.single_slot()) {
+                                return;
+                            }
+                            if cache_enabled {
+                                match &op {
+                                    crate::storage::EncodedStorageOp::Put { cf, key, .. }
+                                    | crate::storage::EncodedStorageOp::Delete { cf, key } => {
+                                        shared_inv.push(crate::storage::CacheInvalidation::Key(
+                                            *cf,
+                                            key.clone(),
+                                        ));
+                                    }
+                                    crate::storage::EncodedStorageOp::DeleteRange {
+                                        cf, ..
+                                    } => {
+                                        shared_inv
+                                            .push(crate::storage::CacheInvalidation::ClearCf(*cf));
                                     }
                                 }
-                                self.data_db.push_encoded_op(&mut wb, op);
-                                wrote_data = true;
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if gid == META_GROUP_ID {
-                if let Some(ms) = mg.meta_snapshot.as_ref() {
-                    let st = ReadyMetaState {
-                        last_applied_index: last_idx,
-                        last_applied_term: last_term,
-                        voters: mg.core.voters().clone(),
-                        learners: mg.core.learners().clone(),
-                        snapshot: ms.clone(),
-                    };
-                    if let Ok(raw) = encode_bin(&st) {
-                        let mut mb = StorageBatch::new();
-                        mb.push(StorageOp::Put {
-                            cf: CfKind::RaftMeta,
-                            key: META_SM_KEY.to_vec(),
-                            value: raw,
+                            }
+                            self.data_db.push_encoded_op(shared_wb, op);
+                            wrote_data = true;
                         });
-                        let _ = self.data_db.apply_batch(&mb, true);
-                        if self.data_db.wal_disabled() {
-                            let _ = self.data_db.flush_raft_meta_cf();
-                        }
-                    }
-                    meta_ver = ms.version;
-                    self.slot_fence.sync_from_route(ms);
-                    self.route_store.publish(ms.clone());
-                }
-            } else {
-                let barrier_enabled = self.barrier.as_ref().is_some_and(|b| b.is_enabled());
-                // T33: 无 WAL 模式下仅在 ConfChange 时落 ReadyDataMeta, 消除每笔 SET 的 BTreeSet clone 与 RaftMetaCF 写.
-                if (!barrier_enabled || conf_changed)
-                    && (wrote_data || last_idx > mg.core.applied_index() || conf_changed)
-                {
-                    let st = ReadyDataMeta {
-                        last_applied_index: last_idx,
-                        last_applied_term: last_term,
-                        voters: mg.core.voters().clone(),
-                        learners: mg.core.learners().clone(),
-                    };
-                    if let Ok(raw) = encode_bin(&st) {
-                        wb.put_cf(
-                            self.data_db.cf_handle(CfKind::RaftMeta),
-                            &ready_data_meta_key(gid),
-                            &raw,
-                        );
-                        wrote_data = true;
                     }
                 }
-                if wrote_data {
-                    let _ = self
-                        .data_db
-                        .write_raw_batch_with_invalidation(wb, false, &cache_inv);
+                _ => {}
+            }
+        }
+
+        if gid == META_GROUP_ID {
+            if let Some(ms) = mg.meta_snapshot.as_ref() {
+                let st = ReadyMetaState {
+                    last_applied_index: last_idx,
+                    last_applied_term: last_term,
+                    voters: mg.core.voters().clone(),
+                    learners: mg.core.learners().clone(),
+                    snapshot: ms.clone(),
+                };
+                if let Ok(raw) = encode_bin(&st) {
+                    let mut mb = StorageBatch::new();
+                    mb.push(StorageOp::Put {
+                        cf: CfKind::RaftMeta,
+                        key: META_SM_KEY.to_vec(),
+                        value: raw,
+                    });
+                    let _ = self.data_db.apply_batch(&mb, true);
+                    if self.data_db.wal_disabled() {
+                        let _ = self.data_db.flush_raft_meta_cf();
+                    }
                 }
-                if let Some(barrier) = &self.barrier
-                    && barrier.is_enabled()
-                {
-                    let applied_id = crate::cluster::types::BarrierLogId::new(
-                        last_term,
-                        mg.core.current_leader().unwrap_or(self.node_id),
-                        last_idx,
+                meta_ver = ms.version;
+                self.slot_fence.sync_from_route(ms);
+                self.route_store.publish(ms.clone());
+            }
+        } else {
+            let barrier_enabled = self.barrier.as_ref().is_some_and(|b| b.is_enabled());
+            if (!barrier_enabled || conf_changed)
+                && (wrote_data || last_idx > mg.core.applied_index() || conf_changed)
+            {
+                let st = ReadyDataMeta {
+                    last_applied_index: last_idx,
+                    last_applied_term: last_term,
+                    voters: mg.core.voters().clone(),
+                    learners: mg.core.learners().clone(),
+                };
+                if let Ok(raw) = encode_bin(&st) {
+                    shared_wb.put_cf(
+                        self.data_db.cf_handle(CfKind::RaftMeta),
+                        &ready_data_meta_key(gid),
+                        &raw,
                     );
-                    barrier.note_group_applied(gid, Some(applied_id));
+                    wrote_data = true;
                 }
             }
-
-            let mut post_rb = ReadyBatch::default();
-            mg.core.on_applied(last_idx, last_term, &mut post_rb);
-            ready_reads.extend(post_rb.ready_reads);
-
-            // 定期裁剪已应用旧日志 (绝不越过活跃从节点复制水位), 超出 snapshot_logs_threshold 时触发快照.
-            if gid != META_GROUP_ID {
-                let min_peer = mg.core.min_peer_match_index();
-                let gap = last_idx.saturating_sub(mg.core.purged_index());
-                if gap >= self.snapshot_logs_threshold && !mg.snapshot_build_inflight {
-                    should_auto_snap = true;
-                } else if let Some(m) = min_peer {
-                    if gap >= 4096 {
-                        let new_purge = last_idx.saturating_sub(512).min(m);
-                        if new_purge > mg.core.purged_index() {
-                            let purge_term = mg.core.term_of_mem(new_purge).unwrap_or(last_term);
-                            mg.core.on_purged(new_purge, purge_term);
-                            let _ = self.wal.purge_group_with_barrier(
-                                gid,
-                                new_purge,
-                                purge_term,
-                                self.node_id,
-                            );
-                        }
-                    }
-                } else if gap >= 16_384 {
-                    let new_purge = last_idx.saturating_sub(4096);
-                    if new_purge > mg.core.purged_index() {
-                        let purge_term = mg.core.term_of_mem(new_purge).unwrap_or(last_term);
-                        mg.core.on_purged(new_purge, purge_term);
-                        let _ = self.wal.purge_group_with_barrier(
-                            gid,
-                            new_purge,
-                            purge_term,
-                            self.node_id,
-                        );
-                    }
-                }
+            if wrote_data {
+                *shared_wrote = true;
             }
-
-            // 唤醒所有 <= last_idx 的写入与成员变更等待者.
-            let mut rem_writes = Vec::new();
-            for (idx, tx) in mg.pending_writes.drain(..) {
-                if idx <= last_idx {
-                    let resp = if gid == META_GROUP_ID {
-                        RaftResponse::TopologyVersion(meta_ver)
-                    } else {
-                        RaftResponse::Ok
-                    };
-                    let _ = tx.send(Ok(resp));
-                } else {
-                    rem_writes.push((idx, tx));
-                }
-            }
-            mg.pending_writes = rem_writes;
-
-            let mut rem_conf = Vec::new();
-            for (idx, tx) in mg.pending_conf.drain(..) {
-                if idx <= last_idx {
-                    let _ = tx.send(Ok(()));
-                } else {
-                    rem_conf.push((idx, tx));
-                }
-            }
-            mg.pending_conf = rem_conf;
         }
-        if let Some((heavy_entry, is_wit)) = heavy_to_spawn {
-            self.spawn_heavy_slot_op(gid, heavy_entry, is_wit);
-        }
-        if should_auto_snap {
-            self.handle_trigger_snapshot(gid, None);
-        }
+
+        Some(ops::DeferredApply {
+            gid,
+            last_idx,
+            last_term,
+            meta_ver,
+            ready_reads,
+            heavy_to_spawn,
+            should_auto_snap: false,
+        })
     }
 }

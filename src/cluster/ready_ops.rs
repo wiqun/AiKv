@@ -22,7 +22,101 @@ use crate::storage::{CacheInvalidation, unload_slot_ranges_ssts};
 
 const SNAPSHOT_TAIL_LOGS_TO_KEEP: u64 = 64;
 
+pub(super) struct DeferredApply {
+    pub(super) gid: GroupId,
+    pub(super) last_idx: u64,
+    pub(super) last_term: u64,
+    pub(super) meta_ver: u64,
+    pub(super) ready_reads: Vec<u64>,
+    pub(super) heavy_to_spawn: Option<(WalEntry, bool)>,
+    pub(super) should_auto_snap: bool,
+}
+
 impl DriverRunner {
+    pub(super) fn finalize_deferred_applies(
+        &mut self,
+        shared_wb: aidb::WriteBatch,
+        shared_inv: &[CacheInvalidation],
+        shared_wrote: bool,
+        deferred: Vec<DeferredApply>,
+    ) {
+        if shared_wrote {
+            let _ = self
+                .data_db
+                .write_raw_batch_with_invalidation(shared_wb, false, shared_inv);
+        }
+        let barrier_enabled = self.barrier.as_ref().is_some_and(|b| b.is_enabled());
+        for mut item in deferred {
+            let gid = item.gid;
+            if let Some(mg) = self.groups.get_mut(&gid) {
+                if gid != META_GROUP_ID
+                    && barrier_enabled
+                    && let Some(barrier) = &self.barrier
+                {
+                    let applied_id = crate::cluster::types::BarrierLogId::new(
+                        item.last_term,
+                        mg.core.current_leader().unwrap_or(self.node_id),
+                        item.last_idx,
+                    );
+                    barrier.note_group_applied(gid, Some(applied_id));
+                }
+                let post_reads = Self::mark_group_applied_and_wake(
+                    mg,
+                    item.last_idx,
+                    item.last_term,
+                    item.meta_ver,
+                );
+                item.ready_reads.extend(post_reads);
+                for ctx in item.ready_reads {
+                    if let Some(tx) = mg.pending_reads.remove(&ctx) {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                if gid != META_GROUP_ID {
+                    let min_peer = mg.core.min_peer_match_index();
+                    let gap = item.last_idx.saturating_sub(mg.core.purged_index());
+                    if gap >= self.snapshot_logs_threshold && !mg.snapshot_build_inflight {
+                        item.should_auto_snap = true;
+                    } else if let Some(m) = min_peer {
+                        if gap >= 4096 {
+                            let new_purge = item.last_idx.saturating_sub(512).min(m);
+                            if new_purge > mg.core.purged_index() {
+                                let purge_term =
+                                    mg.core.term_of_mem(new_purge).unwrap_or(item.last_term);
+                                mg.core.on_purged(new_purge, purge_term);
+                                let _ = self.wal.purge_group_with_barrier(
+                                    gid,
+                                    new_purge,
+                                    purge_term,
+                                    self.node_id,
+                                );
+                            }
+                        }
+                    } else if gap >= 16_384 {
+                        let new_purge = item.last_idx.saturating_sub(4096);
+                        if new_purge > mg.core.purged_index() {
+                            let purge_term =
+                                mg.core.term_of_mem(new_purge).unwrap_or(item.last_term);
+                            mg.core.on_purged(new_purge, purge_term);
+                            let _ = self.wal.purge_group_with_barrier(
+                                gid,
+                                new_purge,
+                                purge_term,
+                                self.node_id,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some((heavy_entry, is_wit)) = item.heavy_to_spawn {
+                self.spawn_heavy_slot_op(gid, heavy_entry, is_wit);
+            }
+            if item.should_auto_snap {
+                self.handle_trigger_snapshot(gid, None);
+            }
+        }
+    }
+
     /// 异步执行 `InstallSlotRange` 或 `PurgeMigratedSlot`, 完成后回投 `DriverCmd::HeavyApplyDone`.
     pub(super) fn spawn_heavy_slot_op(&self, group_id: GroupId, entry: WalEntry, is_witness: bool) {
         let queue = Arc::clone(&self.queue);
@@ -133,7 +227,19 @@ impl DriverRunner {
             mg.pending_apply_queue.drain(..).collect::<Vec<_>>()
         };
         if !queued.is_empty() {
-            self.apply_committed_batch(group_id, queued, &mut ready_reads);
+            let mut shared_wb = aidb::WriteBatch::with_capacity(64);
+            let mut shared_inv = Vec::new();
+            let mut shared_wrote = false;
+            if let Some(d) = self.stage_committed_batch(
+                group_id,
+                queued,
+                std::mem::take(&mut ready_reads),
+                &mut shared_wb,
+                &mut shared_inv,
+                &mut shared_wrote,
+            ) {
+                self.finalize_deferred_applies(shared_wb, &shared_inv, shared_wrote, vec![d]);
+            }
         }
         if let Some(mg) = self.groups.get_mut(&group_id) {
             for ctx in ready_reads {

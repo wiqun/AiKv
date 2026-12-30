@@ -59,20 +59,23 @@ impl ReadyNetDispatcher {
             && !ch.is_closed()
         {
             match ch.send_oneway_encoded(payload) {
-                Ok(()) => return true,
+                Ok(sent) => return sent,
                 Err(returned) => payload = returned,
             }
         }
         let ch =
             self.rpc_pool
                 .get_oneway_channel(peer, ChannelKind::Replication, &self.runtime_handle);
-        let ok = ch.send_oneway_encoded(payload).is_ok();
-        if ok {
-            self.peer_cache.insert(peer, ch);
-        } else {
-            self.peer_cache.remove(&peer);
+        match ch.send_oneway_encoded(payload) {
+            Ok(sent) => {
+                self.peer_cache.insert(peer, ch);
+                sent
+            }
+            Err(_) => {
+                self.peer_cache.remove(&peer);
+                false
+            }
         }
-        ok
     }
 
     /// 非阻塞按 peer 直推单帧 `MultiRaftBatch` 至 `peer_io_loop` `oneway_tx` (零 `conns.lock()`).

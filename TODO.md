@@ -12,10 +12,90 @@
 - **Lua 集群声明式 KEYS 与跨连接合批 (T18/T19/T20)**: 已实现 `ScriptConfig::key_validation` (`allow`/`warn`/`reject`, 默认 `warn` 灰度) sticky fatal 校验, `ClusterScriptCoalescer` 按 `DataGroup` 跨连接合批与单机/集群统一 `KeyLock` 域 (`ADR-0025`). 116 3 节点 RF3 热点声明 key RMW: `raft_sync_log=true` 下 c=1 `486.6 ops/s`, c=32 `6775.1 ops/s` (P99 `7.87ms`), c=128 `17123.3 ops/s` (`26.8x`, P99 `17.92ms`); `raft_sync_log=false` 下 c=1 `706.7`, c=32 `10050.3`, c=128 `23134.7 ops/s` (P99 `20.0ms`), 0 协议错误; `reject` 下 16000 次未声明派生 key 100% 显式报错且 0 写入.
 - **热缓存, 分层压缩与 I/O 适配 (T4/T6/T11)**: `HotKeyCache` (`ADR-0020`, 默认关闭, 内部模板按 `64 MiB` 启用, 单机读 `1.32-1.37x`, 集群读 `1.16x`); `DataDB` 分层压缩 `L0-L1 None / L2..L(max-1) Lz4 / Lmax bottommost` (`ADR-0023`, 默认保持 `Lz4`, `Zstd` opt-in 压实 `-30.5%` 但冷 L6 读回退) 及上游 `AiDb` Zstd 编解码上下文复用 (`4c435fe`); 外置 `aidb-io` (`DirectIoFs`/`IoUringFs`) cgroup 内存 `-73%` 但小工作集读回退, 默认保持 `PosixFs`.
 - **低延迟与降本架构实践 (ADR-0026 / T22-T24)**: 已完成 `MetaRaft` 强刷隔离 + 定时 `sync_wal` (`T22`, 116 实测 `lsm_sync_false`: `SET c=1 +50%` 至 `864 rps / 1.10ms`, `Lua c=1 +68%`, `SET P1 +30%` 至 `23.9k`, `SET P16 +17%` 至 `158.3k`, `SIGKILL` 切主 `0` 丢数, 总 cgroup `937 MiB`), 以及 `2 DataReplica + 1 Witness` 轻仲裁副本 (`T24`, 116 实测 `est_keys -33.33%`, `compaction_written_bytes -56.0%`, 在线迁槽与单副本毁盘不断写均 `0` 丢失); 实测证伪 per-group `SegmentLogDB` (`T23`, `54 x 32 MiB = 1.73 GiB` 推高 cgroup 至 `2.15 GiB`), 保持 `lsm` 默认.
-- **单引擎同步 `Ready`-Loop MultiRaft 基线 (ADR-0027 / T26-T40)**: 已彻底移除 `openraft` 与 `RaftLogDB`, 切换为唯一同步批驱动 MultiRaft 内核 (`RaftCore` + `ReadyDriver` + `NodeSharedWal` + 直通 `oneway_tx` + 无锁 `AtomicU64` 状态/租约 + `L1 Lz4` + 分片直链缓存零克隆发包 + 单键写零堆分配 + `JSON.SET $` 空写跳过 + CPU 感知后台 Flush/Compaction 并发度). `bench-host` (`6x2C/2G` ext4, `384 MiB` BlockCache, `Lz4`) 与 `Kvrocks 2.17.0` 异步复制对照: `aikv:t40` (`sync=false/50ms`) 较 `t36` 在 `json_set_p1 +85.3% (76.0k, 1.73x KVR)`, `get_1k_p16 +28.1% (401.3k, 1.11x KVR)`, `hset_p1 +25.3% (75.2k)`, `zrem_p1 +21.9% (24.6k)`, `blob15m_getrange +20.3% (31.4k, 2.93x KVR)`, `blob15m_setrange +14.2% (7.40k, 32.9x KVR)`, `GET 64B P16 +32.6% (1,310.6k, 2.47x KVR)`, `GET 64B P1 +12.3% (198.7k, 2.99x KVR)`, `SET 64B c=1 +7.7% (1,536 rps / p50 0.583ms)`, `SET 64B P16 max -41.9% (361.8k, 2.49x KVR)`, `evalsha_light_p1 +6.8% (38.5k, 1.04x KVR)`, `hgetall_p1 (50.0k, 1.04x KVR)`, `mixed_rw_80_20 +10.2% (68.0k, 1.25x KVR)`, 3 轮中位数 `hget_p1 +12.9% (79.7k, 1.06x KVR)`, `hdel_p1 +7.4% (18.6k)`, `setbit_p1 67.8k (1.38x KVR)`, 全场景 `errors=0`, `write_stalls=0`, `cgroup -55.9%` vs KVR.
+- **单引擎同步 `Ready`-Loop MultiRaft 基线 (ADR-0027 / T26-T43, T17)**: 已彻底移除 `openraft` 与 `RaftLogDB`, 切换为唯一同步批驱动 MultiRaft 内核 (`RaftCore` + `ReadyDriver` + `NodeSharedWal` + 直通 `oneway_tx` 有界背压 + 单帧 `write_vectored` + 跨组 `WriteBatch` 合并提交 + 无锁 `AtomicU64` 状态/租约 + `L1 Lz4` + 分片直链缓存零克隆 + 单键写零堆分配 + `JSON.SET $` 空写跳过 + CPU 感知后台 Flush/Compaction 并发度 + `AiDb` 墓碑密度压实优先与重启点单字节快路径). `bench-host` (`6x2C/2G` ext4, `384 MiB` BlockCache, `Lz4`, `sync=false/50ms`) `w1` (`T41+T42+T43`) vs `t40`: `SET 64B c=1` **`1,536 -> 1,736 rps (+13.0%)`** (`w1-hc64` **`1,901 rps, +23.8%`**), `hset_p1` **`83.9k (+10.6%, 1.04x KVR)`**, `zrangebyscore_p1` **`64.5k (+16.1%, 1.12x KVR)`**, `get_1k_p16` **`438.9k (+8.6%, 1.22x KVR)`**, `blob15m_setrange_p1` **`8.83k (+16.6%, 39.2x KVR)`**, `hdel_p1` **`21.0k (+6.6%)`**, `zrem_p1` **`22.0k (+10.3%)`**, `evalsha_light_p1` **`35.0k (+10.1%)`**, 暂停 `n6` 下仍保持 `SET P16 = 158.1k rps` 且节点内存稳定 `<= 867.5 MiB`; 模板开 `HotKeyCache 64 MiB` (`T17`) 增约 `+70 MiB/节点` (`max_node 830.7 MiB / 2 GiB`), 读多场景全面抬升 (`mixed_rw_80_20 71.8k`, `hget_p1 79.2k`, `json_get_p1 78.0k`, `json_set_p1 78.5k`, `evalsha_heavy_p1 22.4k`), 全场景 `errors=0`, `write_stalls=0`.
 - **文档, 门禁与镜像基线**: `.agents/adr/0019`..`0027`, 组件 specs, `INFO`/metrics 规格与 `check_docs.py` 已同步; 已推送基线镜像 `registry.example.invalid/test/aikv:20261224-1` 与 `latest` (`aikv=4a90c6d3`, `aidb=427dff1b`).
 
 ## 2. Current Priorities
+
+### [T41] `ReadyDriver` 跨组 `WriteBatch` 合并提交 P0
+
+- ID: T41
+- Status: Completed (已归档至 §5)
+- Priority: High
+- Owner: AiKv `cluster` (`ready_apply.rs`, `ready_ops.rs`)
+- Depends on: T40, ADR-0027
+- Outcome (2026-12-30):
+  - 单轮 `Ready` Step 4 跨组业务写合并为 1 个节点级 `aidb::WriteBatch` + 1 次 `write_raw_batch_with_invalidation`; `META_GROUP_ID` 独立强同步不变; `on_applied` 与 waiter 唤醒严格晚于写批提交完成.
+
+### [T42] `oneway` 有界背压防 OOM 与 `MultiRaftBatch` 零拷贝写路径 P0
+
+- ID: T42
+- Status: Completed (已归档至 §5)
+- Priority: High
+- Owner: AiKv `cluster` (`rpc.rs`, `rpc_wire.rs`, `ready_net.rs`)
+- Depends on: T40, ADR-0027
+- Outcome (2026-12-30):
+  - `PeerChannel::oneway_tx` 改有界 `mpsc::channel(4096)` + `try_send` (`Full` 丢弃交 Raft 重传并计数且不触发 `conns.lock()` 抖动, `Closed` 刷新直链缓存); 单帧热路径改 `write_vectored` 零拷贝直写; 拆分 `rpc_wire.rs` (`rpc.rs` `760` 行, `rpc_wire.rs` `119` 行).
+  - 新增单测 `rpc_t42_bounded_oneway_drops_without_blocking_when_full`; `bench-host` `docker pause` 暂停 `n6` 期间集群持续 `SET P16 = 158.1k rps`, 单节点峰值 `867.5 MiB` (零 OOM).
+
+### [T43] `AiDb` 墓碑密度压实优先与 SST 重启点快路径 P0
+
+- ID: T43
+- Status: Completed (已归档至 §5)
+- Priority: High
+- Owner: `../AiDb` (`compaction/picker.rs`, `sstable/block.rs`)
+- Depends on: T40
+- Outcome (2026-12-30):
+  - `pick_level_n_compaction` 优先淘汰 `tombstone_ratio >= tombstone_compaction_ratio` 的 SST; `pick_compensation_compaction` 选取全层最高墓碑率文件; `Block::compare_restart_parts` 增加单字节 varint 内联快路径.
+  - `../AiDb` `61/61` 测试与 `clippy` 全绿; `bench-host` `hdel_p1 +6.6% (21.0k)`, `zrem_p1 +10.3% (22.0k)`, `zrangebyscore_p1 +16.1% (64.5k)`, `write_stalls=0`.
+
+### [T44] v2.0 磁盘/网络线格式冻结与滚动升级验证 P0
+
+- ID: T44
+- Status: Pending
+- Priority: High
+- Owner: AiKv `codec` / `cluster` / `storage`
+- Depends on: T41, T42
+- Description: 固化 `NodeSharedWal` (`AWL1`), `RpcRequest` 协议版本与三列族元数据编码的版本号及前向兼容策略; 补齐异版本混跑 + 持续读写逐节点滚动重启黑盒矩阵.
+- Acceptance:
+  - [ ] 6 节点集群持续读写期间逐台升级重启 0 丢数, 0 协议错误, 无需清盘
+- Related: `src/cluster/shared_wal_io.rs`, `src/cluster/rpc.rs`, `src/codec/`
+
+### [T45] 真实多机 SSD 与 7x24 混沌长稳浸泡测试 P0
+
+- ID: T45
+- Status: Pending
+- Priority: High
+- Owner: AiKv `resilience` / 测试环境
+- Depends on: T44
+- Description: 整合原 `T13`, 在多机 SSD 跑 24-72h 混合混沌 (随机 `kill -9`, 持续 `CLUSTER MIGRATE`, `ADDNODE`/`DELNODE`, 弱网丢包/黑洞, 百 GB 压实); 顺手修复 `src/server/tests_cluster_migration.rs:245` 断言前缺少 `wait_route_version` 的偶发抢跑抖动.
+- Acceptance:
+  - [ ] 连续 24h+ 0 panic, 0 丢数, 0 幽灵键, 空间放大稳定 `< 1.3x`, 输出生产准入报告
+- Related: `.agents/tests/resilience/`, `src/server/tests_cluster_migration.rs`
+
+### [T46] 存量平滑迁移接入与集群级异步 CDC 输出 P1
+
+- ID: T46
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `cluster` / `server`
+- Depends on: T44
+- Description: 衔接原 `T8`: ① 适配 `RedisShake` / 在线导入验证 (Redis/Kvrocks -> AiKv 平滑迁入); ② 基于 `NodeSharedWal`/应用流输出轻量集群异步 CDC, 支撑同城强一致 Raft + 异地异步容灾.
+- Acceptance:
+  - [ ] 存量数据无停机迁入校验一致; 跨机房异步订阅延迟 `< 100ms` 且不阻塞主集群写入
+- Related: `src/cluster/shared_wal.rs`, `.agents/adr/0021-wal-archive-pitr-cdc.md`
+
+### [T47] 高频业务原语原生化与大核 (8C-32C) 扩展调优 P2
+
+- ID: T47
+- Status: Backlog
+- Priority: Low
+- Owner: AiKv `engine` / `cluster`
+- Depends on: T43
+- Description: ① 将受 Lua 53-bit 精度/多键拼接困扰的高频定型业务原语沉淀为原生命令 (类似 `ATOM.EXEC`); ② 面向大规格物理机评估 `ReadyDriver` 分片上限放开与 `WalState` 锁分拆.
+- Acceptance:
+  - [ ] 目标原生原语较 Lua 提升 `2x-5x` 且原生 64-bit 零精度隐患; 8C+ 扩展线性度达标
+- Related: `src/engine/`, `src/cluster/ready_driver.rs`
 
 ### [T35] 修复无锁 `LeaseRead` 心跳续租漏刷, 发包时刻 $t_0$ 锚定与 `JSON.SET` `WRONGTYPE` 漏洞 P0
 
@@ -113,18 +193,19 @@
 ### [T17] T5 内存红利兑现与容器/缓存预算重配
 
 - ID: T17
-- Status: Pending
+- Status: Completed (已归档至 §5)
 - Priority: Medium
 - Owner: 运维模板 / AiKv `storage` / benchmark
-- Depends on: T5
-- Description: T5 后 6 节点集群内存峰值约 `9.7 GB -> 3.0-3.1 GB` (`-65%`). 在复核 116 与内部集群长期峰值, compaction/snapshot 余量与副本倾斜后, 按 cgroup 预算降低容器规格或将释放内存分配给 `BlockCache`/`HotKeyCache`; 二进制默认保持 `hot_cache_bytes=0`/`io_backend=posix`/单机 WAL 不变, 模板容量按真实工作集配置, 不盲目放大缓存.
-- Plan:
-  - 采集当前模板/工作集每节点内存峰值, cgroup 余量与 compaction/snapshot 峰值
-  - 选择降配或缓存预算重配方案, 做 6 节点 RF3 压测与故障/重启验证
+- Depends on: T5, T40
+- Outcome (2026-12-30):
+  - `bench-host` (`6x2C/2G` ext4, `aikv:w1`) 实测 `hot_cache_bytes = 0` vs `64 MiB`:
+    - 内存水位: 总 cgroup `4,077.6 -> 4,499.1 MiB` (`+421.5 MiB`, 约 `+70 MiB/节点`), 单节点峰值 `752.4 -> 830.7 MiB` (相对 `2 GiB` 上限余量 **`> 58%`**);
+    - 读多/混合收益: `mixed_rw_80_20 68.3k -> 71.8k (+5.1%, 1.32x KVR)`, `mixed_rw_50_50 46.9k -> 48.6k`, `hget_p1 76.2k -> 79.2k (+4.3%, 1.05x KVR)`, `json_get_p1 74.2k -> 78.0k`, `json_set_p1 67.2k -> 78.5k (+7.6% vs t40)`, `hmget_x10_p1 47.9k -> 51.0k`, `evalsha_heavy_p1 21.3k -> 22.4k`, `blob15m_getrange_p1 29.2k -> 34.0k`;
+    - 策略定稿: **二进制默认保持 `hot_cache_bytes = 0`** (纯写 `P=16` 下零失效开销), 读多/混合生产模板推荐显式配置 `hot_cache_bytes = 67108864` (`64 MiB`), `2C/2G` 容器预算充裕.
 - Acceptance:
-  - [ ] 给出可复现的每节点内存峰值与安全余量依据
-  - [ ] 完成 1 种降配或缓存预算重配方案的同会话压测, P99 不劣化, 0 协议错误
-  - [ ] 仅变更部署模板与文档时保持二进制默认值不变
+  - [x] 给出可复现的每节点内存峰值 (`830.7 MiB / 2 GiB`) 与安全余量依据
+  - [x] 完成 `64 MiB HotKeyCache` 同会话压测, 全场景 `errors = 0`, `write_stalls = 0`
+  - [x] 二进制默认值保持不变
 - Related: `.agents/adr/0019-cluster-wal-free-apply-with-flush-barrier.md`, `src/storage/specs/hot-cache.md`, 内部部署模板
 
 ## 3. Backlog 与 Blocked / 危险否决项
@@ -224,23 +305,21 @@
 ## 4. 依赖与建议顺序
 
 ```text
-已完成归档 (见 §5): T4-T6 / T9-T11 / T14 / T18-T20 / T22-T34 (单引擎 ReadyLoop 已落地, 27 项全命令矩阵反超/持平 Kvrocks 19 项, data_disk -44.4%, 总磁盘 -91.8%, 内存 -57.8%)
+已完成归档 (见 §5): T4-T6 / T9-T11 / T14 / T17-T20 / T22-T36 / T39-T43 (Wave 1 全部完成)
 
-当前 P0 优先 (全面反超 Kvrocks 剩余短板):
-  -> T35 修复无锁 LeaseRead 心跳续租漏刷 Bug 与保守租约窗收敛 (立竿见影翻转全系读/ZADD/HSET/mixed_rw_50_50)
-  -> T38 ReadyDriver 直管 mio 非阻塞 TCP 消除 ConsensusRuntime 热路径转发 (跨线程 6->2 跳, 2C 容器精确 2 线程 1:1 匹配, 全部真实写 P=1/c=1 全面反超 Kvrocks)
+Wave 2 (当前下一阶段, 生产上线硬门槛):
+  -> T44 v2.0 线格式冻结与异版本滚动升级验证
+  -> T45 多机 SSD + 7x24 混沌长稳浸泡 (整合 T13)
+  -> T21 业务 Lua 动态派生键治理后切 reject
 
-当前 P1 专项短板收口与生产硬化 (T35 后可并行):
-  -> T36 JSON.GET 流式零 DOM 投影 (serde::de::Visitor 消除 BTreeMap 分配, 冲 110k-150k+)
-  -> T21 Lua 严格校验业务切 reject 与 P1 批内硬化
-
-当前 P2 运营兑现:
-  -> T15 内部模板 Lmax Zstd 灰度 / T17 T5 内存红利容器与缓存重配 (并行)
+Wave 3 (生态破局与规模化):
+  -> T46 存量平滑迁移接入与集群异步 CDC (衔接 T8)
+  -> T47 高频业务原语原生化与大核 (8C-32C) 扩展调优
 
 低优先级 / 观察 / 阻塞 / 否决:
-  -> Rejected (Dangerous): T37 ClusterScriptCoalescer 条带级并发 (未声明派生键并发丢更新风险, 明确不处理)
-  -> Blocked: T1 集群读 CPU (由 T35/T38 结构性推进) / T2 批量读 / T3 Blob 分离
-  -> Backlog: T12 HotKeyCache 自适应旁路 / T16 LZ4-HC / T7 冷层对象存储 / T8 WAL 归档 PITR CDC / T13 多主机 SSD 复测
+  -> Rejected (Dangerous): T37 ClusterScriptCoalescer 条带级并发
+  -> Backlog (高风险): T38 ReadyDriver 直管 mio 非阻塞 TCP
+  -> Backlog: T12 / T15 / T16 / T7 / T1 / T2 / T3
 ```
 
 ## 5. 已完成任务归档
@@ -272,6 +351,10 @@
 | `T34` | 无锁 `LeaseRead`, 空写跳过, `JSON` 零克隆与 `L1 Lz4` | 2026-12-29 | `HSET +129% (73.4k)`, `SETBIT +156% (74.3k, 1.51x KVR)`, `JSON.SET +26.7%`, `mixed_50_50 +19%`, `data_disk -64.2% (375.4 MiB, -44.4% vs KVR)`, 总磁盘 `-91.8%`, `cgroup -57.8%` | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T39` | `ReadyDriver` 时钟降频, 直链缓存零克隆与热路径瘦身 | 2026-12-29 | `PURE_SPIN_ITERS=128` + `iters&255` 消除 `__vdso_clock_gettime` 风暴 (`9.83% -> <1.5%`, 保留 `500us` 防 `c=1` 睡眠); `ReadyNetDispatcher` 分片本地 `peer_cache` 零锁零克隆 + 精准预分配; `submit_single_one_stripe` 零堆分配; `JSON.SET $` 同值同 TTL 空写跳过; `cmd_del`/`cmd_zrem` 单次编码 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T40` | `DataDB` CPU 感知后台并发度与 `ext4` 多轮验收 | 2026-12-29 | `2C` 自动收敛 `flushes=1, compactions=1, subcompactions=1` (原 `2/4/4`); `bench-host` `ext4` `aikv:t40` vs `t36`: `json_set_p1 +85.3% (76.0k, 1.73x KVR)`, `GET P16 +32.6% (1,310.6k)`, `get_1k_p16 +28.1% (401.3k)`, `hset_p1 +25.3% (75.2k)`, `zrem_p1 +21.9% (24.6k)`, `SET c=1 +7.7%`, `evalsha_light_p1 +6.8% (38.5k, 1.04x KVR)`, 3 轮中位数 `hget_p1 +12.9% (79.7k, 1.06x KVR)`, `hdel_p1 +7.4% (18.6k)`, `write_stalls=0`, `errors=0` | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T41` | `ReadyDriver` 跨组 `WriteBatch` 合并提交 | 2026-12-30 | 单轮 Step 4 合并全部非 `META_GROUP_ID` 写为 1 次 `AiDb::write` (提交后统一推进 `on_applied` 与唤醒 waiters); `ready_apply.rs` 降至 `738` 行 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T42` | `oneway` 有界背压防 OOM 与单帧 `write_vectored` | 2026-12-30 | `mpsc::channel(4096)` + `try_send` (`Full` 丢弃交 Raft 重传防锁抖动) + 单帧零拷贝 `write_vectored` + 拆分 `rpc_wire.rs`; 暂停 `n6` 下持续 `SET P16 = 158.1k rps`, 峰值 `867.5 MiB` (0 OOM) | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T43` | `AiDb` 墓碑密度压实优先与 SST 重启点快路径 | 2026-12-30 | `pick_level_n_compaction` 高墓碑 SST 优先 + `pick_compensation_compaction` 最高墓碑率优先 + `compare_restart_parts` 单字节快路径; `../AiDb 61/61` 绿; `hdel_p1 +6.6%`, `zrem_p1 +10.3%`, `zrangebyscore +16.1%`, `hset_p1 +10.6% (1.04x KVR)` | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T17` | 集群 `HotKeyCache (64 MiB)` 模板与内存预算复核 | 2026-12-30 | `bench-host` 实测 `64 MiB` 增 `+421.5 MiB` (`max_node 830.7 MiB / 2 GiB`, 余量 `>58%`), 读多/混合全面提升 (`mixed_80_20 71.8k`, `hget 79.2k`, `json_set 78.5k`, `heavy_lua 22.4k`); 二进制默认保持 `0` | [ADR-0020](./.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md) |
 
 ## 6. 通用完成门禁
 
