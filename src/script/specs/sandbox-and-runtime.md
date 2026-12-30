@@ -36,7 +36,7 @@ flowchart LR
   - 禁止在脚本内调用含 `CommandFlags::NOSCRIPT` 或 `CommandFlags::ADMIN` 的命令 (`EVAL`, `EVALSHA`, `SCRIPT`, `SUBSCRIBE`, `CONFIG` 等);
   - `EVAL_RO` / `EVALSHA_RO` 强制校验 `CommandFlags::READONLY`: 允许 `TIME`, `PING`, `GET`, `ZRANGEBYSCORE` 等只读命令, 拒绝任何写命令并返回 `READONLY` 错误;
   - 无 key 命令只允许纯无状态 `TIME`/`PING`/`ECHO`; `KEYS`/`SCAN`/`DBSIZE`/`FLUSHDB`/`FLUSHALL` 等全局命令与 `KeySpec::Dynamic` 的 `ATOM.EXEC` 在脚本内一律拒绝;
-  - 读写脚本每次 `redis.call`/`redis.pcall` 的命令 key (按 `KeySpec::Range`/`Counted` 抽取) 必须属于声明 `KEYS`; `ScriptConfig::key_validation` 支持 `allow`/`warn`/`reject` (默认 `warn` 灰度), `warn` 记录指标与采样日志并放行, `reject` 置位 sticky fatal 并回滚当前脚本 savepoint;
+  - 读写脚本每次 `redis.call`/`redis.pcall` 的命令 key (按 `KeySpec::Range`/`Counted` 抽取) 必须属于声明 `KEYS`; `ScriptConfig::key_validation` 支持 `allow`/`warn`/`reject` (默认 `warn` 灰度), `warn` 逐次累计 `script_key_warnings` 指标并按 `1000ms` 窗口聚合限流日志 (首次立即输出, 后续窗口最多一条并携带 `suppressed_warnings` 抑制计数) 后放行, `reject` 置位 sticky fatal 并回滚当前脚本 savepoint;
   - fatal 不可被 `redis.pcall` 或 Lua `pcall` 吞掉: 即使脚本捕获错误, 后续 `redis.call`/返回时仍按 fatal 中止并丢弃覆盖层;
   - 非只读模式下允许 `TIME` 后继写操作 (基于 Effect-based Replication, 仅输出确定性 `StorageBatch`).
 - **原子提交与批内保存点隔离**: 单条脚本正常返回时提取 `TxOverlay::into_batch()` 随 `ScriptOutput` 返回, 未捕获错误或超限取消时直接丢弃覆盖层; 批量执行 (`execute_batch`, 独立子模块 `sandbox_batch.rs`) 下各脚本依次运行在共享覆盖层的独立保存点内 (`begin_savepoint`/`commit_savepoint`/`rollback_savepoint`), 支持每脚本独立 `deadline`/`cancel` 标记, 并通过 `TxOverlay::approx_write_bytes()` 实施单脚本 `4 MiB` (`ERR` 仅回滚本条) 与整批 `8 MiB` (`TRYAGAIN` 仅回滚溢出条) 写集字节上限以严防触发 Raft `EntryTooLarge`; `ClusterScriptCoalescer` 获锁就绪与提交遇到瞬态迁槽错误时逐槽剔除受影响脚本并重试剩余健康同伴.

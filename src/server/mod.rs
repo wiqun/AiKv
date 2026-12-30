@@ -34,6 +34,7 @@ mod locks;
 mod metrics_http;
 mod script_batch;
 mod script_coalescer;
+mod script_standalone;
 mod slowlog;
 mod worker;
 

@@ -16,6 +16,7 @@ cargo test --lib script::
 | [W] 跨请求独立环境零污染 | 使用同一 `SHA1` 连续两次调用脚本, 首次写入裸全局变量 `g_tmp` 后再次读取 | 第二次调用读取 `g_tmp` 仍为 `nil`, 无跨调用状态残留 |
 | [W] `EVAL_RO` 只读限制与 `NOSCRIPT` 防护 | 在 `EVAL_RO` 内调用 `TIME`/`PING`/`GET`/`SET`, 并在普通脚本内调用 `EVAL`/`SCRIPT`/`SUBSCRIBE` | `EVAL_RO` 允许只读命令并拒绝 `SET` (`READONLY`); 禁用命令均被拦截拒绝 |
 | [W] Lua 声明式 KEYS 严格校验与 fatal pcall 回滚 | `key_validation=reject`/`warn` 下执行未声明 key 读写, `redis.pcall`/Lua `pcall` 包裹, 无 key 全局命令, `ATOM.EXEC` 及批内异常同伴 | `reject` 100% fatal 报错且当前脚本 savepoint 零部分提交, `warn` 放行并记录指标; 全局/动态命令拒绝; 批内异常不污染后续合法脚本 |
+| [W] `warn` 周期聚合限流与指标计数 | 本地限流器注入跨 `1000ms` 时间窗告警序列, 并校验 `warn` 指标与 `reject` fatal 计数 | 首次告警立即输出, 窗口内仅累计抑制不逐条打印, 下个窗口输出一条并携带被抑制计数; `warn` 每次累计指标, `reject` 保持 fatal 拒绝 |
 | [W] 未捕获 Lua 与命令异常原子回滚 | 脚本先写入 `SET` 再触发未捕获 Lua 异常或 `redis.call` 错误 | 覆盖层被整批丢弃, 底层存储状态保持不变 |
 | [W] `SCRIPT FLUSH` 触发 `cache_epoch` 失效 | 预热编译缓存后执行 `SCRIPT FLUSH`, 再次执行相同 `SHA1` 或 `EVAL` | `cache_epoch` 递增, 工作线程惰性清空本地字节码缓存并重新编译 |
 | [W] 超时, 内存上限与并发 `SCRIPT KILL` | 触发死循环超时, 并发只读/写脏脚本执行 `SCRIPT KILL`, 以及触发内存上限后继续复用 VM | 仅取消最早只读脚本而不误杀并发请求; 写脏返回 `UNKILLABLE`; 空闲返回 `NOTBUSY`; 超内存后 GC 恢复可用 |

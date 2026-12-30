@@ -1,11 +1,69 @@
 //! Lua 脚本命令分类与声明式 KEYS 访问校验.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
 use bytes::Bytes;
 
 use crate::common::{
     CommandFlags, CommandMeta, Error, KeySpec, Result, ScriptKeyValidation, ServerMetrics,
     lookup_bytes,
 };
+
+const WARN_LOG_INTERVAL_MS: u64 = 1000;
+
+/// 无锁周期聚合告警限流器: 首次立即输出, 此后每个时间窗最多输出一条并携带期间抑制计数.
+struct WarnLimiter {
+    last_ms: AtomicU64,
+    suppressed: AtomicU64,
+    epoch: OnceLock<Instant>,
+}
+
+impl WarnLimiter {
+    const fn new() -> Self {
+        Self {
+            last_ms: AtomicU64::new(u64::MAX),
+            suppressed: AtomicU64::new(0),
+            epoch: OnceLock::new(),
+        }
+    }
+
+    fn observe_at(&self, now_ms: u64) -> Option<u64> {
+        let last = self.last_ms.load(Ordering::Relaxed);
+        let due = last == u64::MAX || now_ms.saturating_sub(last) >= WARN_LOG_INTERVAL_MS;
+        if due
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            Some(self.suppressed.swap(0, Ordering::AcqRel))
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn observe(&self) -> Option<u64> {
+        let now_ms = self.epoch.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        self.observe_at(now_ms)
+    }
+}
+
+static WARN_LIMITER: WarnLimiter = WarnLimiter::new();
+
+/// 周期聚合 warn 日志: 首次立即输出, 此后每 `WARN_LOG_INTERVAL_MS` 最多一条并携带期间抑制计数.
+fn maybe_emit_warn(command: &'static str, key_len: usize) {
+    if let Some(suppressed) = WARN_LIMITER.observe() {
+        tracing::warn!(
+            command,
+            key_len,
+            suppressed_warnings = suppressed,
+            "script accessed undeclared key in warn mode (rate-limited)"
+        );
+    }
+}
 
 pub(crate) fn resolve_script_cmd(
     cmd_bytes: &[u8],
@@ -53,6 +111,9 @@ pub(crate) fn validate_command_access(
         ));
     }
     let mut check = |key: &[u8]| -> std::result::Result<(), String> {
+        if matches!(policy, ScriptKeyValidation::Allow) {
+            return Ok(());
+        }
         if declared_keys
             .iter()
             .any(|declared| declared.as_ref() == key)
@@ -67,11 +128,7 @@ pub(crate) fn validate_command_access(
                 }
                 if !*warned {
                     *warned = true;
-                    tracing::warn!(
-                        command = meta.name,
-                        key_len = key.len(),
-                        "script accessed undeclared key in warn mode"
-                    );
+                    maybe_emit_warn(meta.name, key.len());
                 }
                 Ok(())
             }
@@ -142,5 +199,66 @@ pub(crate) fn validate_command_access(
             Ok(())
         }
         KeySpec::None | KeySpec::Dynamic => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warn_mode_records_metrics_and_reject_remains_fatal() {
+        let metrics = ServerMetrics::new();
+        let meta = lookup_bytes(b"GET").expect("command meta");
+        let args = [Bytes::from_static(b"undeclared")];
+        let declared: [Bytes; 0] = [];
+        let mut warned = false;
+        validate_command_access(
+            meta,
+            &args,
+            &declared,
+            ScriptKeyValidation::Warn,
+            Some(&metrics),
+            &mut warned,
+        )
+        .expect("warn allows undeclared key");
+        assert!(warned);
+        assert_eq!(metrics.snapshot().script_key_warnings, 1);
+
+        let mut warned = false;
+        let err = validate_command_access(
+            meta,
+            &args,
+            &declared,
+            ScriptKeyValidation::Reject,
+            Some(&metrics),
+            &mut warned,
+        )
+        .expect_err("reject must fail");
+        assert!(err.contains("undeclared key"));
+        assert!(!warned);
+        assert_eq!(metrics.snapshot().script_key_rejects, 1);
+
+        validate_command_access(
+            meta,
+            &args,
+            &declared,
+            ScriptKeyValidation::Allow,
+            Some(&metrics),
+            &mut warned,
+        )
+        .expect("allow short-circuits key check");
+    }
+
+    #[test]
+    fn warn_rate_limiter_emits_first_and_interval_with_suppressed_count() {
+        let limiter = WarnLimiter::new();
+        assert_eq!(limiter.observe_at(0), Some(0));
+        assert_eq!(limiter.observe_at(1), None);
+        assert_eq!(limiter.observe_at(999), None);
+        assert_eq!(limiter.observe_at(1000), Some(2));
+        assert_eq!(limiter.observe_at(1001), None);
+        assert_eq!(limiter.observe_at(2000), Some(1));
+        assert_eq!(limiter.observe_at(3500), Some(0));
     }
 }

@@ -203,7 +203,8 @@ impl DriverQueue {
 
     pub(super) fn drain_or_wait(&self, deadline: Instant, out: &mut Vec<DriverCmd>) {
         // 先执行纯自旋 (零 clock_gettime 系统调用), 仍空再做有界短自旋 (500us, 低频采样时钟),
-        // 完整覆盖 c=1 跨核/loopback RTT (避免 futex 睡眠导致延迟翻倍), 同时消除高频 clock_gettime 风暴.
+        // 完整覆盖 c=1 跨核/loopback RTT (避免 futex 睡眠导致延迟翻倍), 同时每 4096 次让出 CPU
+        // 给 2C 节点上的同组 Raft/Worker 线程, 消除满载纯自旋抢占并保持低频 clock_gettime 采样.
         if !self.has_work.load(Ordering::Acquire) {
             let mut woke = false;
             for _ in 0..PURE_SPIN_ITERS {
@@ -219,7 +220,10 @@ impl DriverQueue {
                 while !self.has_work.load(Ordering::Acquire) {
                     std::hint::spin_loop();
                     iters = iters.wrapping_add(1);
-                    if iters & 255 == 0 {
+                    if iters & 1023 == 0 {
+                        if iters & 4095 == 0 {
+                            std::thread::yield_now();
+                        }
                         let now = Instant::now();
                         if now >= deadline || now >= spin_until {
                             break;

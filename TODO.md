@@ -97,6 +97,70 @@
   - [ ] 目标原生原语较 Lua 提升 `2x-5x` 且原生 64-bit 零精度隐患; 8C+ 扩展线性度达标
 - Related: `src/engine/`, `src/cluster/ready_driver.rs`
 
+### [T48] JSON.* 语义真值与差分测试基线 P0
+
+- ID: T48
+- Status: Pending
+- Priority: High
+- Owner: AiKv `engine` / `.agents/tests`
+- Depends on: T40
+- Description: 在改任何 JSON 优化前冻结现有 12 条 `JSON.*` 命令在 `serde_json` 下的可观察真值: `InlineJson`/`ChunkedJson` (`32 KiB` 边界), 空白/转义/非法 UTF-8/重复键, 数字 `-0`/`1.0`/大整数, 过滤 `json_equal` 数字-字符串比较, 路径缺失报错与 `nil` 区分, `JSON.SET` 条件/错误优先级, `JSON.MSET` 中途失败半写状态, TTL 与字段写回顺序, `ATOM.EXEC`/`TxOverlay` 可见性.差分必须同时比对返回 `RespValue`, 错误类型/文案, 持久化字节/TTL 与 `StorageBatch`.
+- Acceptance:
+  - [ ] 建立独立 golden fixture 与 10,000+ 随机/非法 JSON 语料差分 Oracle, 当前实现与基线 100% 一致
+  - [ ] 现有 `engine::json`, `test_biz_doc_store.py` 与 `ATOM` 用例全绿; 产出明确语义清单(仅测试基线, 不改变任何生产行为)
+- Related: `src/engine/json/`, `src/engine/specs/json-and-atom.md`, `.agents/tests/functional/test_biz_doc_store.py`
+
+### [T49] JSON 根路径零拷贝与严格等价 MGET/MSET 快路径 P0
+
+- ID: T49
+- Status: Pending
+- Priority: High
+- Owner: AiKv `engine`
+- Depends on: T48
+- Description: **T49a(低风险, 先做)**: `JSON.GET k $` 对 `InlineJson` 用 `get_pinned` 零拷贝切片返回, 保留 `ChunkedJson` 回退与过期/`WRONGTYPE`/损坏头原有优先级; `JSON.SET k $` 跳过旧值整拷贝, 保持「先类型/过期校验, 再解析新 JSON, 再 trim, 再同值同 TTL 比较」顺序, 条件选项 `NX/XX/XE` 与原路径不变.**T49b(单独 gate, 风险较高)**: `JSON.MGET` 仅做底层批量读取优化, 结果仍逐 key 保留错误传播/路径失败 `nil`/根路径 `serde_json::to_string` 规范化输出, 且必须看到 `TxOverlay` 未提交写入; `JSON.MSET` 保留旧 TTL 与逐条部分失败语义, 不做跨 key 预校验/整批回滚, 不在无差分通过前加同值空写跳过.
+- Acceptance:
+  - [ ] `JSON.GET $` `InlineJson` 零值拷贝; 错误顺序, 输出字节, TTL 与 `StorageBatch` 与 T48 Oracle 完全一致
+  - [ ] `MGET/MSET` 覆盖 overlay, 缺失/过期, 错类型, 同值, 部分失败差分; 任何不确定输入回退原 `serde_json` 路径
+- Related: `src/engine/json/read.rs`, `src/engine/json/write.rs`, `src/engine/context.rs`
+
+### [T50] JSON 元信息零 DOM 探测与 stream_proj 扩展 P1
+
+- ID: T50
+- Status: Pending
+- Priority: High
+- Owner: AiKv `engine`
+- Depends on: T48
+- Description: 为 `JSON.TYPE`/`JSON.STRLEN`/`JSON.ARRLEN`/`JSON.OBJLEN` 元信息命令增加零 DOM 只读快扫, 严格保留错误传播与 `nil` 区分(类型错/存储损坏报错, key 缺失/过期或路径提取失败为 `nil`), `STRLEN` 按 `serde_json` 解码后的 UTF-8 字节计长并拒绝直接透传转义/复杂路径; `stream_proj.rs` 用 `memchr` 加速扫描并仅扩展可证明与 `extract` 逐字节等价的简单路径, 保持「不命中返回 `None` 回退」契约.首版不包含 `JSON.NUMINCRBY`/`JSON.ARRAPPEND` 去二次 `extract`(单独差分别审).
+- Acceptance:
+  - [ ] 200+ 转义/Unicode/空数组/单层数组/非对象/错类型/缺失路径用例与 `serde_json` 逐字节一致
+  - [ ] 不命中/不确定输入 100% 回退原实现; `stream_proj` 现有 Fuzz 与新增路径回归全绿
+- Related: `src/engine/json/stream_proj.rs`, `src/engine/json/read.rs`, `src/engine/json/path.rs`
+
+### [T51] 自研只读借用式 JSON 扫描器 / sonic-rs 二选一评估 P2
+
+- ID: T51
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `engine`
+- Depends on: T48, T49, T50
+- Description: 二选一评估外部 SIMD JSON 库 `sonic-rs` 或自研只读借用式扫描器, 仅允许作为只读快路径(如 `JSON.GET` 简单路径, 元信息探测)并保留 `serde_json` 为完整 DOM 写路径与真值回退源; 不全局替换 `serde_json`, 不改存储格式.先做基准与差分可行性报告, 再决定是否立项实现; 未达到命中率/收益门槛或差分不等价则不引入.
+- Acceptance:
+  - [ ] 出具 `serde_json` vs 候选实现对比报告(吞吐/分配/覆盖场景/风险), 明确选型或不立项结论
+  - [ ] 若立项: 差分 Fuzz `>= 10,000` 与 `serde_json` 输出/报错 100% 一致, 任何不确定输入透明回退
+- Related: `src/engine/json/path.rs`, `src/engine/json/read.rs`, `src/engine/json/stream_proj.rs`
+
+### [T52] 超大 JSON 分片存储评估 P3 / Backlog
+
+- ID: T52
+- Status: Backlog
+- Priority: Low
+- Owner: AiKv `storage` / `engine` / `codec`
+- Depends on: T44
+- Description: 仅当业务确认存在高频大 JSON 局部写 (如 `>16 KiB` `JSON.SET` 子路径/`NUMINCRBY`/`ARRAPPEND`) 后评估将顶层字段/数组分片至 `SubkeyCF`, 把局部写降为 `O(1)` 子键写; 属于存储编码升级, 必须在 `T44` 线格式冻结后以新版本与滚动升级/迁槽/快照兼容专项实施, 本轮不改存储格式.
+- Acceptance:
+  - [ ] 输出 ADR, 编码/迁移/滚动升级方案与量化的业务收益门槛; 未确认业务需求前不实现
+- Related: `src/engine/json/`, `src/storage/`, `TODO.md` T44
+
 ### [T35] 修复无锁 `LeaseRead` 心跳续租漏刷, 发包时刻 $t_0$ 锚定与 `JSON.SET` `WRONGTYPE` 漏洞 P0
 
 - ID: T35
@@ -167,6 +231,7 @@
     - `test_timeseq_three_tier_segment_auto_split` (`prex .. ':seg:' .. seg_id` / `':id:' .. bucket`)
     - `test_timeseq_backfill_below_max_ts_no_split_and_delete` (`ZREVRANGE` 派生键)
     - 默认保持 `ScriptKeyValidation::Warn` (合规模板仍可显式设 `script.key_validation="reject"`).
+  - `T53` 已为 `warn` 告警补齐 `1000ms` 周期聚合限流 (`WarnLimiter`, 首次立即输出, 后续窗口附带 `suppressed_warnings`) 并保留逐次指标与 `reject` fatal 语义, `bench-host` 未声明混合压测 `87.0k -> 101.9k ops/s` (`+17.1%`) 且 `2s` 日志增长由 `12.2 MiB` 降至 `0.2 MiB`.
 - Acceptance:
   - [x] 批内单脚本超时/取消/超大写入集 (`4 MiB` / `8 MiB`) 仅回滚当前脚本且不触发 `EntryTooLarge` (`scr_t21_batch_isolation_cancel_deadline_and_write_limit` 全绿)
   - [x] 迁槽仅剔除受影响槽脚本, 不连坐同组其余槽
@@ -316,6 +381,13 @@ Wave 3 (生态破局与规模化):
   -> T46 存量平滑迁移接入与集群异步 CDC (衔接 T8)
   -> T47 高频业务原语原生化与大核 (8C-32C) 扩展调优
 
+JSON 专项 (按需并行, 红线: 查询/报错/输出字节/存储格式不变):
+  -> T48 JSON.* 语义真值与差分测试基线 (P0, 先行)
+  -> T49 JSON 根路径零拷贝 + 严格等价 MGET/MSET 快路径 (P0)
+  -> T50 JSON 元信息零 DOM + stream_proj 扩展 (P1)
+  -> T51 自研只读借用扫描器 / sonic-rs 二选一评估 (P2, 不全局替换 serde_json)
+  -> T52 超大 JSON 分片存储评估 (P3, 仅 T44 后按业务需求立项)
+
 低优先级 / 观察 / 阻塞 / 否决:
   -> Rejected (Dangerous): T37 ClusterScriptCoalescer 条带级并发
   -> Backlog (高风险): T38 ReadyDriver 直管 mio 非阻塞 TCP
@@ -355,6 +427,9 @@ Wave 3 (生态破局与规模化):
 | `T42` | `oneway` 有界背压防 OOM 与单帧 `write_vectored` | 2026-12-30 | `mpsc::channel(4096)` + `try_send` (`Full` 丢弃交 Raft 重传防锁抖动) + 单帧零拷贝 `write_vectored` + 拆分 `rpc_wire.rs`; 暂停 `n6` 下持续 `SET P16 = 158.1k rps`, 峰值 `867.5 MiB` (0 OOM) | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T43` | `AiDb` 墓碑密度压实优先与 SST 重启点快路径 | 2026-12-30 | `pick_level_n_compaction` 高墓碑 SST 优先 + `pick_compensation_compaction` 最高墓碑率优先 + `compare_restart_parts` 单字节快路径; `../AiDb 61/61` 绿; `hdel_p1 +6.6%`, `zrem_p1 +10.3%`, `zrangebyscore +16.1%`, `hset_p1 +10.6% (1.04x KVR)` | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T17` | 集群 `HotKeyCache (64 MiB)` 模板与内存预算复核 | 2026-12-30 | `bench-host` 实测 `64 MiB` 增 `+421.5 MiB` (`max_node 830.7 MiB / 2 GiB`, 余量 `>58%`), 读多/混合全面提升 (`mixed_80_20 71.8k`, `hget 79.2k`, `json_set 78.5k`, `heavy_lua 22.4k`); 二进制默认保持 `0` | [ADR-0020](./.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md) |
+| `T53` | `key_validation=warn` 日志聚合限流与指标保留 | 2026-12-30 | `WarnLimiter` 首次立即输出 + `1000ms` 窗口最多一条并携带 `suppressed_warnings`; 逐次累计指标与 `reject` fatal 不变; `bench-host` 未声明混合 `87.0k -> 101.9k ops/s` (`+17.1%`), `2s` 日志 `12.2 -> 0.2 MiB`; 白盒 `warn` 限流与拒绝回归全绿 | [ADR-0025](./.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md) |
+| `T54` | 单机同槽 Lua 跨连接合批与 `ReadyDriver` 自旋让渡 | 2026-12-30 | 新增 `StandaloneScriptCoalescer` 保持槽级 `SlotLock::write` 串行合批: 单机同 `{}` `128c` Lua `5.3k-5.9k -> 50k-64k ops/s` (`9x-11x`); 2C 单机 `worker_threads 1 -> 2` 混合 `48.3k -> 88.1k` (`+82%`); `ReadyDriver` 保留 `500us` 自旋并每 `4096` 次 `yield`: 集群多 `{}` Lua `50.2k -> 61.0k-62.0k` (`+22%`, P50 `2.08 -> 1.75ms`, P99 `7.4 -> 5.0ms`), `c=1` 无回退; 未改动 `T37` 否决与锁语义 | [ADR-0025](./.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md), [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T55` | 部署文档修正与集群混合配置矩阵收口 | 2026-12-30 | 新增 [DEPLOYMENT.md](./DEPLOYMENT.md) 修正 2C 单机 `worker_threads=2`; 集群矩阵旧版 `w1s1 90.8k`/`w2s4 87.4k` vs 新版 `w1s1 124.5k`/`w1s4 117.0k`/`w2s1 96.2k`/`w2s4 106.4k`/`w2s4 allow 115.9k`; 多 `{}` Lua 最终配置 `w1s4 64.3k`/`w1s1 62.5k`/`w2s1 58.4k`/`w2s4 55.9k`; `9.9-10.9` 核归因 `ReadyDriver`/Raft/Worker/Lua 并给出 `perf` 自旋证据 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 
 ## 6. 通用完成门禁
 

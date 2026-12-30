@@ -1,12 +1,13 @@
 //! 统一执行后端契约 (`ExecutionBackend`) 与单机后端实现 (`StandaloneBackend`).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::common::{
     CommandFlags, CommandMeta, Error, KeySpec, Result, ScriptKeyValidation, extract_keys, key_slot,
+    single_slot,
 };
 use crate::engine::CommandEngine;
 use crate::protocol::RespValue;
@@ -16,6 +17,7 @@ use crate::server::cluster_backend::ClusterBackend;
 use crate::server::coalescer::StandaloneCoalescer;
 use crate::server::locks::LockManager;
 use crate::server::script_batch::{ScriptPipelineItem, execute_standalone_script_pipeline};
+use crate::server::script_standalone::StandaloneScriptCoalescer;
 use crate::server::worker::StorageWorkerPool;
 use crate::storage::{DataDB, DataSnapshot, StoreView, TxOverlay};
 
@@ -120,7 +122,7 @@ impl ExecutionBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_script_eval(
         &self,
-        scripts: &ScriptRuntime,
+        scripts: &Arc<ScriptRuntime>,
         cmd_name: &str,
         head: &Bytes,
         keys: Vec<Bytes>,
@@ -136,7 +138,7 @@ impl ExecutionBackend {
             }
             Self::Cluster(c) => {
                 c.execute_script_eval(
-                    scripts,
+                    scripts.as_ref(),
                     cmd_name,
                     head,
                     keys,
@@ -189,6 +191,7 @@ pub(crate) struct StandaloneBackend {
     engine: Arc<CommandEngine>,
     locks: Arc<LockManager>,
     coalescer: StandaloneCoalescer,
+    script_coalescer: OnceLock<StandaloneScriptCoalescer>,
     sync_wal: bool,
     key_validation: ScriptKeyValidation,
 }
@@ -216,6 +219,7 @@ impl StandaloneBackend {
             engine,
             locks,
             coalescer,
+            script_coalescer: OnceLock::new(),
             sync_wal,
             key_validation,
         }
@@ -328,7 +332,7 @@ impl StandaloneBackend {
 
     async fn execute_script_eval(
         &self,
-        scripts: &ScriptRuntime,
+        scripts: &Arc<ScriptRuntime>,
         cmd_name: &str,
         head: &Bytes,
         keys: Vec<Bytes>,
@@ -336,6 +340,21 @@ impl StandaloneBackend {
         read_only: bool,
     ) -> Result<RespValue> {
         let strict_keys = self.key_validation == ScriptKeyValidation::Reject;
+        if !read_only && !strict_keys && !keys.is_empty() {
+            let key_slices: Vec<&[u8]> = keys.iter().map(Bytes::as_ref).collect();
+            if let Ok(Some(slot)) = single_slot(key_slices) {
+                let entry = scripts.resolve_script(cmd_name, head)?;
+                let coalescer = self.script_coalescer.get_or_init(|| {
+                    StandaloneScriptCoalescer::new(
+                        Arc::clone(&self.db),
+                        Arc::clone(&self.locks),
+                        Arc::clone(scripts),
+                        self.sync_wal,
+                    )
+                });
+                return coalescer.submit(slot, keys, argv, entry).await;
+            }
+        }
         let _guard = if read_only {
             None
         } else {

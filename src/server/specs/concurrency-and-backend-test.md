@@ -20,3 +20,4 @@ cargo test --lib server::
 | [W] 单机 `EVAL`/`EVALSHA` 流水线合批与单条回滚隔离 | 单帧流水线混合发送 `EVALSHA` 写, 写入后报错脚本, `NOSCRIPT`, `EVALSHA_RO` 与 `EVAL` | 返回精确 `6` 条顺序响应, 中途报错脚本的写操作被精确回滚, 同批 `EVALSHA_RO` 与最终落盘值严格一致 |
 
 | [W] 单机严格 Lua 与普通写共享 KeyLock | 启动 `key_validation=reject` 单机服务, 16 并发交替执行声明 key 的 `EVAL` RMW 与 `INCR`, 再执行未声明 key 脚本 | 最终计数精确为 160 且无丢更新; 未声明 key 显式 fatal 报错且零部分提交 |
+| [W] 单机同槽写型 Lua 跨连接合批零丢更新 | 兼容模式下 128 并发连接对同一 `{}` 槽内计数器执行 `EVALSHA` `INCR` 并走 `StandaloneScriptCoalescer` | 响应值去重排序精确覆盖 `1..=128` 且 0 丢更新, 保持槽级串行与单批 `apply_batch_owned` 语义 |
