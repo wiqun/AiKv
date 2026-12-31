@@ -419,16 +419,20 @@ impl StandaloneBackend {
         if !has_write {
             return Ok(run_readonly_batch(&self.db, &self.engine, &items));
         }
-        let mut write_keys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        let mut item_slices: Vec<Option<Vec<&[u8]>>> = Vec::with_capacity(items.len());
         for (meta, args) in &items {
-            if !meta.flags.contains(CommandFlags::READONLY) {
-                let slices: Vec<&[u8]> = args.iter().map(Bytes::as_ref).collect();
-                for k in extract_keys(meta, &slices)? {
-                    write_keys.push(k.to_vec());
-                }
+            if meta.flags.contains(CommandFlags::READONLY) {
+                item_slices.push(None);
+            } else {
+                item_slices.push(Some(args.iter().map(Bytes::as_ref).collect()));
             }
         }
-        let key_refs: Vec<&[u8]> = write_keys.iter().map(Vec::as_slice).collect();
+        let mut key_refs: Vec<&[u8]> = Vec::with_capacity(items.len());
+        for ((meta, _), slices) in items.iter().zip(item_slices.iter()) {
+            if let Some(slices) = slices {
+                key_refs.extend(extract_keys(meta, slices)?);
+            }
+        }
         Ok(self
             .locks
             .with_keys_write_sync(&key_refs, || {
@@ -601,15 +605,14 @@ pub(crate) fn run_write_batch(
     items: &[BatchItem],
     sync_wal: bool,
 ) -> Vec<Result<RespValue>> {
-    let mut batch_ov = TxOverlay::new(db);
+    let mut batch_ov = TxOverlay::new_direct_indexed(db);
     let mut results = Vec::with_capacity(items.len());
     let now_ms = engine.now_ms();
     for (meta, args) in items {
-        let mut cmd_ov = TxOverlay::new(&batch_ov);
-        let res = engine.execute_meta_in_overlay_at(&mut cmd_ov, meta, args, now_ms);
-        let delta = cmd_ov.into_delta();
-        if res.is_ok() {
-            batch_ov.merge_delta(delta);
+        let mark = batch_ov.op_len();
+        let res = engine.execute_meta_in_overlay_at(&mut batch_ov, meta, args, now_ms);
+        if res.is_err() {
+            batch_ov.truncate_to(mark);
         }
         results.push(res);
     }

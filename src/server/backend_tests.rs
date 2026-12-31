@@ -168,6 +168,136 @@ async fn srv_backend_03_readonly_get_pipeline_batch_preserves_order_metrics_and_
 }
 
 #[tokio::test]
+async fn srv_backend_04_write_batch_direct_indexed_read_your_writes_and_error_isolation() {
+    let dir = tempdir().expect("tmp");
+    let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open"));
+    let io_pool = Arc::new(StorageWorkerPool::start(2).expect("pool"));
+    let pubsub = Arc::new(PubSubHub::new());
+    let engine = Arc::new(CommandEngine::new(1).expect("engine"));
+    let locks = Arc::new(LockManager::new_standalone(64));
+    let backend = StandaloneBackend::new(
+        Arc::clone(&db),
+        Arc::clone(&io_pool),
+        pubsub,
+        Arc::clone(&engine),
+        locks,
+        false,
+        ScriptKeyValidation::Warn,
+    );
+
+    let set_meta = lookup_bytes(b"SET").expect("SET");
+    let incr_meta = lookup_bytes(b"INCR").expect("INCR");
+    let get_meta = lookup_bytes(b"GET").expect("GET");
+    let hset_meta = lookup_bytes(b"HSET").expect("HSET");
+    let hget_meta = lookup_bytes(b"HGET").expect("HGET");
+    let zadd_meta = lookup_bytes(b"ZADD").expect("ZADD");
+    let zscore_meta = lookup_bytes(b"ZSCORE").expect("ZSCORE");
+
+    let items = vec![
+        (
+            set_meta,
+            vec![Bytes::from_static(b"a"), Bytes::from_static(b"10")],
+        ),
+        (incr_meta, vec![Bytes::from_static(b"a")]),
+        (get_meta, vec![Bytes::from_static(b"a")]),
+        (
+            set_meta,
+            vec![
+                Bytes::from_static(b"bad"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"NX"),
+                Bytes::from_static(b"XX"),
+            ],
+        ),
+        (
+            hset_meta,
+            vec![
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"f"),
+                Bytes::from_static(b"v"),
+            ],
+        ),
+        (incr_meta, vec![Bytes::from_static(b"h")]),
+        (get_meta, vec![Bytes::from_static(b"h")]),
+        (
+            zadd_meta,
+            vec![
+                Bytes::from_static(b"z"),
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"m"),
+            ],
+        ),
+        (
+            set_meta,
+            vec![Bytes::from_static(b"c"), Bytes::from_static(b"3")],
+        ),
+    ];
+    let out = backend
+        .execute_pipeline_batch(items, true)
+        .await
+        .expect("write pipeline");
+    assert_eq!(out.len(), 9);
+    assert_eq!(
+        out[0].as_ref().expect("set"),
+        &RespValue::SimpleString("OK".into())
+    );
+    assert_eq!(out[1].as_ref().expect("incr"), &RespValue::Integer(11));
+    assert_eq!(
+        out[2].as_ref().expect("get sees prior write"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"11")))
+    );
+    assert!(matches!(out[3], Err(Error::Syntax(_))));
+    assert_eq!(out[4].as_ref().expect("hset"), &RespValue::Integer(1));
+    assert!(matches!(out[5], Err(Error::WrongType)));
+    assert!(matches!(out[6], Err(Error::WrongType)));
+    assert_eq!(out[7].as_ref().expect("zadd"), &RespValue::Integer(1));
+    assert_eq!(
+        out[8].as_ref().expect("post-error set"),
+        &RespValue::SimpleString("OK".into())
+    );
+
+    let get = backend
+        .execute_data_cmd(get_meta, &[Bytes::from_static(b"a")])
+        .await
+        .expect("final get a");
+    assert_eq!(get, RespValue::BulkString(Some(Bytes::from_static(b"11"))));
+    assert_eq!(
+        backend
+            .execute_data_cmd(get_meta, &[Bytes::from_static(b"bad")])
+            .await
+            .expect("final get bad"),
+        RespValue::BulkString(None)
+    );
+    assert_eq!(
+        backend
+            .execute_data_cmd(
+                hget_meta,
+                &[Bytes::from_static(b"h"), Bytes::from_static(b"f")]
+            )
+            .await
+            .expect("final hget"),
+        RespValue::BulkString(Some(Bytes::from_static(b"v")))
+    );
+    assert_eq!(
+        backend
+            .execute_data_cmd(
+                zscore_meta,
+                &[Bytes::from_static(b"z"), Bytes::from_static(b"m")]
+            )
+            .await
+            .expect("final zscore"),
+        RespValue::BulkString(Some(Bytes::from_static(b"1")))
+    );
+    assert_eq!(
+        backend
+            .execute_data_cmd(get_meta, &[Bytes::from_static(b"c")])
+            .await
+            .expect("final get c"),
+        RespValue::BulkString(Some(Bytes::from_static(b"3")))
+    );
+}
+
+#[tokio::test]
 async fn srv_backend_02_dbsize_stale_while_revalidate_and_scan_subcommand() {
     let dir = tempdir().expect("tmp");
     let clock = Arc::new(crate::engine::ManualClock::new(10_000));

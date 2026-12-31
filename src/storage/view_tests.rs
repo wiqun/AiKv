@@ -205,34 +205,61 @@ fn tx_overlay_direct_indexed_read_scan_and_truncate() {
 }
 
 #[test]
-fn tx_overlay_delta_merge_and_drop_isolation() {
+fn tx_overlay_direct_truncate_restores_batch_and_approx_bytes() {
     let base = MemStoreView::default();
     base.insert(CfKind::Meta, b"k1", b"v1");
-    let mut batch_ov = TxOverlay::new(&base);
+    let mut ov = TxOverlay::new_direct(&base);
+    ov.put(CfKind::Meta, b"k1".to_vec(), b"v1_next".to_vec());
+    let mark = ov.op_len();
+    let bytes_mark = ov.approx_write_bytes();
+    ov.put(CfKind::Meta, b"k2".to_vec(), b"bad".to_vec());
+    ov.delete(CfKind::Meta, b"k1".to_vec());
+    assert!(ov.op_len() > mark);
+    assert!(ov.approx_write_bytes() > bytes_mark);
+    ov.truncate_to(mark);
+    assert_eq!(ov.op_len(), mark);
+    assert_eq!(ov.approx_write_bytes(), bytes_mark);
+    let batch = ov.into_batch();
+    assert_eq!(batch.len(), mark);
+    assert!(matches!(
+        &batch.ops()[0],
+        StorageOp::Put { key, value, .. } if key == &b"k1".to_vec() && value == b"v1_next"
+    ));
+}
 
-    // 第一条命令成功并合入
-    let mut cmd1 = TxOverlay::new(&batch_ov);
-    cmd1.put(CfKind::Meta, b"k1".to_vec(), b"v1_next".to_vec());
-    cmd1.put(CfKind::Subkey, b"s1".to_vec(), b"sv1".to_vec());
-    let d1 = cmd1.into_delta();
-    batch_ov.merge_delta(d1);
-
-    // 第二条命令读取到前一条的修改, 但随后丢弃 delta 模拟报错回滚
-    let mut cmd2 = TxOverlay::new(&batch_ov);
+#[test]
+fn tx_overlay_direct_indexed_batch_rollback_and_visibility() {
+    let base = MemStoreView::default();
+    base.insert(CfKind::Meta, b"k1", b"v1");
+    let mut ov = TxOverlay::new_direct_indexed(&base);
+    ov.put(CfKind::Meta, b"k1".to_vec(), b"v1_next".to_vec());
+    ov.put(CfKind::Subkey, b"s1".to_vec(), b"sv1".to_vec());
+    let mark = ov.op_len();
+    let bytes_mark = ov.approx_write_bytes();
+    ov.put(CfKind::Meta, b"k2".to_vec(), b"bad".to_vec());
+    ov.delete(CfKind::Meta, b"k1".to_vec());
     assert_eq!(
-        cmd2.get_pinned(CfKind::Meta, b"k1").expect("read1"),
+        ov.get_pinned(CfKind::Meta, b"k2").expect("k2"),
+        Some(Bytes::from_static(b"bad"))
+    );
+    assert_eq!(ov.get_pinned(CfKind::Meta, b"k1").expect("k1"), None);
+    ov.truncate_to(mark);
+    assert_eq!(ov.op_len(), mark);
+    assert_eq!(ov.approx_write_bytes(), bytes_mark);
+    assert_eq!(
+        ov.get_pinned(CfKind::Meta, b"k1").expect("k1 restored"),
         Some(Bytes::from_static(b"v1_next"))
     );
-    cmd2.put(CfKind::Meta, b"k1".to_vec(), b"bad".to_vec());
-    let d2 = cmd2.into_delta();
-    drop(d2);
-
     assert_eq!(
-        batch_ov.get_pinned(CfKind::Meta, b"k1").expect("still1"),
-        Some(Bytes::from_static(b"v1_next"))
+        ov.get_pinned(CfKind::Meta, b"k2").expect("k2 rolled back"),
+        None
     );
-    let batch = batch_ov.into_batch();
-    assert_eq!(batch.len(), 2);
+    assert_eq!(
+        ov.get_pinned(CfKind::Subkey, b"s1").expect("s1 kept"),
+        Some(Bytes::from_static(b"sv1"))
+    );
+    let batch = ov.into_batch();
+    assert_eq!(batch.len(), mark);
 }
 
 #[test]

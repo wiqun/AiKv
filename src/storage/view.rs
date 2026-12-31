@@ -79,12 +79,6 @@ enum OverlayEntry {
     Delete,
 }
 
-/// 无生命周期绑定的 `TxOverlay` 增量写集, 供单批多命令隔离执行后合并.
-#[derive(Debug, Default)]
-pub struct OverlayDelta {
-    cfs: [BTreeMap<Vec<u8>, OverlayEntry>; 3],
-}
-
 enum OverlayBase<'a> {
     Borrowed(&'a dyn StoreView),
     Owned(Arc<dyn StoreView>),
@@ -186,19 +180,40 @@ impl<'a> TxOverlay<'a> {
         }
     }
 
-    /// 截断到此前记录的操作数, 并重建直写索引 (用于批内单条命令报错回滚).
+    /// 截断到此前记录的操作数并重建直写索引, 同时校正估算写字节账 (用于批内单条命令报错回滚).
+    /// `DirectIndexed` 与 `Direct` 支持精确截断; `Map` 去重覆盖层请使用保存点回滚.
     pub fn truncate_to(&mut self, len: usize) {
-        if let OverlayStorage::DirectIndexed { batch, index } = &mut self.storage {
-            batch.truncate(len);
-            for map in index.iter_mut() {
-                map.clear();
-            }
-            for (idx, op) in batch.ops().iter().enumerate() {
-                if let StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key } = op {
-                    index[*cf as usize].insert(key.clone(), idx);
+        let mut new_approx = self.approx_write_bytes;
+        match &mut self.storage {
+            OverlayStorage::DirectIndexed { batch, index } => {
+                if len >= batch.len() {
+                    return;
                 }
+                batch.truncate(len);
+                for map in index.iter_mut() {
+                    map.clear();
+                }
+                let mut total = 0usize;
+                for (idx, op) in batch.ops().iter().enumerate() {
+                    total = total.saturating_add(storage_op_write_bytes(op));
+                    if let StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key } = op {
+                        index[*cf as usize].insert(key.clone(), idx);
+                    }
+                }
+                new_approx = total;
             }
+            OverlayStorage::Direct(batch) => {
+                if len >= batch.len() {
+                    return;
+                }
+                batch.truncate(len);
+                new_approx = batch.ops().iter().fold(0usize, |acc, op| {
+                    acc.saturating_add(storage_op_write_bytes(op))
+                });
+            }
+            OverlayStorage::Map(_) => {}
         }
+        self.approx_write_bytes = new_approx;
     }
 
     /// 开启批内单条脚本保存点: 记录后续覆盖层变更前镜像, 支持单条报错精确回滚.
@@ -287,37 +302,6 @@ impl<'a> TxOverlay<'a> {
         }
     }
 
-    /// 导出无生命周期绑定的增量写集 (用于多命令合批时释放对基底 `TxOverlay` 的借用).
-    pub fn into_delta(self) -> OverlayDelta {
-        match self.storage {
-            OverlayStorage::Map(cfs) => OverlayDelta { cfs },
-            OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => {
-                let mut cfs = [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()];
-                for op in batch.into_ops() {
-                    match op {
-                        StorageOp::Put { cf, key, value } => {
-                            cfs[cf as usize].insert(key, OverlayEntry::Put(value));
-                        }
-                        StorageOp::Delete { cf, key } => {
-                            cfs[cf as usize].insert(key, OverlayEntry::Delete);
-                        }
-                        StorageOp::DeleteRange { .. } => {}
-                    }
-                }
-                OverlayDelta { cfs }
-            }
-        }
-    }
-
-    /// 将子命令产出的 `OverlayDelta` 合并入当前覆盖层.
-    pub fn merge_delta(&mut self, delta: OverlayDelta) {
-        if let OverlayStorage::Map(cfs) = &mut self.storage {
-            for (dst, src) in cfs.iter_mut().zip(delta.cfs) {
-                dst.extend(src);
-            }
-        }
-    }
-
     pub fn into_batch(self) -> StorageBatch {
         match self.storage {
             OverlayStorage::Direct(batch) | OverlayStorage::DirectIndexed { batch, .. } => batch,
@@ -400,6 +384,14 @@ impl<'a> TxOverlay<'a> {
                 )
             }
         }
+    }
+}
+
+fn storage_op_write_bytes(op: &StorageOp) -> usize {
+    match op {
+        StorageOp::Put { key, value, .. } => key.len().saturating_add(value.len()),
+        StorageOp::Delete { key, .. } => key.len(),
+        StorageOp::DeleteRange { start, end, .. } => start.len().saturating_add(end.len()),
     }
 }
 

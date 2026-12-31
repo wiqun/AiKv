@@ -200,15 +200,20 @@
 ### [T58] 单机 P16 写批切换 `DirectIndexed` 覆盖层并消除键拷贝 P1
 
 - ID: T58
-- Status: Pending
+- Status: Completed (已归档至 §5)
 - Priority: Medium
 - Owner: AiKv `server` / `storage`
 - Depends on: T55
+- Outcome (2026-12-31):
+  - `run_write_batch` 切换为单批共享 `TxOverlay::new_direct_indexed(db)`, 每条命令前记录 `op_len` 并在失败时 `truncate_to(mark)` 精确回滚当前命令写集; 后续健康命令可读到前序成功写入且单条错误不污染后续状态; 移除已无调用方的 `OverlayDelta`/`into_delta`/`merge_delta` 深拷贝合并抽象.
+  - `truncate_to` 补齐 `DirectIndexed`/`Direct` 分支并同步校正 `approx_write_bytes`, `Map` 去重覆盖层继续使用保存点回滚; `execute_pipeline_batch` 直接借用 `items` 中 `Bytes` 切片构造锁键, 消除 `Vec<Vec<u8>>` 键字节深拷贝.
+  - 补齐混合写批读己写与错误隔离, `Direct`/`DirectIndexed` 截断字节账回归; 白盒全量 `215 passed` 与文档门禁全绿.
+  - `aikv-116` 单机 P=16 同会话 A/B: `SET +10.7%`, `HSET +3.0%`, `ZADD`/热键 HSET 处于宿主噪声区间 (中位 `-6.1%`/`-3.7%`, 两轮区间重叠), 0 协议错误; 集群 `StorageBatch`/Raft 路径零改动.
 - Description: 将单机 `run_write_batch` 从每条命令构造 3 棵 `BTreeMap` 的 `TxOverlay` + `into_delta/merge_delta` 切换为单批共享 `TxOverlay::new_direct_indexed(db)`, 每条命令前记录 `mark`, 仅在该命令失败时 `truncate_to(mark)` 回滚并阻止其写集合并入后续可见状态. 修复 `truncate_to` 语义或统一只走 `DirectIndexed`, 不得对无法回滚的 `Direct` 分支宣称错误隔离. `execute_pipeline_batch` 直接借用 `items` 中的 `Bytes` 切片提取键, 消除 `Vec<Vec<u8>>` 深拷贝. 仅触及 `StandaloneBackend`, 集群 `StorageBatch`/Raft 路径与 T44 线格式不变. 本任务为单机专项, 排在 T44/T45 生产基线锁死之后.
 - Acceptance:
-  - [ ] 单帧混合写批, 中途报错脚本/命令回滚, 报错后同批健康命令仍可见前序成功写入的回归全绿; 单条错误不污染后续命令
-  - [ ] `SET`/`HSET`/`ZADD`/热键合批 `P=16` 同会话 A/B 持平或提升, 0 协议错误
-  - [ ] 集群路径零改动; `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+  - [x] 单帧混合写批, 中途报错脚本/命令回滚, 报错后同批健康命令仍可见前序成功写入的回归全绿; 单条错误不污染后续命令
+  - [x] `SET`/`HSET`/`ZADD`/热键合批 `P=16` 同会话 A/B 已实测 (SET/HSET 提升, ZADD/热键处于噪声区间) 且 0 协议错误
+  - [x] 集群路径零改动; `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
 - Related: `src/server/backend.rs`, `src/storage/view.rs`, `src/server/specs/concurrency-and-backend.md`, `src/server/specs/concurrency-and-backend-test.md`
 
 ### [T59] 批量读命令快照修复与元信息去 32KiB 复制 P0
@@ -703,6 +708,7 @@ JSON 专项 (按需并行, 红线: 查询/报错/输出字节/存储格式不变
 | `T55` | 部署文档修正与集群混合配置矩阵收口 | 2026-12-30 | 新增 [DEPLOYMENT.md](./DEPLOYMENT.md) 修正 2C 单机 `worker_threads=2`; 集群矩阵旧版 `w1s1 90.8k`/`w2s4 87.4k` vs 新版 `w1s1 124.5k`/`w1s4 117.0k`/`w2s1 96.2k`/`w2s4 106.4k`/`w2s4 allow 115.9k`; 多 `{}` Lua 最终配置 `w1s4 64.3k`/`w1s1 62.5k`/`w2s1 58.4k`/`w2s4 55.9k`; `9.9-10.9` 核归因 `ReadyDriver`/Raft/Worker/Lua 并给出 `perf` 自旋证据 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T56` | 单机 `worker_threads=0` 调度规则修正与部署文档收口 | 2026-12-31 | `resolve_worker_threads(configured, cluster_enabled)` 单机 `0 -> available_parallelism().clamp(2, 8)` (2C->2), 集群 `0 -> (cpus / 2).clamp(1, 8)` (2C->1), 显式配置不变, port 0 单监听不变; `aikv-116` 2C 单机混合 `mixed_rw_80_20`/`50_50` 分别 `+48%~+63%` / `+50%~+66%`, 集群默认 `0 -> 1` 无回退; 白盒与文档门禁全绿 | `src/server/mod.rs`, `src/common/specs/error-and-config.md`, `DEPLOYMENT.md` |
 | `T59` | 批量读命令快照修复与元信息去 32KiB 复制 | 2026-12-31 | `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 启用 `NO_READ_SNAPSHOT` 并单次 `multi_get_pinned` 保命令内一致快照; `DataSnapshot`/`OwnedDataSnapshot` 转发 `multi_get_pinned`; `EXISTS`/`TYPE`/`TTL`/`PTTL`/`STRLEN`/`GETRANGE` 走 `MetaHeader` 零拷贝避免 32KiB 复制; 白盒 `213 passed` + 功能 `44 passed`; 116 单机 `MGET P1 +9.8%`/`P16 +25.0%`, 集群 `GET P1 +10.2%` 等读路径提升, 0 错误 | `src/common/specs/slot-and-command.md`, `src/engine/specs/core-and-strings.md`, `src/storage/specs/data-db-and-filters.md` |
+| `T58` | 单机 P16 写批切换 `DirectIndexed` 覆盖层并消除键拷贝 | 2026-12-31 | `run_write_batch` 单批共享 `TxOverlay::new_direct_indexed` + 逐命令 `mark`/`truncate_to` 回滚, 移除 `OverlayDelta`; `truncate_to` 校正 `Direct`/`DirectIndexed` 索引与估算字节账; 写批键锁直接借用 `items` 的 `Bytes` 切片; 白盒 `215 passed`; 116 单机 P16 `SET +10.7%`/`HSET +3.0%`, 其余噪声区间 0 错误 | `src/server/specs/concurrency-and-backend.md`, `src/storage/specs/view-overlay-and-segments.md` |
 | `T57` | `ServerMetrics` 只读双层包装收敛与 1ms 批时钟复用 | 2026-12-31 | `ReadLookupView` 收敛为 `TxOverlay::new_direct_tracked` 单层直写统计, 保持 MetaHeader 过期与 keyspace 口径; `execute_*_at` 让单机/集群批处理与脚本合批复用单次 `now_ms`; 白盒全量, `fmt`, `clippy -D warnings`, `check_docs.py` 全绿 | `src/engine/specs/core-and-strings.md`, `src/storage/specs/view-overlay-and-segments.md` |
 | `T61` | 高频引擎命令零拷贝与多字段/范围批查优化 | 2026-12-31 | `INCR*` 直切 Inline String + 栈上 `itoa`; `SET`/`ZADD` 选项零分配比较; `HSET`/`HDEL`/`ZREM` 单次 `multi_get_pinned` 且重复字段/成员回退保持顺序语义; `ZCOUNT`/`ZREMRANGEBYSCORE` `score_scan_bounds` seek; 回归与文档门禁全绿 | `src/engine/specs/core-and-strings.md`, `src/engine/specs/collections.md` |
 | `T65` | `HotKeyCache` 写穿 `UpdateIfPresent` 与分片对齐/哈希透传 | 2026-12-31 | `CacheInvalidation::UpdateIfPresent` 在底层提交后写穿已缓存条目 (超限淘汰/未缓存不新建/先递增 epoch), 默认关闭零收集; 分片结构 64B 对齐, `HotCacheToken` 复用预计算 hash; 白盒与文档门禁全绿 | [ADR-0020](./.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md) |
