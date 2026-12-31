@@ -164,15 +164,19 @@
 ### [T56] 单机 `worker_threads=0` 调度规则修正与部署文档收口 P0
 
 - ID: T56
-- Status: Pending
+- Status: Completed (已归档至 §5)
 - Priority: High
 - Owner: AiKv `server` / docs
 - Depends on: T55
+- Outcome (2026-12-31):
+  - 拆出 `resolve_worker_threads(configured, cluster_enabled)` 与纯函数 `resolve_worker_threads_for_cpus`: 显式非零保持原值; `0` 时单机 `available_parallelism().clamp(2, 8)` (2C -> 2), 集群 `(cpus / 2).clamp(1, 8)` (2C -> 1); `prepare_worker_listeners` 按模式传入标志, `bind` 端口 `0` 保持单监听不变.
+  - 补充 2C/4C/8C 单机与 2C/4C 集群, 显式配置与 `port 0` 单测; 同步 `DEPLOYMENT.md` 与配置/生命周期契约.
+  - `aikv-116` 2C 单机混合 A/B: `mixed_rw_80_20` `40.5k/40.9k -> 59.8k/66.6k` (`+48%~+63%`), `mixed_rw_50_50` `29.1k/31.0k -> 43.6k/51.4k` (`+50%~+66%`); 集群默认 `0 -> 1` 保持原行为, `evalsha/get` 无回退; 白盒全量, `fmt`, `clippy -D warnings`, `check_docs.py` 全绿.
 - Description: 修复 `prepare_worker_listeners` 无条件复用集群减半规则导致的单机 2C 默认只开 1 Worker 问题. 拆出 `resolve_worker_threads(configured, cluster_enabled)`: 单机 `configured == 0` 按 `available_parallelism().clamp(2, 8)`; 集群 `configured == 0` 保持 `(cpus / 2).clamp(1, 8)`; 显式非零配置保持不变; `addr.port() == 0` 测试单监听行为保持不变. 同步删除 `DEPLOYMENT.md` 中 `或保持 0 按 2C 自动识别` 的错误措辞, 更新 `error-and-config.md` 对 `0` 的模式语义说明.
 - Acceptance:
-  - [ ] 纯函数单测覆盖 2C/4C/8C 单机, 2C/4C 集群, 显式配置与 port 0; 2C 单机 `0 -> 2`, 2C 集群 `0 -> 1`
-  - [ ] `DEPLOYMENT.md` 与配置 spec 一致; 2C 单机混合场景 A/B 无回退, 集群混合与 `ReadyDriver` 行为零变化
-  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+  - [x] 纯函数单测覆盖 2C/4C/8C 单机, 2C/4C 集群, 显式配置与 port 0; 2C 单机 `0 -> 2`, 2C 集群 `0 -> 1`
+  - [x] `DEPLOYMENT.md` 与配置 spec 一致; 2C 单机混合场景 A/B 无回退, 集群混合与 `ReadyDriver` 行为零变化
+  - [x] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
 - Related: `src/server/mod.rs`, `src/common/specs/error-and-config.md`, `DEPLOYMENT.md`, `.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md`
 
 ### [T57] `ServerMetrics` 只读双层包装收敛与 1ms 粗时钟 P1
@@ -692,6 +696,7 @@ JSON 专项 (按需并行, 红线: 查询/报错/输出字节/存储格式不变
 | `T53` | `key_validation=warn` 日志聚合限流与指标保留 | 2026-12-30 | `WarnLimiter` 首次立即输出 + `1000ms` 窗口最多一条并携带 `suppressed_warnings`; 逐次累计指标与 `reject` fatal 不变; `bench-host` 未声明混合 `87.0k -> 101.9k ops/s` (`+17.1%`), `2s` 日志 `12.2 -> 0.2 MiB`; 白盒 `warn` 限流与拒绝回归全绿 | [ADR-0025](./.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md) |
 | `T54` | 单机同槽 Lua 跨连接合批与 `ReadyDriver` 自旋让渡 | 2026-12-30 | 新增 `StandaloneScriptCoalescer` 保持槽级 `SlotLock::write` 串行合批: 单机同 `{}` `128c` Lua `5.3k-5.9k -> 50k-64k ops/s` (`9x-11x`); 2C 单机 `worker_threads 1 -> 2` 混合 `48.3k -> 88.1k` (`+82%`); `ReadyDriver` 保留 `500us` 自旋并每 `4096` 次 `yield`: 集群多 `{}` Lua `50.2k -> 61.0k-62.0k` (`+22%`, P50 `2.08 -> 1.75ms`, P99 `7.4 -> 5.0ms`), `c=1` 无回退; 未改动 `T37` 否决与锁语义 | [ADR-0025](./.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md), [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T55` | 部署文档修正与集群混合配置矩阵收口 | 2026-12-30 | 新增 [DEPLOYMENT.md](./DEPLOYMENT.md) 修正 2C 单机 `worker_threads=2`; 集群矩阵旧版 `w1s1 90.8k`/`w2s4 87.4k` vs 新版 `w1s1 124.5k`/`w1s4 117.0k`/`w2s1 96.2k`/`w2s4 106.4k`/`w2s4 allow 115.9k`; 多 `{}` Lua 最终配置 `w1s4 64.3k`/`w1s1 62.5k`/`w2s1 58.4k`/`w2s4 55.9k`; `9.9-10.9` 核归因 `ReadyDriver`/Raft/Worker/Lua 并给出 `perf` 自旋证据 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
+| `T56` | 单机 `worker_threads=0` 调度规则修正与部署文档收口 | 2026-12-31 | `resolve_worker_threads(configured, cluster_enabled)` 单机 `0 -> available_parallelism().clamp(2, 8)` (2C->2), 集群 `0 -> (cpus / 2).clamp(1, 8)` (2C->1), 显式配置不变, port 0 单监听不变; `aikv-116` 2C 单机混合 `mixed_rw_80_20`/`50_50` 分别 `+48%~+63%` / `+50%~+66%`, 集群默认 `0 -> 1` 无回退; 白盒与文档门禁全绿 | `src/server/mod.rs`, `src/common/specs/error-and-config.md`, `DEPLOYMENT.md` |
 | `T57` | `ServerMetrics` 只读双层包装收敛与 1ms 批时钟复用 | 2026-12-31 | `ReadLookupView` 收敛为 `TxOverlay::new_direct_tracked` 单层直写统计, 保持 MetaHeader 过期与 keyspace 口径; `execute_*_at` 让单机/集群批处理与脚本合批复用单次 `now_ms`; 白盒全量, `fmt`, `clippy -D warnings`, `check_docs.py` 全绿 | `src/engine/specs/core-and-strings.md`, `src/storage/specs/view-overlay-and-segments.md` |
 | `T61` | 高频引擎命令零拷贝与多字段/范围批查优化 | 2026-12-31 | `INCR*` 直切 Inline String + 栈上 `itoa`; `SET`/`ZADD` 选项零分配比较; `HSET`/`HDEL`/`ZREM` 单次 `multi_get_pinned` 且重复字段/成员回退保持顺序语义; `ZCOUNT`/`ZREMRANGEBYSCORE` `score_scan_bounds` seek; 回归与文档门禁全绿 | `src/engine/specs/core-and-strings.md`, `src/engine/specs/collections.md` |
 | `T65` | `HotKeyCache` 写穿 `UpdateIfPresent` 与分片对齐/哈希透传 | 2026-12-31 | `CacheInvalidation::UpdateIfPresent` 在底层提交后写穿已缓存条目 (超限淘汰/未缓存不新建/先递增 epoch), 默认关闭零收集; 分片结构 64B 对齐, `HotCacheToken` 复用预计算 hash; 白盒与文档门禁全绿 | [ADR-0020](./.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md) |

@@ -63,6 +63,46 @@ impl TestRespClient {
     }
 }
 
+#[test]
+fn srv_worker_01_resolve_threads_matrix_and_explicit_override() {
+    for &(cpus, expected) in &[(1, 2), (2, 2), (4, 4), (8, 8), (16, 8)] {
+        assert_eq!(
+            resolve_worker_threads_for_cpus(0, false, cpus),
+            expected,
+            "standalone cpus={cpus}"
+        );
+    }
+    for &(cpus, expected) in &[(1, 1), (2, 1), (4, 2), (8, 4), (16, 8), (32, 8)] {
+        assert_eq!(
+            resolve_worker_threads_for_cpus(0, true, cpus),
+            expected,
+            "cluster cpus={cpus}"
+        );
+    }
+    assert_eq!(resolve_worker_threads_for_cpus(3, false, 8), 3);
+    assert_eq!(resolve_worker_threads_for_cpus(5, true, 2), 5);
+
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    assert_eq!(resolve_worker_threads(0, false), cpus.clamp(2, 8));
+    assert_eq!(resolve_worker_threads(0, true), (cpus / 2).clamp(1, 8));
+    assert_eq!(resolve_cluster_worker_threads(0), (cpus / 2).clamp(1, 8));
+}
+
+#[test]
+fn srv_worker_02_port_zero_keeps_single_listener_in_both_modes() {
+    for cluster_enabled in [false, true] {
+        let cfg = crate::common::ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            worker_threads: 4,
+            ..Default::default()
+        };
+        let (addr, listeners) =
+            prepare_worker_listeners(&cfg, cluster_enabled).expect("bind port 0");
+        assert_eq!(listeners.len(), 1);
+        assert_ne!(addr.port(), 0);
+    }
+}
+
 #[tokio::test]
 async fn srv_net_01_resp2_resp3_pipeline_and_large_1_5mib_payload() {
     let dir = tempdir().expect("tmp");

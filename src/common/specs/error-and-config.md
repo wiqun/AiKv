@@ -79,7 +79,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 | :--- | :--- | :--- | :--- |
 | `bind` | `String` | `"127.0.0.1:6379"` | 非空字符串 |
 | `max_clients` | `usize` | `10_000` | `>= 1` |
-| `worker_threads` | `usize` | `0` | `0` 表示按可用 CPU 核数自动创建 `SO_REUSEPORT` `WorkerRuntime` |
+| `worker_threads` | `usize` | `0` | `0` 按模式自动解析 `SO_REUSEPORT` `WorkerRuntime` 数量: 单机 `available_parallelism().clamp(2, 8)`, 集群 `(cpus / 2).clamp(1, 8)`; 显式非零按配置; `bind` 端口为 `0` 时保持单监听 |
 | `storage_worker_threads` | `usize` | `8` | `>= 1` |
 | `script_worker_threads` | `usize` | `4` | `>= 1` |
 | `key_lock_buckets` | `usize` | `4096` | `>= 64` 且为 2 的幂 |

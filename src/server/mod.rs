@@ -264,7 +264,7 @@ impl AiKvServer {
             cfg.storage.sync_wal,
             cfg.script.key_validation,
         )));
-        let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
+        let (local_addr, listeners) = prepare_worker_listeners(&cfg.server, false)?;
         Self::start_with_listeners(ServerStartup {
             cfg,
             config_file,
@@ -520,7 +520,7 @@ async fn start_cluster_server(
     scripts: Arc<ScriptRuntime>,
     locks: Arc<LockManager>,
 ) -> Result<AiKvServer> {
-    let (local_addr, listeners) = prepare_worker_listeners(&cfg.server)?;
+    let (local_addr, listeners) = prepare_worker_listeners(&cfg.server, true)?;
     let consensus_threads = resolve_cluster_worker_threads(cfg.cluster.consensus_threads);
     let consensus_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(consensus_threads)
@@ -560,16 +560,31 @@ async fn start_cluster_server(
 }
 
 fn resolve_cluster_worker_threads(configured: usize) -> usize {
+    resolve_worker_threads(configured, true)
+}
+
+/// 解析 `WorkerRuntime` 监听线程数: 显式配置优先; `0` 时单机按可用核数 `2..=8`, 集群按减半规则 `1..=8`.
+fn resolve_worker_threads(configured: usize, cluster_enabled: bool) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    resolve_worker_threads_for_cpus(configured, cluster_enabled, cpus)
+}
+
+fn resolve_worker_threads_for_cpus(configured: usize, cluster_enabled: bool, cpus: usize) -> usize {
     if configured > 0 {
-        configured
+        return configured;
+    }
+    if cluster_enabled {
+        // 集群 2C 容器收敛至 1 线程, 避免 Worker/Consensus/ReadyDriver 争抢 2 核.
+        (cpus / 2).clamp(1, 8)
     } else {
-        // T33: 2C 容器收敛至 1 线程避免 Worker/Consensus/ReadyDriver 6 线程抢 2 核; 4C+ 仍保持 2..=8.
-        (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 8)
+        // 高核数机型也限制在 8 线程内.
+        cpus.clamp(2, 8)
     }
 }
 
 fn prepare_worker_listeners(
     srv_cfg: &crate::common::ServerConfig,
+    cluster_enabled: bool,
 ) -> Result<(SocketAddr, Vec<std::net::TcpListener>)> {
     let addr =
         srv_cfg.bind.to_socket_addrs()?.next().ok_or_else(|| {
@@ -581,7 +596,7 @@ fn prepare_worker_listeners(
         let actual = std_listener.local_addr()?;
         return Ok((actual, vec![std_listener]));
     }
-    let count = resolve_cluster_worker_threads(srv_cfg.worker_threads);
+    let count = resolve_worker_threads(srv_cfg.worker_threads, cluster_enabled);
     let mut listeners = Vec::with_capacity(count);
     for _ in 0..count {
         listeners.push(bind_reuseport_listener(addr, 1024)?);

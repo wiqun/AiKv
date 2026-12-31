@@ -14,6 +14,7 @@ flowchart LR
 ```
 
 - 每条连接配置 `tcp_nodelay`, 并按 `ServerConfig` 参数构造 `RespParser` (`proto_max_bulk_len`, `proto_max_buffer_size`, `proto_max_parse_depth`), 受最大连接数信号量保护.
+- `SO_REUSEPORT` `WorkerRuntime` 监听数量: `worker_threads > 0` 按显式配置; `0` 时单机取 `available_parallelism().clamp(2, 8)` (2C 容器为 `2`), 集群取 `(cpus / 2).clamp(1, 8)` (2C 节点为 `1`); `bind` 端口为 `0` 时保持单监听用于测试探测.
 - 每次 `stream.read` 后调用 `parser.feed`, 循环 `parser.parse_next()` 消费当前读缓冲内的全部完整帧, 依次执行并将响应编码写入同一发送缓冲后一次性 `write_all` 刷出.
 - 支持 `read_timeout_ms` / `idle_timeout_ms` 超时断开, 协议解析错误先回写 `-ERR protocol error: ...` 再关闭连接.
 

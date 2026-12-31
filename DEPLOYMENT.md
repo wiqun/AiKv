@@ -21,7 +21,7 @@ sync_wal = false
 key_validation = "warn"
 ```
 
-- **`worker_threads` 必须显式设为 `2`** (或保持 `0` 按 2C 自动识别); 不要写死为 `1`.
+- **`worker_threads` 推荐显式设为 `2`**; 默认 `0` 在单机模式下按 `available_parallelism().clamp(2, 8)` 自动解析 (`2C -> 2`), 集群模式按 `(cpus / 2).clamp(1, 8)` 解析 (`2C -> 1`); 不要写死为 `1`.
   - `bench-host` 2C 单机 `128` 连接同槽写型 `Lua` 实测: `worker_threads = 1 -> 2` 后, `82% GET + 18% EVALSHA` 混合场景 `48.3k -> 88.1k ops/s` (`+82%`, P50 `2.08 -> 1.15 ms`); 100% `EVALSHA` 场景 `28.9k -> 49.9k ops/s` (`+73%`).
   - 单机写型 `Lua` 在 `key_validation != reject` 时使用 `SlotLock::write` 覆盖同槽派生键; 同槽并发请求由 `StandaloneScriptCoalescer` 按槽队列串行合批并单次 `apply_batch_owned` 提交, 保持锁语义不变. `bench-host` 2C 单机同 `{}` 槽 `128` 连接 `EVALSHA INCR` 实测 `5.3k-5.9k -> 50k-64k ops/s` (`9x-11x`), P50 `22.7 ms -> 1.7-2.1 ms`.
 - `script_worker_threads` 默认 `4`; 轻脚本吞吐较高时可按实际 Lua CPU 占用增减, 进程内每个脚本线程独占一个 `LuaSandbox`.
@@ -50,7 +50,7 @@ raft_sync_log = true
 disable_data_wal = false
 ```
 
-- **集群 2C 节点推荐 `worker_threads = 1`**, 将 CPU 留给单线程 `ReadyDriver` 与 Raft 工作线程. 2C 节点同时运行 `worker_threads = 2` 会与共识驱动争抢 CPU, 实测下降:
+- **集群 2C 节点推荐 `worker_threads = 1`** (默认 `0` 时集群规则 `(cpus / 2).clamp(1, 8)` 在 2C 节点同样解析为 `1`), 将 CPU 留给单线程 `ReadyDriver` 与 Raft 工作线程. 2C 节点同时运行 `worker_threads = 2` 会与共识驱动争抢 CPU, 实测下降:
   - `bench-host` 6 节点 `6x2C/2G` 混合矩阵 (`82% GET + 18% EVALSHA`, `128` 连接, P=1): 旧版 `20261224-1` `w1s1 = 90.8k`, `w2s4 = 87.4k`; 修复后推荐 `w1s1 = 124.5k`, `w1s4 = 117.0k`, `w2s1 = 96.2k`, `w2s4 = 106.4k`, `w2s4 allow = 115.9k` (`errors = 0`).
   - 最终版本多 `{}`/多 `DataGroup` 纯写型 `Lua` (`128` 连接, 100% `EVALSHA INCR`): `w1s4 = 64.3k`, `w1s1 = 62.5k`, `w2s1 = 58.4k`, `w2s4 = 55.9k`.
   - 结论: `worker_threads = 2` + `script_worker_threads = 4` 可运行且无协议错误, 但在 2C 集群不是最优; 若必须使用 `worker_threads = 2`, 应成对配置 `script_worker_threads = 4` 以承接脚本并发. 常规 2C 集群采用 `worker_threads = 1` + `script_worker_threads = 4`.
