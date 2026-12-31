@@ -1,6 +1,6 @@
 # AiKv / AiDb 优化 TODO
 
-- 更新时间: 2026-12-29
+- 更新时间: 2026-12-31
 - 范围: `AiKv` 主仓与上游 `../AiDb`
 - 基线压测机: `bench-host` (`6x2C/2G` 集群, `v3.1-fixed`)
 - 当前约定: 二进制默认保持 `raft_sync_log=true`, `replication_factor=3`, `hot_cache_bytes=0`, `io_backend=posix` 与单机 WAL 不变; 内部集群模板 `cluster-6`/`cluster-3` 显式开启 `disable_data_wal=true`; 所有默认变更与 opt-in 演进必须补齐故障矩阵与同会话多轮压测证据
@@ -160,6 +160,210 @@
 - Acceptance:
   - [ ] 输出 ADR, 编码/迁移/滚动升级方案与量化的业务收益门槛; 未确认业务需求前不实现
 - Related: `src/engine/json/`, `src/storage/`, `TODO.md` T44
+
+### [T56] 单机 `worker_threads=0` 调度规则修正与部署文档收口 P0
+
+- ID: T56
+- Status: Pending
+- Priority: High
+- Owner: AiKv `server` / docs
+- Depends on: T55
+- Description: 修复 `prepare_worker_listeners` 无条件复用集群减半规则导致的单机 2C 默认只开 1 Worker 问题. 拆出 `resolve_worker_threads(configured, cluster_enabled)`: 单机 `configured == 0` 按 `available_parallelism().clamp(2, 8)`; 集群 `configured == 0` 保持 `(cpus / 2).clamp(1, 8)`; 显式非零配置保持不变; `addr.port() == 0` 测试单监听行为保持不变. 同步删除 `DEPLOYMENT.md` 中 `或保持 0 按 2C 自动识别` 的错误措辞, 更新 `error-and-config.md` 对 `0` 的模式语义说明.
+- Acceptance:
+  - [ ] 纯函数单测覆盖 2C/4C/8C 单机, 2C/4C 集群, 显式配置与 port 0; 2C 单机 `0 -> 2`, 2C 集群 `0 -> 1`
+  - [ ] `DEPLOYMENT.md` 与配置 spec 一致; 2C 单机混合场景 A/B 无回退, 集群混合与 `ReadyDriver` 行为零变化
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/server/mod.rs`, `src/common/specs/error-and-config.md`, `DEPLOYMENT.md`, `.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md`
+
+### [T57] `ServerMetrics` 分片去伪共享与时钟/只读包装瘦身 P1
+
+- ID: T57
+- Status: Pending
+- Priority: High
+- Owner: AiKv `server` / `engine` / `common`
+- Depends on: T56
+- Description: 先做低风险部分: 顶层未分片热计数 (`total_commands`, `net_input_bytes`, `net_output_bytes`, `keyspace_hits/keyspace_misses`, `cmd_stats.calls` 外层) 改为 cache-line padding 或复用 `aidb::common::ShardedCounter`; `PaddedCmdStat` 已对齐的字段保留; `CommandEngine` 提供按批次复用的 1ms 粗时钟用于 TTL/过期判断, 但 `TIME` 命令与秒/微秒输出精度不变, 慢日志/metrics 计时语义不得丢失. 只读路径的 `ReadLookupView + TxOverlay` 双层包装与重复 `MetaHeader` 解码在等价测试通过后再收敛为单层. 将 `duration` 直方图 `1/64` 采样列为独立可选 gate, 仅在 `INFO commandstats` 契约与测试同步更新且确认可接受精度变化后实施, 不作为默认前提.
+- Acceptance:
+  - [ ] `INFO` 全字段, errorstats, commandstats/latencystats, slowlog, TTL 边界与 `ManualClock` 测试全绿; 非采样方案不改变既有统计口径
+  - [ ] 单机 P=1/P=16 小值读写与集群 `LeaseRead` 读 A/B 持平或提升; 集群 Worker CPU 不劣化
+  - [ ] 若实施直方图采样, 同步更新 `info-sections` spec/test 并保留可回滚配置; 否则不引入
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/common/metrics.rs`, `src/server/dispatcher.rs`, `src/engine/mod.rs`, `src/engine/context.rs`, `src/server/specs/info-sections.md`, `src/server/specs/info-sections-test.md`
+
+### [T58] 单机 P16 写批切换 `DirectIndexed` 覆盖层并消除键拷贝 P0
+
+- ID: T58
+- Status: Pending
+- Priority: High
+- Owner: AiKv `server` / `storage`
+- Depends on: T56
+- Description: 将单机 `run_write_batch` 从每条命令构造 3 棵 `BTreeMap` 的 `TxOverlay` + `into_delta/merge_delta` 切换为单批共享 `TxOverlay::new_direct_indexed(db)`, 每条命令前记录 `mark`, 仅在该命令失败时 `truncate_to(mark)` 回滚并阻止其写集合并入后续可见状态. 修复 `truncate_to` 语义或统一只走 `DirectIndexed`, 不得对无法回滚的 `Direct` 分支宣称错误隔离. `execute_pipeline_batch` 直接借用 `items` 中的 `Bytes` 切片提取键, 消除 `Vec<Vec<u8>>` 深拷贝. 仅触及 `StandaloneBackend`, 集群 `StorageBatch`/Raft 路径与 T44 线格式不变.
+- Acceptance:
+  - [ ] 单帧混合写批, 中途报错脚本/命令回滚, 报错后同批健康命令仍可见前序成功写入的回归全绿; 单条错误不污染后续命令
+  - [ ] `SET`/`HSET`/`ZADD`/热键合批 `P=16` 同会话 A/B 持平或提升, 0 协议错误
+  - [ ] 集群路径零改动; `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/server/backend.rs`, `src/storage/view.rs`, `src/server/specs/concurrency-and-backend.md`, `src/server/specs/concurrency-and-backend-test.md`
+
+### [T59] 批量读命令快照修复, `multi_get` 全链路与只读 Pipeline 聚合 P0
+
+- ID: T59
+- Status: Pending
+- Priority: High
+- Owner: AiKv `engine` / `storage` / `server`
+- Depends on: T56
+- Description: 合并评估报告 `#4` 与 `#9` 的有效部分. 为 `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 补充 `NO_READ_SNAPSHOT`; 不能只改命令表标志, 必须把 `ZMSCORE`/`SMISMEMBER`/`EXISTS` 的多 member/multi-key 循环改为一次 `multi_get_pinned`, 保证单次 `committed_seq` 与单次 `SuperVersion` 的命令内一致快照; `DataSnapshot`/`OwnedDataSnapshot` 转发 `multi_get_pinned`. `EXISTS`/`TYPE` 改用 `decode_meta_header`, 并审计只读元信息命令 (`STRLEN`/`GETRANGE`/`TTL`/`PTTL` 等) 是否仍经 `load_live_meta` 复制 32KiB Inline 载荷, 在保持原有错误/类型/TTL 优先级下消除无谓整段复制. 只读路径对连续同质 `GET` (以及同 key 的 `HGET`/`ZSCORE`) 的 Pipeline 段聚合为单次 `multi_get_pinned`, 复用单次 `now_ms`; 集群必须在 `LeaseRead`/路由校验通过后执行, 保持逐项错误隔离与原响应顺序. `TxOverlay`/写批内不可误用快照绕过未提交写入.
+- Acceptance:
+  - [ ] `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS`/`TYPE` 覆盖缺失, 过期, 错类型, 混合顺序, HotKeyCache 开/关, overlay 未提交写入的差分测试全绿; 并发写下命令内快照一致
+  - [ ] Pipeline 混合错误/顺序/NOSCRIPT/只读 Lua 与写批回归全绿; 集群路由鉴权与 `group_errs` 语义不变
+  - [ ] 单机与集群 `GET`/`MGET`/`EXISTS` P=1/P=16 A/B 提升且 0 错误; 不改 T44 线格式与默认配置
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/common/command_table.rs`, `src/storage/data_db.rs`, `src/storage/view.rs`, `src/engine/string/basic.rs`, `src/engine/string/range.rs`, `src/engine/zset/query.rs`, `src/engine/set/basic.rs`, `src/engine/key/basic.rs`, `src/server/backend.rs`, `src/server/cluster_backend.rs`
+
+### [T60] 单机锁表与合批器无锁快路径精修 P2
+
+- ID: T60
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `server` / `codec`
+- Depends on: T58
+- Description: 评估报告 `#5` 的受控实现. `StandaloneCoalescer` 为每个条带增加独立 `in_flight: AtomicBool`, `try_fast_direct` 零互斥锁读取; 评估 `try_lock_single_sync` 栈借用守卫以减少 `Arc::clone` 与 tokio 锁开销, 但不得替换 `SlotLock -> 去重升序 KeyLock` 全序语义, 不得破坏公平性, 取消令牌, 写型 Lua 互斥与异步回退. 将已计算的 `(slot, stripe)` 透传至后续编码路径, 减少重复 `key_slot` 与 FNV 计算. 分阶段实施, 任何自研锁替换仅在并发压力与取消回归通过后保留, 否则回退为只做原子 `in_flight` 与透传. 集群 `slot_locks` 为空且零改动.
+- Acceptance:
+  - [ ] `ABBA` 多键, Lua 与普通写互斥, 写型 Lua 等待后退回, `SCRIPT KILL`/超时/取消与优雅退出回归全绿; 0 丢更新/死锁
+  - [ ] 单机 `P=1` 单键写与 `P=16` 热批同会话 A/B 提升或持平; 集群无影响
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/server/locks.rs`, `src/server/coalescer.rs`, `src/codec/`, `src/server/specs/concurrency-and-backend.md`, `src/server/specs/concurrency-and-backend-test.md`
+
+### [T61] 高频引擎命令零拷贝与多字段/范围批查优化 P1
+
+- ID: T61
+- Status: Pending
+- Priority: High
+- Owner: AiKv `engine`
+- Depends on: T55
+- Description: 评估报告 `#6` 的共享引擎部分. `cmd_incr_by` 改用 `decode_meta_header` 直接切片 Inline String, 避免 `MetaValue::decode` 全量复制与 `read_blob` 二次复制, 数值格式化使用栈上 `itoa::Buffer`; `parse_zadd_opts`/`parse_set_opts` 用 `eq_ignore_ascii_case` 零分配比较; 多字段 `HSET`/`HDEL`/`ZREM` 复用前缀与 `multi_get_pinned`; `ZCOUNT`/`ZREMRANGEBYSCORE` 复用 `score_scan_bounds` 做范围 seek, 保持 score/lex 边界与删除语义. 严格保持返回字节, 错误文案, TTL 与 `StorageBatch` 一致. `JSON` 优化专项 T48-T52 不在本任务范围.
+- Acceptance:
+  - [ ] `INCR` 边界/溢出/非整数/Inline 与 Chunked String, `SET`/`ZADD` 选项错误优先级, 多字段混合存在/缺失/错类型, `ZCOUNT`/`ZREMRANGEBYSCORE` 正反向与开闭区间差分回归全绿
+  - [ ] `INCR`/LUA_LIGHT, `HSET`/`ZADD`, `ZCOUNT` 单机与集群同会话 A/B 提升; 0 协议错误, 集群读路径无回退
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/engine/string/numeric.rs`, `src/engine/string/basic.rs`, `src/engine/zset/mutate.rs`, `src/engine/zset/range.rs`, `src/engine/hash/write.rs`, `src/engine/context.rs`
+
+### [T62] 单机 `StandaloneScriptCoalescer` 队列与落盘路径精修 P2
+
+- ID: T62
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `server` / `script`
+- Depends on: T54, T58
+- Description: 评估报告 `#6` 的单机 Lua 部分. 将全局 `Mutex<FxHashMap>` 换为按槽固定/分片队列结构, 设计时避免 1024 桶哈希冲突把无关槽串行化, 同时不新建跨槽并发车道; 保持每槽串行与 `SlotLock::write` 覆盖派生键边界不变. 评估 leader 拿锁后立即聚合同行 follower, 以及将 `apply_batch_owned` 通过 `on_done` 在持有槽锁生命周期内完成的路径, 必须保证提交完成后才回包, 错误整批隔离与 `SCRIPT KILL`/超时取消语义不变. T37 条带级并发仍为 Rejected, 不得实现.
+- Acceptance:
+  - [ ] 同槽/多槽 `EVALSHA` 并发 0 丢更新, 错误脚本回滚, 超时/取消/写集上限与优雅关闭回归全绿
+  - [ ] 单机同 `{}` 与多槽 Lua `P=1`/`P=16` 同会话 A/B 提升或持平, P99 不劣化; 集群零影响
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/server/script_standalone.rs`, `src/script/sandbox_batch.rs`, `src/server/backend.rs`, `src/server/specs/concurrency-and-backend.md`, `src/server/specs/concurrency-and-backend-test.md`
+
+### [T63] 单遍借用 RESP 解析原型与同步路径零分配 P2
+
+- ID: T63
+- Status: Pending
+- Priority: Medium
+- Owner: AiKv `protocol` / `server`
+- Depends on: T55
+- Description: 评估报告 `#7` 的原型任务. 先实现 plain `*N` BulkString 命令的单遍扫描: 复用连接级 `Vec<(offset, len)>` span 缓冲, 手写无分配长度整数解析, 消除 `scan_bulk_command + take_bulk_bytes` 双遍历与双 `str::from_utf8/parse`; 同步原地执行路径直接借用 `&[&[u8]]`, 仅在跨 `.await`/Lua/异步共识写前按 span 物化 `Bytes`; 保留 RESP2/RESP3 inline/复杂类型回退, 所有错误文案, `ParseLimits` DoS 限制, 分片帧与 Pipeline 顺序. 不替换 tokio `current_thread` 为手写 mio, 保留 `read_buf().await` 避免 T1 t1c 回退; 全部 Safe Rust 零 `unsafe`.
+- Acceptance:
+  - [ ] 解析器差分/Fuzz 覆盖分片输入, inline, RESP3 稀有类型, 非法整数/超限/CRLF, NUL 二进制与 fallback; 与旧实现逐字节/错误一致
+  - [ ] 同步读写路径常用命令不分配 `Vec<Bytes>`, 仅在真正 `.await` 边界物化; `P=1`/`P=16` 小值读写与集群 `LeaseRead` 读 A/B 提升, 无 P16 回退; 失败则回滚原型
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/protocol/parser.rs`, `src/protocol/encoder.rs`, `src/server/connection.rs`, `src/server/dispatcher.rs`, `src/server/backend.rs`
+
+### [T64] DataDB 单操作写直通 `put_cf`/`delete_cf` 激活 `SinglePut` P1
+
+- ID: T64
+- Status: Pending
+- Priority: High
+- Owner: AiKv `storage` / `../AiDb` `db`
+- Depends on: T56
+- Description: 评估报告 `#8` 的受控首阶段. `DataDB::apply_batch_owned`/`apply_batch` 对 `ops.len() == 1` 的 `Put`/`Delete` 直接走 `db.put_cf`/`db.delete_cf`, 激活 AiDb 现有 `WritePayload::SinglePut`(含线程局部 `VALUE_SLAB`) 路径; 保持 `sync` 语义, 错误传播, HotKeyCache 失效/写穿顺序与写响应完成点约束; 多操作批与 `DeleteRange` 继续走 `WriteBatch`; 集群 `ReadyDriver`/`StorageBatch` 路径不变. AiDb `put_cf_parts` 仅作为后续独立 API/收益 gate, 不在首阶段直接引入.
+- Acceptance:
+  - [ ] 单条 `SET`/`INCR`/`JSON.SET`/`DEL` 与单条错类型/存储错误路径回归全绿; HotKeyCache 开/关下无旧值返回; 同步写崩溃持久性不变
+  - [ ] 单机 `SET`/`INCR`/`JSON.SET` 单写 P=1/P=16 同会话 A/B 提升; 集群 A/B 无回退, 内存不膨胀
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/storage/data_db.rs`, `src/storage/view.rs`, `../AiDb/src/db/write_batch.rs`, `../AiDb/src/db/db_impl.rs`, `../AiDb/src/db/specs/write-pipeline-and-stall.md`
+
+### [T65] `HotKeyCache` 写穿 `UpdateIfPresent` 与分片对齐/哈希透传 P1
+
+- ID: T65
+- Status: Pending
+- Priority: High
+- Owner: AiKv `storage` / `cluster` / `server`
+- Depends on: T64
+- Description: 评估报告 `#10` 的受控实现. 扩展 `CacheInvalidation` 为 `UpdateIfPresent`/精确删除/整 CF 清空三类: `StorageOp::Put`/`EncodedStorageOp::Put` 在后端提交完成后更新已存在缓存条目 (新值可容纳则原地替换并修正字节账, 否则淘汰), 仍先 `epoch.fetch_add` 再持分片写锁; `Delete` 精确删除; `DeleteRange`/`InstallSlotRange`/`PurgeMigratedSlot`/快照安装/raw batch 继续整 CF 清空. 必须明确写响应/唤醒客户端严格晚于缓存更新或失效完成点, 以维持并发读线性一致性; 默认 `hot_cache_bytes=0` 时完全跳过收集和更新; `HotKeyCache` 内部缓存分片状态结构加 `#[repr(align(64))]`; `HotCacheToken` 携带预计算 hash 消除回填二次 FxHash.
+- Acceptance:
+  - [ ] 并发读/写/读未命中回填竞态压测: 写完成后的读绝不返回旧值, 旧读回填被 epoch 拒绝; Delete/DeleteRange/迁槽/快照路径清空语义回归全绿
+  - [ ] T17 64MiB 模板下 `mixed_rw_50_50`/`mixed_rw_80_20`/`HSET+HGET`/`INCR` 单机与集群同会话 A/B 提升; 默认关闭零额外开销, 内存增量在预算内
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/storage/hot_cache.rs`, `src/storage/data_db.rs`, `src/cluster/ready_apply.rs`, `src/server/specs/metrics-http.md`, `src/storage/specs/hot-cache.md`, `src/storage/specs/hot-cache-test.md`
+
+### [T66] 单机 WAL 预零配置与高并发跨键组提交 P1
+
+- ID: T66
+- Status: Pending
+- Priority: High
+- Owner: AiKv `storage` / `server` / `../AiDb` `wal`
+- Depends on: T58
+- Description: 评估报告 `#11` 分两阶段. 66a: `StorageConfig` 增加 `wal_preallocate_bytes` (默认 `0`, 校验 `0` 或 `1..=64 MiB`, 不改变现有默认行为), `DataDB` 仅在 `!disable_wal` 时将其传入 `DbOptions::wal_preallocate_size`; 单机 `sync_wal=true` 推荐显式 `32 MiB` 写入部署文档, 集群 `NodeSharedWal` 语义不变. 66b: `StandaloneBackend` 为 `sync_wal=true` (及可选高并发阈值 opt-in) 提供跨键短队列组提交: leader 无等待立即提交, 在途期间聚合已就绪 `StorageBatch` 为 1 个 `WriteBatch` -> 1 次 `writev` + 1 次 `fdatasync`, ack 必须晚于持久化完成; 严格保持 `kill -9` 崩溃持久化语义, 顺序, 超时与有界内存, 不做 unbounded linger.
+- Acceptance:
+  - [ ] 配置边界/透传单测与未配置默认 `0` 兼容; 单机 `sync_wal=true` 高并发 `SET`/`INCR`/`HSET` 同会话 A/B 显著提升且 P99 不劣化
+  - [ ] `FaultFs`/崩溃恢复与 `SIGKILL` 场景 0 丢已确认写; `sync_wal=false` 高并发默认路径无回退; 集群 `sync=true/false` A/B 无影响
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `src/common/config.rs`, `src/storage/data_db.rs`, `src/server/backend.rs`, `src/server/coalescer.rs`, `../AiDb/src/common/fs.rs`, `../AiDb/src/wal/specs/manager-and-recovery.md`
+
+### [T67] AiDb MemTable 按 CF Whole-Key Bloom 与分页 KeyArena P1/P2
+
+- ID: T67
+- Status: Pending
+- Priority: High
+- Owner: AiDb `memtable` / `db` / AiKv `storage`
+- Depends on: T55
+- Description: 评估报告 `#12` 分两阶段. 67a: `ColumnFamilyOptions::memtable_bloom_ratio` 默认 `0.0`; 在 MemTable 维护按 CF 可配的轻量 Whole-Key Bloom 并计入 `WriteBufferManager` 内存账本, `RaftMetaCF` 强制 `0`; AiKv 仅在 MetaCF/SubkeyCF 进行 opt-in 实验 (1%-2%) 并验证内存增量, 不得产生假阴性, 不得借机扩大 `MemKey` 到 64B. 67b: 在 67a 收益与内存证据成立后, 评估 Safe-Rust 分页 KeyArena 替代 `Box<[u8]>` 承载 >22B 键, 保持 `MemKey <= 32B` 与 `#![forbid(unsafe_code)]`; 若 RSS/CPU/写延迟不达标则回滚, 不改变 SST/WAL 格式.
+- Acceptance:
+  - [ ] Bloom 无假阴性, 低假阳性, 空/冲突/删除/冻结/重放测试全绿; 内存账本包含 Bloom; RaftMetaCF 恒关闭
+  - [ ] 67a 单机/集群热 SST 点查与 HSET/ZADD/ZREM 写 A/B 提升, 集群每节点内存增量 `< 4 MiB` 护栏, 0 错误; 若 KeyArena 立项须额外通过 RSS/吞吐与 2G 容器余量门槛
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `../AiDb/src/memtable/mem_key.rs`, `../AiDb/src/memtable/table.rs`, `../AiDb/src/db/super_version.rs`, `../AiDb/src/common/options.rs`, `src/storage/data_db.rs`
+
+### [T68] BlockCache 无写锁晋升与 Block/Index 热路径优化 P1/P2
+
+- ID: T68
+- Status: Pending
+- Priority: High
+- Owner: AiDb `cache` / `sstable`
+- Depends on: T55
+- Description: 评估报告 `#13` 分两阶段. 68a 低风险快路径: `decode_entry_header` 增加单字节 varint 内联快路径; `IndexBlock` 在 `restart_interval == 1` 时二分后直接解码 `BlockHandle`, 不构造 64B `KeyScratch`/不重复比较; `BlockCache` 统计计数移出 `RwLock` 所在缓存行或分片对齐, 保持现有 CRC32C/损坏/压缩语义. 68b 高风险原型: 消除 Cold->Hot 读取时的排他写锁晋升, 采用读路径原子 `accessed` 刷新 + Clock/延迟二次机会晋升, 可评估 256 分片; 不得改变盘面块格式, 内存须受配额约束; 以读并发与 P99 不劣化为保留门槛, 否则回滚只保留 68a.
+- Acceptance:
+  - [ ] Block/Index/CRC/损坏回归与 T43 restart 单字节快路径互不破坏; `restart=1` 查找语义与旧实现逐字节一致
+  - [ ] 单机与集群高并发点查/范围扫描, 混合读写 P=1/P=16 同会话 A/B 提升; 内存不超预算, P99 不劣化, 0 协议错误
+  - [ ] 68b 独立原型验收, 失败回滚; `fmt`, `clippy -D warnings`, 全量白盒, `check_docs.py` 全绿
+- Related: `../AiDb/src/cache/block_cache.rs`, `../AiDb/src/cache/block_cache_types.rs`, `../AiDb/src/sstable/block.rs`, `../AiDb/src/sstable/specs/format-and-block.md`
+
+### [T69] SnapshotList 分片槽位与发布构建流水线评估 P2
+
+- ID: T69
+- Status: Pending
+- Priority: Medium
+- Owner: AiDb `db` / `compaction` / build
+- Depends on: T55
+- Description: 评估报告 `#14` 的受控版本. 69a: 将 `SnapshotList` 单全局 `Mutex<BTreeMap>` 替换为分片槽位/无锁活跃序列结构, 释放即清理, Compaction 启动时汇总活跃 seq; 必须保持快照引用计数, 延迟文件回收与并发 acquire/release/compaction 可见性正确, 防 ABA/泄漏. 69b 构建评估: 试点两阶段 PGO + `lto="fat"` 发布流水线, 仅在与默认 `thin` 构建同会话 A/B 确认收益后采用; `x86-64-v3` (AVX2/BMI2) 仅作为可选/可检测 artifact, 不强制塞入默认二进制, 需保留不支持指令集机器的降级或独立分发, 避免 SIGILL.
+- Acceptance:
+  - [ ] 并发快照创建/释放/Compaction/扫描压力测试 0 泄漏/0 提前删除活跃文件; 快照语义与旧实现一致; 扫描类 `HGETALL`/`ZRANGEBYSCORE`/`GETRANGE` A/B 提升
+  - [ ] PGO/lto 方案给出可复现脚本, 体积/构建时长/收益数据; 默认发布仍可移植, `x86-64-v3` 不默认启用; 无收益或风险不可控则保持现状
+  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+- Related: `../AiDb/src/db/snapshot.rs`, `../AiDb/src/db/compaction.rs`, `../AiDb/src/db/specs/`, `../AiDb/Cargo.toml`, `Cargo.toml`
+
+### 评估报告任务规划边界说明
+
+- 上述 T56-T69 仅纳入已对照 `fac8da1`/`a1561bb` 源码核实的有效高收益部分; 评估报告中的主观评分, 未验证叠加收益百分比, 以及 `1/64` `commandstats` 采样, 强制 `x86-64-v3`, 替换 tokio 事件循环, 破坏 `Direct` 回滚假设均不作为默认立项前提.
+- T37 条带并发仍为 Rejected; T38 `ReadyDriver` 直管 mio 仍为 Backlog; T48-T52 JSON 专项继续独立推进, 不重复立项; 所有任务不得改 T44 线格式, 不得引入默认语义回退, 必须保持非测试代码零 `unwrap`/`expect`/`panic!`.
+- 执行顺序建议: Wave R1 (P0/P1 快赢): T56 -> T58 -> T59 -> T61 -> T64 -> T68a; Wave R2 (P1 架构): T57 -> T65 -> T66 -> T67a -> T69a; Wave R3 (P2 原型/gated): T60 / T62 / T63 / T66b / T67b / T68b / T69b.
 
 ### [T35] 修复无锁 `LeaseRead` 心跳续租漏刷, 发包时刻 $t_0$ 锚定与 `JSON.SET` `WRONGTYPE` 漏洞 P0
 
@@ -387,6 +591,11 @@ JSON 专项 (按需并行, 红线: 查询/报错/输出字节/存储格式不变
   -> T50 JSON 元信息零 DOM + stream_proj 扩展 (P1)
   -> T51 自研只读借用扫描器 / sonic-rs 二选一评估 (P2, 不全局替换 serde_json)
   -> T52 超大 JSON 分片存储评估 (P3, 仅 T44 后按业务需求立项)
+
+评估报告增量优化 (fac8da1 后筛选):
+  -> Wave R1 (P0/P1 快赢): T56 -> T58 -> T59 -> T61 -> T64 -> T68a
+  -> Wave R2 (P1 架构): T57 -> T65 -> T66 -> T67a -> T69a
+  -> Wave R3 (P2 原型/gated): T60 / T62 / T63 / T66b / T67b / T68b / T69b
 
 低优先级 / 观察 / 阻塞 / 否决:
   -> Rejected (Dangerous): T37 ClusterScriptCoalescer 条带级并发
