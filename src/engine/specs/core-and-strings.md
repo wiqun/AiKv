@@ -19,7 +19,8 @@ flowchart LR
 
 - `CommandEngine::execute_in_overlay(overlay, cmd, args)` 直接在调用方持有的 `TxOverlay` 上读写, 供 `LuaSandbox` 与 `ATOM.EXEC` 复用;
 - `CommandEngine::execute(view, cmd, args)` 创建临时 `TxOverlay`, 执行后返回 `(RespValue, StorageBatch)`;
-- `Clock` 提供 `now_ms()` 与 `now_sec_usec()`, 生产默认使用 `SystemClock`, 单测注入 `ManualClock` 控制时间推进与惰性过期;
+- `Clock` 提供 `now_ms()` 与 `now_sec_usec()`, 生产默认使用 `SystemClock`, 单测注入 `ManualClock` 控制时间推进与惰性过期; 批处理入口使用 `execute_meta_in_overlay_at`/`execute_readonly_meta_at`/`execute_meta_at` 复用调用方单次 `now_ms`, 保持单命令时钟语义;
+- 只读命令的 keyspace 命中/未命中统计由 `TxOverlay::new_direct_tracked` 在单层直写覆盖层内记录, 消除 `ReadLookupView` 二次动态分发并保持 MetaHeader 解码与过期判定一致;
 - 惰性过期判断 (`expire_ms > 0 && expire_ms <= now_ms`) 视同键不存在; 纯读命令不向 `TxOverlay` 写入墓碑.
 
 ## 2. String 与 Bitmap 契约
@@ -29,6 +30,7 @@ flowchart LR
 - TTL 规则: `SET` 未带 `KEEPTTL` 且未指定新过期参数时清除原 `expire_ms`; `SETRANGE`, `SETBIT`, `BITFIELD`, `APPEND`, `INCR*`, `DECR*` 严格保留未过期的原 `expire_ms`;
 - `BITFIELD` / `BITFIELD_RO` 位序受 `common::is_bitfield_lsb_first()` 编译期开关控制 (`MSB-first` 默认, `--features bitfield-lsb` 切换 `LSB-first`); `SETBIT`/`GETBIT` 恒为字节内 MSB-first (`7 - (offset % 8)`);
 - `String` 键允许任意二进制字节 (含 `0x01`), 不受集合键字符限制.
+- `INCR`/`DECR`/`INCRBY`/`DECRBY` 对 Inline String 直接切片 `decode_meta_header` 零拷贝解析并用栈上 `itoa::Buffer` 格式化; `SET` 选项解析使用大小写不敏感字节比较避免逐选项堆分配.
 
 ## 3. Key, DUMP/RESTORE 与通用指令
 

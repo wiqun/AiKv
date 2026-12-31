@@ -563,14 +563,34 @@ fn run_readonly_batch(
 ) -> Vec<Result<RespValue>> {
     let mut snap: Option<DataSnapshot<'_>> = None;
     let mut out = Vec::with_capacity(items.len());
-    for (meta, args) in items {
+    let now_ms = engine.now_ms();
+    let mut i = 0usize;
+    while i < items.len() {
+        let (meta, args) = &items[i];
+        if meta.name == "GET" && args.len() == 1 && !meta.needs_read_snapshot() {
+            let mut keys: Vec<&[u8]> = Vec::new();
+            let mut end = i;
+            while end < items.len() {
+                let (m, a) = &items[end];
+                if m.name == "GET" && a.len() == 1 && !m.needs_read_snapshot() {
+                    keys.push(a[0].as_ref());
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            out.extend(engine.execute_get_batch(db, &keys, now_ms));
+            i = end;
+            continue;
+        }
         let res = if meta.needs_read_snapshot() {
             let s = snap.get_or_insert_with(|| db.snapshot());
-            engine.execute_readonly_meta(s, meta, args)
+            engine.execute_readonly_meta_at(s, meta, args, now_ms)
         } else {
-            engine.execute_readonly_meta(db, meta, args)
+            engine.execute_readonly_meta_at(db, meta, args, now_ms)
         };
         out.push(res);
+        i += 1;
     }
     out
 }
@@ -583,9 +603,10 @@ pub(crate) fn run_write_batch(
 ) -> Vec<Result<RespValue>> {
     let mut batch_ov = TxOverlay::new(db);
     let mut results = Vec::with_capacity(items.len());
+    let now_ms = engine.now_ms();
     for (meta, args) in items {
         let mut cmd_ov = TxOverlay::new(&batch_ov);
-        let res = engine.execute_meta_in_overlay(&mut cmd_ov, meta, args);
+        let res = engine.execute_meta_in_overlay_at(&mut cmd_ov, meta, args, now_ms);
         let delta = cmd_ov.into_delta();
         if res.is_ok() {
             batch_ov.merge_delta(delta);

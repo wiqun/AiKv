@@ -17,4 +17,6 @@ cargo test --lib engine::
 | [W] 集合元素清空自动删除 `MetaKey` | 对 `Hash`/`Set`/`ZSet`/`List` 执行 `HDEL`/`SREM`/`ZREM`/`LPOP`/`LTRIM` 直至归零 | 归零后立即删除对应 `MetaKey`, 校验 `EXISTS == 0` |
 | [W] `List` 连续游标与 `LREM`/`LINSERT` 重排 | 组合执行 `LPUSH`, `RPUSH`, `LTRIM`, `LREM` 与 `LINSERT` 后按索引与范围读取 | `[head, tail)` 始终连续, `LRANGE` 与 `LINDEX` 索引语义与 Redis 一致 |
 | [W] `ZSet` 53-bit 位打包分值与开闭区间查询 | 写入 `(cnt << 32) \| ts` 分值, 执行带 `(`, `WITHSCORES`, `LIMIT` 的区间查询与 `ZRANGEBYLEX` | 53-bit 分值精度无损往返, 开闭区间, 字典序过滤与分页结果精确 |
+| [W] `ZCOUNT`/`ZREMRANGEBYSCORE` 范围 seek 与多 member `ZREM` | 写入多分值成员后执行闭区间/开区间 `ZCOUNT`, 范围删除与含缺失/重复成员的多 `ZREM` | 计数与删除范围精确, 多 member 批量点查与重复成员回退不改变结果, 归零自动删除 `MetaKey` |
+| [W] `HSET`/`HDEL` 重复字段顺序语义 | 对新建与已有 Hash 执行同批重复字段 `HSET`/`HDEL`, 并混合缺失字段 | 新增计数与最终字段值精确匹配 Redis, 重复删除只扣减一次大小, 归零自动删除 `MetaKey` |
 | [W] `Streams` 单调 ID 生成与 `XDEL` 清空延续 | 混合使用 `*` 自动生成, 倒退显式 ID 以及 `XDEL` 清空后再执行 `XADD` | 倒退 ID 报错拒绝, `XDEL` 清空后新 `XADD` 仍严格单调大于原 `last_id` |

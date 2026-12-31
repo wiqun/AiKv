@@ -1,6 +1,7 @@
 //! ZSet 写入, 删除与弹出命令 (`ZADD`, `ZREM`, `ZINCRBY`, `ZPOPMIN`, `ZPOPMAX`).
 
 use bytes::Bytes;
+use rustc_hash::FxHashSet;
 
 use crate::codec::{
     SubkeyTag, decode_subkey, encode_subkey, encode_subkey_prefix, prefix_upper_bound,
@@ -30,15 +31,21 @@ fn parse_zadd_opts(args: &[Bytes]) -> Result<(ZAddOpts, usize)> {
     let mut opts = ZAddOpts::default();
     let mut idx = 0usize;
     while idx < args.len() {
-        let token = String::from_utf8_lossy(&args[idx]).to_ascii_uppercase();
-        match token.as_str() {
-            "NX" => opts.nx = true,
-            "XX" => opts.xx = true,
-            "GT" => opts.gt = true,
-            "LT" => opts.lt = true,
-            "CH" => opts.ch = true,
-            "INCR" => opts.incr = true,
-            _ => break,
+        let token = &args[idx];
+        if token.eq_ignore_ascii_case(b"NX") {
+            opts.nx = true;
+        } else if token.eq_ignore_ascii_case(b"XX") {
+            opts.xx = true;
+        } else if token.eq_ignore_ascii_case(b"GT") {
+            opts.gt = true;
+        } else if token.eq_ignore_ascii_case(b"LT") {
+            opts.lt = true;
+        } else if token.eq_ignore_ascii_case(b"CH") {
+            opts.ch = true;
+        } else if token.eq_ignore_ascii_case(b"INCR") {
+            opts.incr = true;
+        } else {
+            break;
         }
         idx += 1;
     }
@@ -213,23 +220,74 @@ pub(super) fn cmd_zrem(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     let Some((expire_ms, version, mut size)) = load_zset_meta(ctx.overlay, key, ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    let mut removed = 0i64;
-    for member in &args[1..] {
-        let member_sk = encode_subkey(key, version, SubkeyTag::ZSetMember, member);
-        if let Some(raw) = ctx.overlay.get_pinned(CfKind::Subkey, &member_sk)? {
-            let arr: [u8; 8] = raw
-                .as_ref()
-                .try_into()
-                .map_err(|_| Error::Codec("invalid ZSetMember score".into()))?;
-            let old_score = f64::from_be_bytes(arr);
-            ctx.overlay.delete(CfKind::Subkey, member_sk);
-            ctx.overlay.delete(
-                CfKind::Subkey,
-                zscore_subkey(key, version, old_score, member)?,
-            );
-            size = size.saturating_sub(1);
-            removed += 1;
+    let prefix = encode_subkey_prefix(key, version, SubkeyTag::ZSetMember);
+    let members = &args[1..];
+    let has_dup = if members.len() <= 1 {
+        false
+    } else if members.len() <= 16 {
+        members
+            .iter()
+            .enumerate()
+            .any(|(i, member)| members[..i].iter().any(|prev| prev == member))
+    } else {
+        let mut seen = FxHashSet::default();
+        members.iter().any(|member| !seen.insert(member))
+    };
+    if has_dup {
+        // 重复 member 必须按出现顺序逐条删除, 避免批量快照重复扣减 size.
+        let mut removed = 0i64;
+        for member in members {
+            let member_sk = encode_subkey(key, version, SubkeyTag::ZSetMember, member);
+            if let Some(raw) = ctx.overlay.get_pinned(CfKind::Subkey, &member_sk)? {
+                let arr: [u8; 8] = raw
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| Error::Codec("invalid ZSetMember score".into()))?;
+                let old_score = f64::from_be_bytes(arr);
+                ctx.overlay.delete(CfKind::Subkey, member_sk);
+                ctx.overlay.delete(
+                    CfKind::Subkey,
+                    zscore_subkey(key, version, old_score, member)?,
+                );
+                size = size.saturating_sub(1);
+                removed += 1;
+            }
         }
+        if removed > 0 {
+            save_zset_meta(ctx, key, expire_ms, version, size);
+        }
+        return Ok(RespValue::Integer(removed));
+    }
+    let total_len: usize = members.iter().map(|m| prefix.len() + m.len()).sum();
+    let mut buf = Vec::with_capacity(total_len);
+    let mut ranges = Vec::with_capacity(members.len());
+    for member in members {
+        let start = buf.len();
+        buf.extend_from_slice(&prefix);
+        buf.extend_from_slice(member);
+        ranges.push((start, buf.len()));
+    }
+    let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+    let raws = ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?;
+    let mut removed = 0i64;
+    for (idx, raw) in raws.iter().enumerate() {
+        let Some(raw) = raw else {
+            continue;
+        };
+        let arr: [u8; 8] = raw
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Codec("invalid ZSetMember score".into()))?;
+        let old_score = f64::from_be_bytes(arr);
+        let member = &members[idx];
+        let (start, end) = ranges[idx];
+        ctx.overlay.delete(CfKind::Subkey, buf[start..end].to_vec());
+        ctx.overlay.delete(
+            CfKind::Subkey,
+            zscore_subkey(key, version, old_score, member)?,
+        );
+        size = size.saturating_sub(1);
+        removed += 1;
     }
     if removed > 0 {
         save_zset_meta(ctx, key, expire_ms, version, size);

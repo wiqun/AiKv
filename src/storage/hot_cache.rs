@@ -33,6 +33,7 @@ pub(crate) struct HotCacheStats {
 pub(crate) enum CacheInvalidation {
     ClearCf(CfKind),
     Key(CfKind, Bytes),
+    UpdateIfPresent(CfKind, Bytes, Bytes),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +41,7 @@ pub(crate) struct HotCacheToken {
     index: usize,
     epoch: u64,
     freq: u8,
+    hash: u64,
 }
 
 pub(crate) enum HotCacheLookup {
@@ -143,6 +145,7 @@ fn increment_saturating(counter: &AtomicU8) -> u8 {
     current
 }
 
+#[repr(align(64))]
 struct Shard {
     state: RwLock<ShardState>,
     limit_bytes: usize,
@@ -227,7 +230,12 @@ impl HotKeyCache {
         let freq = shard.freq.increment(hash);
         shard.freq.maybe_age();
         shard.counters.misses.fetch_add(1, Ordering::Relaxed);
-        Some(HotCacheLookup::Miss(HotCacheToken { index, epoch, freq }))
+        Some(HotCacheLookup::Miss(HotCacheToken {
+            index,
+            epoch,
+            freq,
+            hash,
+        }))
     }
 
     pub(crate) fn insert_if_current(
@@ -245,7 +253,7 @@ impl HotKeyCache {
             self.skipped_large.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let hash = Self::key_hash(cf, key);
+        let hash = token.hash;
         let index = Self::index_from_hash(cf, hash);
         if index != token.index {
             return;
@@ -355,6 +363,46 @@ impl HotKeyCache {
         }
     }
 
+    pub(crate) fn update_if_present(&self, cf: CfKind, key: &[u8], value: Bytes) {
+        if !Self::cacheable(cf) {
+            return;
+        }
+        let hash = Self::key_hash(cf, key);
+        let index = Self::index_from_hash(cf, hash);
+        let shard = self.shard(index);
+        shard.epoch.fetch_add(1, Ordering::AcqRel);
+        if shard.entries.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let present = shard.state.read().map.contains_key(key);
+        if !present {
+            return;
+        }
+        let new_size = key.len().saturating_add(value.len()).saturating_add(16);
+        let mut guard = shard.state.write();
+        let Some(old_size) = guard.map.get(key).map(|entry| entry.size) else {
+            return;
+        };
+        let remaining_bytes = guard.bytes.saturating_sub(old_size);
+        let fits = new_size <= self.max_entry_bytes
+            && remaining_bytes.saturating_add(new_size) <= shard.limit_bytes;
+        if fits {
+            if let Some(entry) = guard.map.get_mut(key) {
+                entry.value = value;
+                entry.size = new_size;
+            }
+            guard.bytes = guard
+                .bytes
+                .saturating_sub(old_size)
+                .saturating_add(new_size);
+            shard.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(old) = guard.map.remove(key) {
+            guard.bytes = guard.bytes.saturating_sub(old.size);
+            shard.entries.store(guard.map.len(), Ordering::Relaxed);
+            shard.counters.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn invalidate_key(&self, cf: CfKind, key: &[u8]) {
         if !Self::cacheable(cf) {
             return;
@@ -410,6 +458,9 @@ impl HotKeyCache {
             match invalidation {
                 CacheInvalidation::ClearCf(cf) => self.clear_cf(*cf),
                 CacheInvalidation::Key(cf, key) => self.invalidate_key(*cf, key),
+                CacheInvalidation::UpdateIfPresent(cf, key, value) => {
+                    self.update_if_present(*cf, key, value.clone());
+                }
             }
         }
     }

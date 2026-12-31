@@ -1,7 +1,9 @@
 use tempfile::tempdir;
 
 use super::*;
-use crate::common::{StorageConfig, lookup_bytes};
+use crate::codec::{MetaValue, encode_meta_key};
+use crate::common::{ServerMetrics, StorageConfig, lookup_bytes};
+use crate::storage::{CfKind, StorageBatch, StorageOp};
 
 #[tokio::test]
 async fn srv_backend_01_dbsize_and_flush_offload_to_io_pool() {
@@ -79,6 +81,90 @@ async fn srv_backend_01_dbsize_and_flush_offload_to_io_pool() {
         RespValue::SimpleString("OK".into())
     );
     assert_eq!(io_pool.dispatched_count(), 4);
+}
+
+#[tokio::test]
+async fn srv_backend_03_readonly_get_pipeline_batch_preserves_order_metrics_and_wrongtype() {
+    let dir = tempdir().expect("tmp");
+    let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open"));
+    let io_pool = Arc::new(StorageWorkerPool::start(2).expect("pool"));
+    let pubsub = Arc::new(PubSubHub::new());
+    let metrics = Arc::new(ServerMetrics::new());
+    let engine = Arc::new(CommandEngine::with_metrics(1, Arc::clone(&metrics)).expect("engine"));
+    let locks = Arc::new(LockManager::new_standalone(64));
+    let backend = StandaloneBackend::new(
+        db,
+        Arc::clone(&io_pool),
+        pubsub,
+        Arc::clone(&engine),
+        locks,
+        false,
+        ScriptKeyValidation::Warn,
+    );
+    let mut batch = StorageBatch::new();
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(b"k1"),
+        value: MetaValue::InlineString {
+            expire_ms: 0,
+            data: b"v1".to_vec(),
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(b"hk"),
+        value: MetaValue::Hash {
+            expire_ms: 0,
+            version: 1,
+            size: 0,
+        }
+        .encode(),
+    });
+    batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: encode_meta_key(b"kexp"),
+        value: MetaValue::InlineString {
+            expire_ms: 1,
+            data: b"expired".to_vec(),
+        }
+        .encode(),
+    });
+    backend.db.apply_batch(&batch, false).expect("seed");
+
+    let get_meta = lookup_bytes(b"GET").expect("GET");
+    let items = vec![
+        (get_meta, vec![Bytes::from_static(b"k1")]),
+        (get_meta, vec![Bytes::from_static(b"missing")]),
+        (get_meta, vec![Bytes::from_static(b"hk")]),
+        (get_meta, vec![Bytes::from_static(b"kexp")]),
+        (get_meta, vec![Bytes::from_static(b"k1")]),
+    ];
+    let out = backend
+        .execute_pipeline_batch(items, false)
+        .await
+        .expect("pipeline");
+    assert_eq!(out.len(), 5);
+    assert_eq!(
+        out[0].as_ref().expect("first"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    assert_eq!(
+        out[1].as_ref().expect("missing"),
+        &RespValue::BulkString(None)
+    );
+    assert!(matches!(out[2], Err(Error::WrongType)));
+    assert_eq!(
+        out[3].as_ref().expect("expired"),
+        &RespValue::BulkString(None)
+    );
+    assert_eq!(
+        out[4].as_ref().expect("last"),
+        &RespValue::BulkString(Some(Bytes::from_static(b"v1")))
+    );
+    let snap = metrics.snapshot();
+    assert_eq!(snap.keyspace_hits, 3);
+    assert_eq!(snap.keyspace_misses, 2);
 }
 
 #[tokio::test]

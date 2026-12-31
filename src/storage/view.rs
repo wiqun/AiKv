@@ -8,7 +8,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 
-use crate::common::Result;
+use crate::codec::decode_meta_header;
+use crate::common::{Result, ServerMetrics};
 use crate::storage::batch::{CfKind, StorageBatch, StorageOp};
 
 pub type ScanVisitor<'v> = &'v mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
@@ -114,6 +115,7 @@ pub struct TxOverlay<'a> {
     storage: OverlayStorage,
     undo: Option<UndoLog>,
     approx_write_bytes: usize,
+    read_metrics: Option<(&'a ServerMetrics, u64)>,
 }
 
 impl<'a> TxOverlay<'a> {
@@ -123,6 +125,7 @@ impl<'a> TxOverlay<'a> {
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
             undo: None,
             approx_write_bytes: 0,
+            read_metrics: None,
         }
     }
 
@@ -133,6 +136,22 @@ impl<'a> TxOverlay<'a> {
             storage: OverlayStorage::Direct(StorageBatch::new()),
             undo: None,
             approx_write_bytes: 0,
+            read_metrics: None,
+        }
+    }
+
+    /// 构造带只读 keyspace 命中/未命中统计的直写覆盖层, 将原 `ReadLookupView` 双层包装收敛为单层.
+    pub(crate) fn new_direct_tracked(
+        base: &'a dyn StoreView,
+        metrics: &'a ServerMetrics,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            base: OverlayBase::Borrowed(base),
+            storage: OverlayStorage::Direct(StorageBatch::new()),
+            undo: None,
+            approx_write_bytes: 0,
+            read_metrics: Some((metrics, now_ms)),
         }
     }
 
@@ -147,6 +166,7 @@ impl<'a> TxOverlay<'a> {
             },
             undo: None,
             approx_write_bytes: 0,
+            read_metrics: None,
         }
     }
 
@@ -406,12 +426,13 @@ impl TxOverlay<'static> {
             storage: OverlayStorage::Map([BTreeMap::new(), BTreeMap::new(), BTreeMap::new()]),
             undo: None,
             approx_write_bytes: 0,
+            read_metrics: None,
         }
     }
 }
 
-impl StoreView for TxOverlay<'_> {
-    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+impl TxOverlay<'_> {
+    fn get_pinned_untracked(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         match &self.storage {
             OverlayStorage::Map(cfs) => {
                 if let Some(entry) = cfs[cf as usize].get(key) {
@@ -437,6 +458,34 @@ impl StoreView for TxOverlay<'_> {
         self.base.as_view().get_pinned(cf, key)
     }
 
+    fn record_meta_result(&self, cf: CfKind, raw: Option<&Bytes>) {
+        if cf != CfKind::Meta {
+            return;
+        }
+        let Some((metrics, now_ms)) = self.read_metrics else {
+            return;
+        };
+        let hit = raw.is_some_and(|bytes| {
+            decode_meta_header(bytes)
+                .is_ok_and(|hdr| !(hdr.expire_ms > 0 && hdr.expire_ms <= now_ms))
+        });
+        if hit {
+            metrics.record_keyspace_hit();
+        } else {
+            metrics.record_keyspace_miss();
+        }
+    }
+}
+
+impl StoreView for TxOverlay<'_> {
+    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
+        let res = self.get_pinned_untracked(cf, key);
+        if let Ok(ref raw) = res {
+            self.record_meta_result(cf, raw.as_ref());
+        }
+        res
+    }
+
     fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
         let has_overlay = match &self.storage {
             OverlayStorage::Map(cfs) => !cfs[cf as usize].is_empty(),
@@ -450,7 +499,13 @@ impl StoreView for TxOverlay<'_> {
             }
             return Ok(out);
         }
-        self.base.as_view().multi_get_pinned(cf, keys)
+        let res = self.base.as_view().multi_get_pinned(cf, keys)?;
+        if self.read_metrics.is_some() {
+            for raw in &res {
+                self.record_meta_result(cf, raw.as_ref());
+            }
+        }
+        Ok(res)
     }
 
     fn scan_range(

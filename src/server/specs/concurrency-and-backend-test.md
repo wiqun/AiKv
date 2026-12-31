@@ -21,3 +21,4 @@ cargo test --lib server::
 
 | [W] 单机严格 Lua 与普通写共享 KeyLock | 启动 `key_validation=reject` 单机服务, 16 并发交替执行声明 key 的 `EVAL` RMW 与 `INCR`, 再执行未声明 key 脚本 | 最终计数精确为 160 且无丢更新; 未声明 key 显式 fatal 报错且零部分提交 |
 | [W] 单机同槽写型 Lua 跨连接合批零丢更新 | 兼容模式下 128 并发连接对同一 `{}` 槽内计数器执行 `EVALSHA` `INCR` 并走 `StandaloneScriptCoalescer` | 响应值去重排序精确覆盖 `1..=128` 且 0 丢更新, 保持槽级串行与单批 `apply_batch_owned` 语义 |
+| [W] 只读 GET Pipeline 批量聚合与统计语义 | 单帧发送多键 `GET` 含命中, 缺失, 错类型与重复键, 在开启 `ServerMetrics` 下走 `execute_pipeline_batch` | 响应顺序与错误类型精确保持, `GET` 段单次 `multi_get_pinned` 聚合, `keyspace_hits/misses` 与原逐条一致 |

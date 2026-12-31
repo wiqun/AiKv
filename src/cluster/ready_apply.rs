@@ -651,8 +651,16 @@ impl DriverRunner {
                             }
                             if cache_enabled {
                                 match &op {
-                                    crate::storage::EncodedStorageOp::Put { cf, key, .. }
-                                    | crate::storage::EncodedStorageOp::Delete { cf, key } => {
+                                    crate::storage::EncodedStorageOp::Put { cf, key, value } => {
+                                        shared_inv.push(
+                                            crate::storage::CacheInvalidation::UpdateIfPresent(
+                                                *cf,
+                                                key.clone(),
+                                                value.clone(),
+                                            ),
+                                        );
+                                    }
+                                    crate::storage::EncodedStorageOp::Delete { cf, key } => {
                                         shared_inv.push(crate::storage::CacheInvalidation::Key(
                                             *cf,
                                             key.clone(),

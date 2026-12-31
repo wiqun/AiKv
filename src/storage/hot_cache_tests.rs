@@ -21,7 +21,17 @@ fn admit_with_freq(cache: &HotKeyCache, cf: CfKind, key: &[u8], value: Bytes, fr
     let hash = HotKeyCache::key_hash(cf, key);
     let index = HotKeyCache::index_from_hash(cf, hash);
     let epoch = cache.shard(index).epoch.load(Ordering::Acquire);
-    cache.insert_if_current(cf, key, value, HotCacheToken { index, epoch, freq });
+    cache.insert_if_current(
+        cf,
+        key,
+        value,
+        HotCacheToken {
+            index,
+            epoch,
+            freq,
+            hash,
+        },
+    );
 }
 
 #[test]
@@ -129,6 +139,54 @@ fn concurrent_readers_cannot_repopulate_stale_value_after_invalidation() {
     let stats = cache.stats();
     assert!(stats.misses > 0);
     assert!(stats.bytes <= 64 * 1024);
+}
+
+#[test]
+fn update_if_present_refreshes_hot_entry_and_evicts_oversize() {
+    let cache = HotKeyCache::new(64 * 1024, 128);
+    let key = b"update-key".to_vec();
+    insert_twice(&cache, CfKind::Meta, &key, Bytes::from_static(b"old"));
+    let before = cache.stats();
+    cache.update_if_present(CfKind::Meta, &key, Bytes::from_static(b"new-value"));
+    let Some(HotCacheLookup::Hit(value)) = cache.lookup(CfKind::Meta, &key) else {
+        panic!("expected updated hit");
+    };
+    assert_eq!(value.as_ref(), b"new-value");
+    assert!(cache.stats().invalidations > before.invalidations);
+
+    // 新值超出条目上限时淘汰而不是保留旧值
+    cache.update_if_present(CfKind::Meta, &key, Bytes::from(vec![b'x'; 200]));
+    assert!(matches!(
+        cache.lookup(CfKind::Meta, &key),
+        Some(HotCacheLookup::Miss(_))
+    ));
+    assert_eq!(cache.stats().entries, 0);
+
+    // 未缓存键写穿不新建条目, 旧代际令牌在更新后无法回填
+    update_if_present_no_insert(&cache);
+    let stale = lookup_miss(&cache, CfKind::Meta, b"absent");
+    cache.update_if_present(CfKind::Meta, b"absent", Bytes::from_static(b"v"));
+    cache.insert_if_current(CfKind::Meta, b"absent", Bytes::from_static(b"stale"), stale);
+    assert_eq!(cache.stats().entries, 0);
+
+    // 写穿增长不得突破分片字节预算
+    let total_shards = SHARDS_PER_CF * CACHE_CFS;
+    let bounded = HotKeyCache::new(total_shards * 64, 4096);
+    admit_with_freq(&bounded, CfKind::Meta, b"k", Bytes::from(vec![b'a'; 32]), 2);
+    assert_eq!(bounded.stats().entries, 1);
+    bounded.update_if_present(CfKind::Meta, b"k", Bytes::from(vec![b'b'; 40]));
+    assert_eq!(bounded.stats().entries, 1);
+    bounded.update_if_present(CfKind::Meta, b"k", Bytes::from(vec![b'c'; 64]));
+    assert_eq!(bounded.stats().entries, 0);
+    assert!(bounded.stats().bytes <= total_shards * 64);
+}
+
+fn update_if_present_no_insert(cache: &HotKeyCache) {
+    cache.update_if_present(CfKind::Meta, b"absent", Bytes::from_static(b"v"));
+    assert!(matches!(
+        cache.lookup(CfKind::Meta, b"absent"),
+        Some(HotCacheLookup::Miss(_))
+    ));
 }
 
 #[test]

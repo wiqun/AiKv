@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use bytes::Bytes;
 use parking_lot::RwLock;
 
-use crate::codec::{VersionGenerator, decode_meta_header};
+use crate::codec::VersionGenerator;
 use crate::common::{
     CommandCategory, CommandFlags, CommandMeta, Error, Result, ServerMetrics, check_arity,
 };
-use crate::engine::context::{ExecCtx, is_expired};
+use crate::engine::context::ExecCtx;
 use crate::protocol::RespValue;
-use crate::storage::{CfKind, StorageBatch, StoreView, TxOverlay};
+use crate::storage::{StorageBatch, StoreView, TxOverlay};
 
 mod atom;
 mod bitmap;
@@ -169,17 +169,23 @@ impl CommandEngine {
         meta: &'static CommandMeta,
         args: &[Bytes],
     ) -> Result<RespValue> {
-        check_arity(meta, args.len() + 1)?;
         let now_ms = self.clock.now_ms();
+        self.execute_meta_in_overlay_at(overlay, meta, args, now_ms)
+    }
+
+    /// 使用调用方已获取的毫秒时间在 `TxOverlay` 中执行命令, 供批处理复用单次时钟读取.
+    pub(crate) fn execute_meta_in_overlay_at(
+        &self,
+        overlay: &mut TxOverlay<'_>,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+        now_ms: u64,
+    ) -> Result<RespValue> {
+        check_arity(meta, args.len() + 1)?;
         if meta.flags.contains(CommandFlags::READONLY)
             && let Some(metrics) = &self.metrics
         {
-            let tracked = ReadLookupView {
-                base: overlay,
-                metrics,
-                now_ms,
-            };
-            let mut ro_overlay = TxOverlay::new_direct(&tracked);
+            let mut ro_overlay = TxOverlay::new_direct_tracked(overlay, metrics, now_ms);
             let mut ctx = ExecCtx {
                 engine: self,
                 overlay: &mut ro_overlay,
@@ -215,12 +221,24 @@ impl CommandEngine {
         meta: &'static CommandMeta,
         args: &[Bytes],
     ) -> Result<(RespValue, StorageBatch)> {
+        let now_ms = self.clock.now_ms();
+        self.execute_meta_at(view, meta, args, now_ms)
+    }
+
+    /// 使用调用方已获取的毫秒时间执行命令并返回 `(RespValue, StorageBatch)`.
+    pub(crate) fn execute_meta_at(
+        &self,
+        view: &dyn StoreView,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+        now_ms: u64,
+    ) -> Result<(RespValue, StorageBatch)> {
         let mut overlay = if meta.supports_direct_write(args.len()) {
             TxOverlay::new_direct(view)
         } else {
             TxOverlay::new(view)
         };
-        let resp = self.execute_meta_in_overlay(&mut overlay, meta, args)?;
+        let resp = self.execute_meta_in_overlay_at(&mut overlay, meta, args, now_ms)?;
         Ok((resp, overlay.into_batch()))
     }
 
@@ -232,29 +250,39 @@ impl CommandEngine {
         args: &[Bytes],
     ) -> Result<RespValue> {
         let now_ms = self.clock.now_ms();
+        self.execute_readonly_meta_at(view, meta, args, now_ms)
+    }
+
+    /// 使用调用方已获取的毫秒时间直接执行只读命令, 供批处理复用单次时钟读取.
+    pub(crate) fn execute_readonly_meta_at(
+        &self,
+        view: &dyn StoreView,
+        meta: &'static CommandMeta,
+        args: &[Bytes],
+        now_ms: u64,
+    ) -> Result<RespValue> {
         check_arity(meta, args.len() + 1)?;
-        if let Some(metrics) = &self.metrics {
-            // 单层直写覆盖层 + 单层统计视图, 避免只读热路径重复套两层 TxOverlay/动态分发.
-            let tracked = ReadLookupView {
-                base: view,
-                metrics,
-                now_ms,
-            };
-            let mut overlay = TxOverlay::new_direct(&tracked);
-            let mut ctx = ExecCtx {
-                engine: self,
-                overlay: &mut overlay,
-                now_ms,
-            };
-            return dispatch_category(&mut ctx, meta, args);
-        }
-        let mut overlay = TxOverlay::new_direct(view);
+        let mut overlay = if let Some(metrics) = &self.metrics {
+            TxOverlay::new_direct_tracked(view, metrics, now_ms)
+        } else {
+            TxOverlay::new_direct(view)
+        };
         let mut ctx = ExecCtx {
             engine: self,
             overlay: &mut overlay,
             now_ms,
         };
         dispatch_category(&mut ctx, meta, args)
+    }
+
+    /// 批量执行同质 `GET` 命令: 单次 `multi_get_pinned` 读取并保持 keyspace 统计语义.
+    pub(crate) fn execute_get_batch(
+        &self,
+        view: &dyn StoreView,
+        keys: &[&[u8]],
+        now_ms: u64,
+    ) -> Vec<Result<RespValue>> {
+        string::batch_get(view, self.metrics.as_deref(), keys, now_ms)
     }
 }
 
@@ -275,68 +303,6 @@ fn dispatch_category(
         CommandCategory::Transaction if meta.name == "ATOM.EXEC" => atom::dispatch(ctx, args),
         CommandCategory::Key | CommandCategory::Server => key::dispatch(ctx, meta.name, args),
         _ => Err(Error::UnknownCommand(meta.name.to_string())),
-    }
-}
-
-struct ReadLookupView<'a> {
-    base: &'a dyn StoreView,
-    metrics: &'a ServerMetrics,
-    now_ms: u64,
-}
-
-impl ReadLookupView<'_> {
-    fn record_meta_result(&self, raw: Option<&Bytes>) {
-        let hit = raw.is_some_and(|bytes| {
-            decode_meta_header(bytes).is_ok_and(|hdr| !is_expired(hdr.expire_ms, self.now_ms))
-        });
-        if hit {
-            self.metrics.record_keyspace_hit();
-        } else {
-            self.metrics.record_keyspace_miss();
-        }
-    }
-}
-
-impl StoreView for ReadLookupView<'_> {
-    fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
-        let res = self.base.get_pinned(cf, key)?;
-        if cf == CfKind::Meta {
-            self.record_meta_result(res.as_ref());
-        }
-        Ok(res)
-    }
-
-    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
-        let res = self.base.multi_get_pinned(cf, keys)?;
-        if cf == CfKind::Meta {
-            for item in &res {
-                self.record_meta_result(item.as_ref());
-            }
-        }
-        Ok(res)
-    }
-
-    fn scan_range(
-        &self,
-        cf: CfKind,
-        start: &[u8],
-        end: Option<&[u8]>,
-        reverse: bool,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        self.base.scan_range(cf, start, end, reverse, visitor)
-    }
-
-    fn scan_range_uncached(
-        &self,
-        cf: CfKind,
-        start: &[u8],
-        end: Option<&[u8]>,
-        reverse: bool,
-        visitor: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        self.base
-            .scan_range_uncached(cf, start, end, reverse, visitor)
     }
 }
 

@@ -267,10 +267,15 @@ impl DataDB {
             match op {
                 StorageOp::Put { cf, key, value } => {
                     let key_bytes = Bytes::from(key);
+                    let value_bytes = Bytes::from(value);
                     if cache_enabled {
-                        invalidations.push(CacheInvalidation::Key(cf, key_bytes.clone()));
+                        invalidations.push(CacheInvalidation::UpdateIfPresent(
+                            cf,
+                            key_bytes.clone(),
+                            value_bytes.clone(),
+                        ));
                     }
-                    wb.put_cf_bytes(self.cf_handle(cf), key_bytes, Bytes::from(value));
+                    wb.put_cf_bytes(self.cf_handle(cf), key_bytes, value_bytes);
                 }
                 StorageOp::Delete { cf, key } => {
                     let key_bytes = Bytes::from(key);
@@ -553,7 +558,10 @@ impl SliceTransform for SubkeyPrefixExtractor {
 fn invalidate_storage_ops(cache: &HotKeyCache, ops: &[StorageOp]) {
     for op in ops {
         match op {
-            StorageOp::Put { cf, key, .. } | StorageOp::Delete { cf, key } => {
+            StorageOp::Put { cf, key, value } => {
+                cache.update_if_present(*cf, key, Bytes::copy_from_slice(value));
+            }
+            StorageOp::Delete { cf, key } => {
                 cache.invalidate_key(*cf, key);
             }
             StorageOp::DeleteRange { cf, .. } => cache.clear_cf(*cf),

@@ -431,11 +431,12 @@ impl ClusterWriteCoalescer {
         }
         let mut batch_ov = TxOverlay::new_direct_indexed(db.as_ref());
         let mut replies = Vec::with_capacity(ops.len());
+        let now_ms = self.engine.now_ms();
         for (meta, args) in &ops {
             let len_before = batch_ov.op_len();
             let res = self
                 .engine
-                .execute_meta_in_overlay(&mut batch_ov, meta, args);
+                .execute_meta_in_overlay_at(&mut batch_ov, meta, args, now_ms);
             if res.is_err() {
                 batch_ov.truncate_to(len_before);
             }
@@ -583,13 +584,14 @@ impl ClusterWriteCoalescer {
         let db = self.cluster.data_db();
         let mut batch_ov = TxOverlay::new_direct_indexed(db.as_ref());
         let mut all_replies = Vec::with_capacity(valid.len());
+        let now_ms = self.engine.now_ms();
         for req in valid {
             let mut req_replies = Vec::with_capacity(req.ops.len());
             for (meta, args) in &req.ops {
                 let len_before = batch_ov.op_len();
                 let res = self
                     .engine
-                    .execute_meta_in_overlay(&mut batch_ov, meta, args);
+                    .execute_meta_in_overlay_at(&mut batch_ov, meta, args, now_ms);
                 if res.is_err() {
                     batch_ov.truncate_to(len_before);
                 }

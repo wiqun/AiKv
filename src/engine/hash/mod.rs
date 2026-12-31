@@ -130,4 +130,50 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn eng_hash_02_duplicate_fields_keep_sequential_semantics() {
+        let engine = CommandEngine::new(1).expect("engine");
+        let base = MemStoreView::default();
+
+        assert_eq!(
+            exec(
+                &engine,
+                &base,
+                "HSET",
+                &[b"h", b"f1", b"a", b"f1", b"b", b"f2", b"c"]
+            )
+            .expect("dup hset"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "HGET", &[b"h", b"f1"]).expect("hget f1"),
+            bulk_vec(b"b".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "HSET", &[b"h", b"f1", b"d", b"f1", b"d"]).expect("dup update"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "HLEN", &[b"h"]).expect("hlen"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "HDEL", &[b"h", b"f1", b"f1", b"nope"]).expect("dup hdel"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "HLEN", &[b"h"]).expect("hlen2"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "HDEL", &[b"h", b"f2", b"f2"]).expect("hdel last"),
+            RespValue::Integer(1)
+        );
+        assert!(
+            base.get_pinned(CfKind::Meta, &encode_meta_key(b"h"))
+                .expect("get")
+                .is_none()
+        );
+    }
 }

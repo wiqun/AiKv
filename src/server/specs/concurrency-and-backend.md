@@ -27,6 +27,7 @@ flowchart LR
 - **统一后端契约 (`ExecutionBackend`)**: 收敛为闭合 2 变体枚举 (`Standalone` / `Cluster`), 将路由, 锁策略, 合批与提交收口至模式后端内部:
   - `StandaloneBackend`: 内部持有 `LockManager`, `StandaloneCoalescer`, `StandaloneScriptCoalescer` 与 `DataDB`, 承接单键同步直通, 热点键合批, 流水线连段批执行及写型 `Lua` 脚本在脚本工作线程原地经 `apply_batch_owned` 零拷贝提交; 兼容模式单槽写型 `Lua` 跨连接按槽队列聚合 (`StandaloneScriptCoalescer` 保持 `SlotLock::write` 串行边界, 空闲首请求零等待执行, 在途期间聚合下一批, 批内单次工作线程 `submit_eval_batch` 与单次 `apply_batch_owned`), `reject` 严格模式继续走声明 key 级 `KeyLock` 并发路径; 连续 `EVAL*` 流水线在兼容模式聚合同槽 `SlotLock::write`, 在 `reject` 严格模式聚合声明 key 的 `KeyLock`, 单次工作线程批执行 (支持单条保存点报错隔离) 与单次批量提交;
   - `ClusterBackend`: 内部持有 `ClusterNode`, `LockManager`, `StorageWorkerPool` 与 `ClusterScriptCoalescer`, 承接 `RouteSnapshot` / `CROSSSLOT` 校验, 去重升序 `KeyLock`, 写路径单次 `authorize_slot` -> `prepare_authorized_write` 准入与 `commit_slot_batch` / `commit_group_batch` 共识提交; 写型 Lua 单请求按 `DataGroup` 队列跨连接合批 (空闲首个请求零等待, 在途期间聚下一批, 条数/输入字节上限, 批内 `TxOverlay` 保存点隔离, 单条 Raft 提案 apply 返回后释放锁), 集群 `EVAL*` 流水线按 `DataGroup` 分桶并发合批;
+  - 只读 Pipeline (`execute_pipeline_batch` / `execute_readonly_pipeline`) 复用单次 `now_ms`, 对连续同质 `GET` 段调用 `CommandEngine::execute_get_batch` 单次 `multi_get_pinned` 读取并按原顺序/错误隔离返回; 集群在 `LeaseRead` 与路由鉴权/`group_errs` 校验通过后执行, 混合命令与错误项保持原逐条语义;
   - 统一对外暴露 `execute_data_cmd`, `execute_atom_cmd`, `execute_script_eval`, `execute_script_pipeline`, `execute_pipeline_batch`, `handle_cluster_command`, `publish_message` 与 `data_db` 接口.
 
 对应组件白盒测试见 [concurrency-and-backend-test.md](./concurrency-and-backend-test.md).

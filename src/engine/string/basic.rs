@@ -3,13 +3,13 @@
 use bytes::Bytes;
 
 use crate::codec::{DataType, encode_meta_key};
-use crate::common::{Error, Result, key_slot};
+use crate::common::{Error, Result, ServerMetrics, key_slot};
 use crate::engine::context::{
     ExecCtx, bulk_vec, decode_string_bytes_from_raw, load_live_meta, load_typed_meta,
     meta_expire_ms, nil_bulk, ok_resp, parse_i64, read_blob, read_string_bytes, write_blob,
 };
 use crate::protocol::RespValue;
-use crate::storage::{CfKind, StoreView};
+use crate::storage::{CfKind, StoreView, TxOverlay};
 
 pub(super) fn cmd_get(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     Ok(RespValue::BulkString(read_string_bytes(
@@ -33,38 +33,46 @@ fn parse_set_options(args: &[Bytes], now_ms: u64) -> Result<SetOptions> {
     let mut opts = SetOptions::default();
     let mut i = 0usize;
     while i < args.len() {
-        let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
-        match opt.as_str() {
-            "NX" => opts.nx = true,
-            "XX" => opts.xx = true,
-            "GET" => opts.get = true,
-            "KEEPTTL" => {
-                if opts.expire_ms.is_some() {
-                    return Err(Error::Syntax("syntax error".into()));
-                }
-                opts.keep_ttl = true;
+        let raw = &args[i];
+        if raw.eq_ignore_ascii_case(b"NX") {
+            opts.nx = true;
+        } else if raw.eq_ignore_ascii_case(b"XX") {
+            opts.xx = true;
+        } else if raw.eq_ignore_ascii_case(b"GET") {
+            opts.get = true;
+        } else if raw.eq_ignore_ascii_case(b"KEEPTTL") {
+            if opts.expire_ms.is_some() {
+                return Err(Error::Syntax("syntax error".into()));
             }
-            "EX" | "PX" | "EXAT" | "PXAT" => {
-                if opts.keep_ttl || opts.expire_ms.is_some() || i + 1 >= args.len() {
-                    return Err(Error::Syntax("syntax error".into()));
-                }
-                let raw = parse_i64(&args[i + 1])?;
-                if raw <= 0 {
-                    return Err(Error::Command(
-                        "invalid expire time in 'set' command".into(),
-                    ));
-                }
-                let v = raw as u64;
-                let exp = match opt.as_str() {
-                    "EX" => now_ms.saturating_add(v.saturating_mul(1000)),
-                    "PX" => now_ms.saturating_add(v),
-                    "EXAT" => v.saturating_mul(1000),
-                    _ => v,
-                };
-                opts.expire_ms = Some(exp);
-                i += 1;
+            opts.keep_ttl = true;
+        } else if raw.eq_ignore_ascii_case(b"EX")
+            || raw.eq_ignore_ascii_case(b"PX")
+            || raw.eq_ignore_ascii_case(b"EXAT")
+            || raw.eq_ignore_ascii_case(b"PXAT")
+        {
+            if opts.keep_ttl || opts.expire_ms.is_some() || i + 1 >= args.len() {
+                return Err(Error::Syntax("syntax error".into()));
             }
-            _ => return Err(Error::Syntax("syntax error".into())),
+            let raw_value = parse_i64(&args[i + 1])?;
+            if raw_value <= 0 {
+                return Err(Error::Command(
+                    "invalid expire time in 'set' command".into(),
+                ));
+            }
+            let v = raw_value as u64;
+            let exp = if raw.eq_ignore_ascii_case(b"EX") {
+                now_ms.saturating_add(v.saturating_mul(1000))
+            } else if raw.eq_ignore_ascii_case(b"PX") {
+                now_ms.saturating_add(v)
+            } else if raw.eq_ignore_ascii_case(b"EXAT") {
+                v.saturating_mul(1000)
+            } else {
+                v
+            };
+            opts.expire_ms = Some(exp);
+            i += 1;
+        } else {
+            return Err(Error::Syntax("syntax error".into()));
         }
         i += 1;
     }
@@ -183,6 +191,54 @@ pub(super) fn cmd_getset(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Re
         &args[1],
     )?;
     Ok(reply)
+}
+
+/// 连续 `GET` 批处理: 单次 `multi_get_pinned` 读取 MetaCF 并按原语义解码.
+pub(crate) fn batch_get(
+    view: &dyn StoreView,
+    metrics: Option<&ServerMetrics>,
+    keys: &[&[u8]],
+    now_ms: u64,
+) -> Vec<Result<RespValue>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let total_len: usize = keys.iter().map(|k| 2 + k.len()).sum();
+    let mut buf = Vec::with_capacity(total_len);
+    let mut ranges = Vec::with_capacity(keys.len());
+    for key in keys {
+        let start = buf.len();
+        buf.extend_from_slice(&key_slot(key).to_be_bytes());
+        buf.extend_from_slice(key);
+        ranges.push((start, buf.len()));
+    }
+    let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+    let overlay = if let Some(metrics) = metrics {
+        TxOverlay::new_direct_tracked(view, metrics, now_ms)
+    } else {
+        TxOverlay::new_direct(view)
+    };
+    let raws = match overlay.multi_get_pinned(CfKind::Meta, &key_refs) {
+        Ok(raws) => raws,
+        Err(_) => {
+            return keys
+                .iter()
+                .map(|key| {
+                    read_string_bytes(&overlay, key, now_ms, false).map(RespValue::BulkString)
+                })
+                .collect();
+        }
+    };
+    let mut out = Vec::with_capacity(keys.len());
+    for (key, raw) in keys.iter().zip(raws) {
+        let res = match raw {
+            Some(raw) => decode_string_bytes_from_raw(&overlay, key, raw, now_ms, false)
+                .map(RespValue::BulkString),
+            None => Ok(RespValue::BulkString(None)),
+        };
+        out.push(res);
+    }
+    out
 }
 
 pub(super) fn cmd_mget(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {

@@ -10,6 +10,15 @@ mod basic;
 mod numeric;
 mod range;
 
+pub(crate) fn batch_get(
+    view: &dyn crate::storage::StoreView,
+    metrics: Option<&crate::common::ServerMetrics>,
+    keys: &[&[u8]],
+    now_ms: u64,
+) -> Vec<Result<RespValue>> {
+    basic::batch_get(view, metrics, keys, now_ms)
+}
+
 pub(crate) fn dispatch(ctx: &mut ExecCtx<'_, '_>, cmd: &str, args: &[Bytes]) -> Result<RespValue> {
     match cmd {
         "GET" => basic::cmd_get(ctx, args),
@@ -220,5 +229,68 @@ mod tests {
                 RespValue::BulkString(None),
             ]))
         );
+    }
+
+    #[test]
+    fn eng_str_05_incr_edge_ttl_chunked_and_errors() {
+        let (engine, clock) = new_engine();
+        let base = MemStoreView::default();
+
+        assert_eq!(
+            exec(&engine, &base, "INCR", &[b"n"]).expect("incr missing"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "INCRBY", &[b"n", b"41"]).expect("incrby"),
+            RespValue::Integer(42)
+        );
+        assert_eq!(
+            exec(&engine, &base, "DECR", &[b"n"]).expect("decr"),
+            RespValue::Integer(41)
+        );
+        assert_eq!(
+            exec(&engine, &base, "DECRBY", &[b"n", b"40"]).expect("decrby"),
+            RespValue::Integer(1)
+        );
+
+        exec(&engine, &base, "SET", &[b"ttl", b"10", b"EX", b"50"]).expect("set ttl");
+        assert_eq!(
+            exec(&engine, &base, "INCR", &[b"ttl"]).expect("incr ttl"),
+            RespValue::Integer(11)
+        );
+        assert_eq!(
+            exec(&engine, &base, "TTL", &[b"ttl"]).expect("ttl"),
+            RespValue::Integer(50)
+        );
+
+        exec(&engine, &base, "SET", &[b"exp", b"5", b"PX", b"10"]).expect("set exp");
+        clock.advance_ms(20);
+        assert_eq!(
+            exec(&engine, &base, "INCR", &[b"exp"]).expect("incr expired"),
+            RespValue::Integer(1)
+        );
+
+        exec(&engine, &base, "SET", &[b"notint", b"abc"]).expect("set bad");
+        assert!(matches!(
+            exec(&engine, &base, "INCR", &[b"notint"]),
+            Err(Error::NotInteger)
+        ));
+        exec(&engine, &base, "SET", &[b"max", b"9223372036854775807"]).expect("set max");
+        assert!(matches!(
+            exec(&engine, &base, "INCR", &[b"max"]),
+            Err(Error::NotInteger)
+        ));
+        exec(&engine, &base, "HSET", &[b"hash", b"f", b"v"]).expect("hset");
+        assert!(matches!(
+            exec(&engine, &base, "INCR", &[b"hash"]),
+            Err(Error::WrongType)
+        ));
+
+        let big = vec![0u8; INLINE_STRING_THRESHOLD_BYTES + 64];
+        exec(&engine, &base, "SET", &[b"chunked", &big]).expect("set chunked");
+        assert!(matches!(
+            exec(&engine, &base, "INCR", &[b"chunked"]),
+            Err(Error::NotInteger)
+        ));
     }
 }

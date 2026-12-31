@@ -206,6 +206,7 @@ fn data_db_hot_cache_read_through_precise_invalidation_multi_get_and_snapshot_by
         Some(Bytes::from(meta_val(b"v2")))
     );
     assert!(db.hot_cache_stats().invalidations >= 1);
+    assert_eq!(db.hot_cache_stats().entries, 1);
 
     // apply_batch_owned 路径同样失效
     let mut update_owned = StorageBatch::new();

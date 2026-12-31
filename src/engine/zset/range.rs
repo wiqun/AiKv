@@ -383,12 +383,31 @@ fn cmd_zcount(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let Some((_, version, _)) = load_zset_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    let all = collect_entries(ctx, &args[0], version, false)?;
-    let cnt = all
-        .iter()
-        .filter(|(_, _, sc)| min_b.matches(*sc, true) && max_b.matches(*sc, false))
-        .count();
-    Ok(RespValue::Integer(cnt as i64))
+    if min_b.val > max_b.val {
+        return Ok(RespValue::Integer(0));
+    }
+    let prefix = encode_subkey_prefix(&args[0], version, SubkeyTag::ZSetScore);
+    let prefix_len = prefix.len();
+    let (start, end) = score_scan_bounds(&prefix, min_b.val, max_b.val)?;
+    let mut cnt = 0i64;
+    ctx.overlay.scan_range(
+        CfKind::Subkey,
+        &start,
+        end.as_deref(),
+        false,
+        &mut |k, _| {
+            if !k.starts_with(&prefix) {
+                return Ok(true);
+            }
+            let payload = &k[prefix_len..];
+            let (sc, _) = decode_zscore_payload(payload)?;
+            if min_b.matches(sc, true) && max_b.matches(sc, false) {
+                cnt += 1;
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(RespValue::Integer(cnt))
 }
 
 fn cmd_zlexcount(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
@@ -462,12 +481,30 @@ fn cmd_zremrange_score(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     else {
         return Ok(RespValue::Integer(0));
     };
-    let all = collect_entries(ctx, &args[0], version, false)?;
-    let targets: Vec<(Vec<u8>, Vec<u8>)> = all
-        .into_iter()
-        .filter(|(_, _, sc)| min_b.matches(*sc, true) && max_b.matches(*sc, false))
-        .map(|(sk, m, _)| (sk, m))
-        .collect();
+    if min_b.val > max_b.val {
+        return Ok(RespValue::Integer(0));
+    }
+    let prefix = encode_subkey_prefix(&args[0], version, SubkeyTag::ZSetScore);
+    let prefix_len = prefix.len();
+    let (start, end) = score_scan_bounds(&prefix, min_b.val, max_b.val)?;
+    let mut targets: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    ctx.overlay.scan_range(
+        CfKind::Subkey,
+        &start,
+        end.as_deref(),
+        false,
+        &mut |k, _| {
+            if !k.starts_with(&prefix) {
+                return Ok(true);
+            }
+            let payload = &k[prefix_len..];
+            let (sc, member) = decode_zscore_payload(payload)?;
+            if min_b.matches(sc, true) && max_b.matches(sc, false) {
+                targets.push((k.to_vec(), member.to_vec()));
+            }
+            Ok(true)
+        },
+    )?;
     Ok(RespValue::Integer(remove_selected(
         ctx, &args[0], expire_ms, version, size, targets,
     )))
@@ -563,6 +600,50 @@ mod tests {
         );
         assert!(
             base.get_pinned(CfKind::Meta, &encode_meta_key(b"lex"))
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn eng_zset_02_score_count_and_remove_bounds() {
+        let engine = CommandEngine::new(1).expect("engine");
+        let base = MemStoreView::default();
+        exec(
+            &engine,
+            &base,
+            "ZADD",
+            &[b"z", b"1", b"a", b"2", b"b", b"2", b"c", b"3", b"d"],
+        )
+        .expect("zadd");
+        assert_eq!(
+            exec(&engine, &base, "ZCOUNT", &[b"z", b"2", b"2"]).expect("zcount inclusive"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "ZCOUNT", &[b"z", b"(2", b"3"]).expect("zcount exclusive"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "ZREMRANGEBYSCORE", &[b"z", b"(1", b"2"]).expect("zremrange"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "ZCARD", &[b"z"]).expect("zcard"),
+            RespValue::Integer(2)
+        );
+        assert_eq!(
+            exec(
+                &engine,
+                &base,
+                "ZREM",
+                &[b"z", b"a", b"a", b"missing", b"d"]
+            )
+            .expect("zrem"),
+            RespValue::Integer(2)
+        );
+        assert!(
+            base.get_pinned(CfKind::Meta, &encode_meta_key(b"z"))
                 .expect("get")
                 .is_none()
         );

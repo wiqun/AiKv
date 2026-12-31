@@ -234,23 +234,59 @@ impl ClusterBackend {
         let mut out = Vec::with_capacity(routed.len());
         let db = self.cluster.data_db();
         let mut snap: Option<DataSnapshot<'_>> = None;
-        for (meta, args, slot_res) in routed {
+        let now_ms = self.engine.now_ms();
+        let mut i = 0usize;
+        while i < routed.len() {
+            let (meta, args, slot_res) = &routed[i];
+            let can_batch = meta.name == "GET"
+                && args.len() == 1
+                && !meta.needs_read_snapshot()
+                && match slot_res {
+                    Ok(Some(gid)) => !group_errs.iter().any(|(g, e)| g == gid && e.is_some()),
+                    _ => false,
+                };
+            if can_batch {
+                let mut keys: Vec<&[u8]> = Vec::new();
+                let mut end = i;
+                while end < routed.len() {
+                    let (m, a, s) = &routed[end];
+                    let ok = m.name == "GET"
+                        && a.len() == 1
+                        && !m.needs_read_snapshot()
+                        && match s {
+                            Ok(Some(gid)) => {
+                                !group_errs.iter().any(|(g, e)| g == gid && e.is_some())
+                            }
+                            _ => false,
+                        };
+                    if !ok {
+                        break;
+                    }
+                    keys.push(a[0].as_ref());
+                    end += 1;
+                }
+                out.extend(self.engine.execute_get_batch(db.as_ref(), &keys, now_ms));
+                i = end;
+                continue;
+            }
             let res = match slot_res {
-                Err(err) => Err(err),
+                Err(err) => Err(clone_batch_err(err)),
                 Ok(gid_opt) => {
                     if let Some(gid) = gid_opt
-                        && let Some((_, Some(err))) = group_errs.iter().find(|(g, _)| *g == gid)
+                        && let Some((_, Some(err))) = group_errs.iter().find(|(g, _)| g == gid)
                     {
                         Err(clone_batch_err(err))
                     } else if meta.needs_read_snapshot() {
                         let s = snap.get_or_insert_with(|| db.snapshot());
-                        self.engine.execute_readonly_meta(s, meta, &args)
+                        self.engine.execute_readonly_meta_at(s, meta, args, now_ms)
                     } else {
-                        self.engine.execute_readonly_meta(db.as_ref(), meta, &args)
+                        self.engine
+                            .execute_readonly_meta_at(db.as_ref(), meta, args, now_ms)
                     }
                 }
             };
             out.push(res);
+            i += 1;
         }
         Ok(out)
     }
