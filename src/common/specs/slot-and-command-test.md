@@ -22,3 +22,4 @@ cargo test --lib common::command
 | `[W] 命令表不变量与裁剪红线校验` | 遍历 `all_commands()` 校验命令名全大写唯一, 并查验已裁剪僵尸命令列表 | 无重复名且全大写, `command_count() == all_commands().len()`, 阻塞/集合多键/原生事务/`SORT`/`MIGRATE`/`FT.*` 均不存在 |
 | `[W] 大小写不敏感查表与超长安全回退` | 分别使用全大写, 混合大小写, 超 `32 B` 命令名与未知命令调用 `lookup` / `lookup_bytes` | 已知命令大小写不敏感命中相同静态元数据, `TIME`/`PING`/`ECHO` 含 `READONLY`, `ATOM.EXEC` 为 `Dynamic`, 超长未知命令安全返回 `None` |
 | `[W] `check_arity` 与 `extract_keys` 边界校验` | 对定长命令, 变长命令, `Range`, `Counted` (`EVAL`/`EVALSHA`) 传入合法与越界/负值/非整数参数 | `arity` 不符返回 `Err(Error::WrongArity(_))`, `Range` 与 `Counted` 精确产出目标键切片, 非法 `numkeys` 显式报错 |
+| `[W] 只读批量命令 `NO_READ_SNAPSHOT` 策略` | 查询 `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS`/`GET`/`TYPE`/`STRLEN`/`TTL`/`PTTL` 与 `GETRANGE` 的 `needs_read_snapshot()` | 多键批量直读与单键元信息命令不创建快照; `GETRANGE` 仍保留快照 |

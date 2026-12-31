@@ -97,3 +97,4 @@ pub fn is_readonly_command(name: &str) -> bool;
   - `Counted { count_arg, first_key }`: 将 `args[count_arg - 1]` 解析为非负 `usize` 作为键数 `n`, 若解析失败, 为负或可用参数不足 `n` 个, 返回 `Err(Error::Syntax(_))` / `Err(Error::NotInteger)` / `Err(Error::WrongArity(_))`;
   - `None` 与 `Dynamic` (如 `ATOM.EXEC`): 返回空列表, 由执行层按 JSON 批内子命令解析目标键;
   - `TIME`, `PING`, `ECHO` 必须携带 `CommandFlags::READONLY`, 以支持在 `EVAL_RO` 或只读脚本上下文中调用.
+- **`NO_READ_SNAPSHOT` 直读契约**: `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 及单键直读命令 (`GET`/`TYPE`/`STRLEN`/`TTL`/`PTTL`) 不创建 `DataSnapshot`; 多键命令必须在单次 `StoreView::multi_get_pinned` 调用内完成读取, 借助底层单次 `committed_seq`/`SuperVersion` 保证命令内一致快照与覆盖层未提交写入可见性; `GETRANGE` 因跨 `ChunkedString` 多分块仍需 `DataSnapshot`.

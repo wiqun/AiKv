@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::codec::{decode_meta_header, encode_meta_key, patch_expire_ms};
 use crate::common::{Error, Result};
-use crate::engine::context::{ExecCtx, is_expired, load_live_meta, meta_expire_ms, parse_i64};
+use crate::engine::context::{ExecCtx, is_expired, load_live_meta_raw, parse_i64};
 use crate::protocol::RespValue;
 use crate::storage::{CfKind, StoreView};
 
@@ -98,10 +98,10 @@ pub(super) fn cmd_expire(
 }
 
 pub(super) fn cmd_ttl(ctx: &ExecCtx<'_, '_>, args: &[Bytes], millis: bool) -> Result<RespValue> {
-    let Some(meta) = load_live_meta(ctx.overlay, &args[0], ctx.now_ms)? else {
+    let Some((_, hdr)) = load_live_meta_raw(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(RespValue::Integer(-2));
     };
-    let exp = meta_expire_ms(&meta);
+    let exp = hdr.expire_ms;
     if exp == 0 {
         return Ok(RespValue::Integer(-1));
     }

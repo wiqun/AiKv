@@ -73,6 +73,77 @@ fn data_db_three_cf_batch_snapshot_reopen_and_cache() {
 }
 
 #[test]
+fn data_db_snapshot_multi_get_pinned_forwarding_and_isolation() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = StorageConfig::default();
+    let db = Arc::new(DataDB::open(dir.path(), &cfg).expect("open"));
+    let k1 = encode_meta_key(b"{t59}:k1");
+    let k2 = encode_meta_key(b"{t59}:k2");
+    let missing = encode_meta_key(b"{t59}:missing");
+    let val = |data: &[u8]| {
+        MetaValue::InlineString {
+            expire_ms: 0,
+            data: data.to_vec(),
+        }
+        .encode()
+    };
+    let mut base_batch = StorageBatch::default();
+    base_batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k1.clone(),
+        value: val(b"v1"),
+    });
+    base_batch.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k2.clone(),
+        value: val(b"v2"),
+    });
+    db.apply_batch(&base_batch, false).expect("seed");
+
+    let snap = db.snapshot();
+    let owned = db.owned_snapshot();
+    let mut update = StorageBatch::default();
+    update.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k1.clone(),
+        value: val(b"v3"),
+    });
+    update.push(StorageOp::Put {
+        cf: CfKind::Meta,
+        key: k2.clone(),
+        value: val(b"v4"),
+    });
+    db.apply_batch(&update, false).expect("update");
+
+    let refs = [k1.as_slice(), k2.as_slice(), missing.as_slice()];
+    let expected_old = vec![
+        Some(Bytes::from(val(b"v1"))),
+        Some(Bytes::from(val(b"v2"))),
+        None,
+    ];
+    assert_eq!(
+        snap.multi_get_pinned(CfKind::Meta, &refs)
+            .expect("snap multi"),
+        expected_old
+    );
+    assert_eq!(
+        owned
+            .multi_get_pinned(CfKind::Meta, &refs)
+            .expect("owned multi"),
+        expected_old
+    );
+    assert_eq!(
+        db.multi_get_pinned(CfKind::Meta, &refs)
+            .expect("live multi"),
+        vec![
+            Some(Bytes::from(val(b"v3"))),
+            Some(Bytes::from(val(b"v4"))),
+            None,
+        ]
+    );
+}
+
+#[test]
 fn data_db_wal_disabled_mode_skips_local_wal_and_requires_explicit_flush() {
     let dir = TempDir::new().expect("tempdir");
     let cfg = AiKvConfig::for_testing().storage;

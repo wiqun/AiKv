@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 
 use crate::codec::{
-    DataType, META_HEADER_SIZE, MetaValue, VersionGenerator, decode_meta_header,
+    DataType, META_HEADER_SIZE, MetaHeader, MetaValue, VersionGenerator, decode_meta_header,
     encode_inline_meta, encode_meta_key, should_promote_chunked, with_meta_key,
 };
 use crate::common::{Error, Result};
@@ -135,6 +135,22 @@ pub(crate) fn load_live_meta(
         return Ok(None);
     }
     Ok(Some(meta))
+}
+
+/// 只解析 `MetaCF` 9B 定长头并检查惰性过期, 避免元信息命令复制 32 KiB Inline 载荷.
+pub(crate) fn load_live_meta_raw(
+    view: &dyn StoreView,
+    key: &[u8],
+    now_ms: u64,
+) -> Result<Option<(Bytes, MetaHeader)>> {
+    let Some(raw) = with_meta_key(key, |mk| view.get_pinned(CfKind::Meta, mk))? else {
+        return Ok(None);
+    };
+    let hdr = decode_meta_header(&raw)?;
+    if is_expired(hdr.expire_ms, now_ms) {
+        return Ok(None);
+    }
+    Ok(Some((raw, hdr)))
 }
 
 /// 从已读取的 `MetaCF` 原始字节零拷贝解码 String 内容.

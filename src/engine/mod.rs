@@ -308,11 +308,29 @@ fn dispatch_category(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
     use tempfile::tempdir;
 
     use super::*;
+    use crate::codec::{MetaValue, encode_meta_key};
     use crate::common::StorageConfig;
-    use crate::storage::{CfKind, DataDB, MemStoreView, StoreView};
+    use crate::storage::{CfKind, DataDB, MemStoreView, StorageBatch, StorageOp, StoreView};
+
+    fn exec_live(
+        engine: &CommandEngine,
+        db: &DataDB,
+        cmd: &str,
+        args: &[&[u8]],
+    ) -> Result<RespValue> {
+        let b_args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a)).collect();
+        let (resp, batch) = engine.execute(db, cmd, &b_args)?;
+        if !batch.is_empty() {
+            db.apply_batch(&batch, false)?;
+        }
+        Ok(resp)
+    }
 
     pub(crate) fn exec_mem(
         engine: &CommandEngine,
@@ -439,5 +457,200 @@ pub(crate) mod tests {
             panic!("bulk");
         };
         assert!(String::from_utf8_lossy(&j1_raw).contains("\"V\":1"));
+    }
+
+    #[test]
+    fn t59_metadata_commands_hot_cache_on_off() {
+        for hot in [0usize, 64 * 1024] {
+            let dir = tempdir().expect("tmp");
+            let mut cfg = crate::common::AiKvConfig::for_testing().storage;
+            cfg.hot_cache_bytes = hot;
+            let db = DataDB::open(dir.path(), &cfg).expect("open db");
+            let clock = Arc::new(crate::engine::ManualClock::new(10_000));
+            let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+            let inline = vec![b'a'; 28 * 1024];
+            let chunked = vec![b'b'; 40 * 1024];
+            exec_live(&engine, &db, "SET", &[b"big_i", &inline]).expect("set inline");
+            exec_live(&engine, &db, "SET", &[b"big_c", &chunked]).expect("set chunked");
+            exec_live(&engine, &db, "HSET", &[b"h", b"f", b"v"]).expect("hset");
+            exec_live(&engine, &db, "SADD", &[b"s", b"a", b"b"]).expect("sadd");
+            exec_live(&engine, &db, "ZADD", &[b"z", b"1.5", b"m1", b"2", b"m2"]).expect("zadd");
+            exec_live(&engine, &db, "SET", &[b"exp", b"v", b"PX", b"10"]).expect("set exp");
+
+            for _ in 0..2 {
+                assert_eq!(
+                    exec_live(
+                        &engine,
+                        &db,
+                        "MGET",
+                        &[b"big_i", b"big_c", b"missing", b"h"]
+                    )
+                    .expect("mget"),
+                    RespValue::Array(Some(vec![
+                        RespValue::BulkString(Some(Bytes::from(inline.clone()))),
+                        RespValue::BulkString(Some(Bytes::from(chunked.clone()))),
+                        RespValue::BulkString(None),
+                        RespValue::BulkString(None),
+                    ]))
+                );
+                assert_eq!(
+                    exec_live(&engine, &db, "SMISMEMBER", &[b"s", b"a", b"x", b"b", b"a"])
+                        .expect("smismember"),
+                    RespValue::Array(Some(vec![
+                        RespValue::Integer(1),
+                        RespValue::Integer(0),
+                        RespValue::Integer(1),
+                        RespValue::Integer(1),
+                    ]))
+                );
+                assert_eq!(
+                    exec_live(
+                        &engine,
+                        &db,
+                        "ZMSCORE",
+                        &[b"z", b"m1", b"missing", b"m2", b"m1"]
+                    )
+                    .expect("zmscore"),
+                    RespValue::Array(Some(vec![
+                        RespValue::BulkString(Some(Bytes::from_static(b"1.5"))),
+                        RespValue::BulkString(None),
+                        RespValue::BulkString(Some(Bytes::from_static(b"2"))),
+                        RespValue::BulkString(Some(Bytes::from_static(b"1.5"))),
+                    ]))
+                );
+                assert_eq!(
+                    exec_live(
+                        &engine,
+                        &db,
+                        "EXISTS",
+                        &[b"big_i", b"h", b"missing", b"big_i"]
+                    )
+                    .expect("exists"),
+                    RespValue::Integer(3)
+                );
+            }
+            assert_eq!(
+                exec_live(&engine, &db, "TYPE", &[b"h"]).expect("type"),
+                RespValue::SimpleString("hash".into())
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "STRLEN", &[b"big_i"]).expect("strlen"),
+                RespValue::Integer(inline.len() as i64)
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "GETRANGE", &[b"big_c", b"39998", b"40000"])
+                    .expect("getrange"),
+                RespValue::BulkString(Some(Bytes::from_static(b"bbb")))
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "PTTL", &[b"exp"]).expect("pttl"),
+                RespValue::Integer(10)
+            );
+            clock.advance_ms(20);
+            assert_eq!(
+                exec_live(&engine, &db, "TYPE", &[b"exp"]).expect("type exp"),
+                RespValue::SimpleString("none".into())
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "EXISTS", &[b"exp"]).expect("exists exp"),
+                RespValue::Integer(0)
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "TTL", &[b"exp"]).expect("ttl exp"),
+                RespValue::Integer(-2)
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "STRLEN", &[b"exp"]).expect("strlen exp"),
+                RespValue::Integer(0)
+            );
+            assert_eq!(
+                exec_live(&engine, &db, "GETRANGE", &[b"exp", b"0", b"1"]).expect("range exp"),
+                RespValue::BulkString(Some(Bytes::new()))
+            );
+
+            let stats = db.hot_cache_stats();
+            if hot > 0 {
+                assert!(stats.enabled);
+                assert!(stats.hits > 0);
+                assert!(stats.entries > 0);
+                assert!(stats.bytes <= hot);
+            } else {
+                assert!(!stats.enabled);
+                assert_eq!(stats.entries, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn t59_concurrent_mget_observes_single_batch_snapshot() {
+        let dir = tempdir().expect("tmp");
+        let db = Arc::new(DataDB::open(dir.path(), &StorageConfig::default()).expect("open db"));
+        let engine = CommandEngine::new(1).expect("engine");
+        let keys = [b"{snap}:a".as_slice(), b"{snap}:b".as_slice()];
+        let mk1 = encode_meta_key(keys[0]);
+        let mk2 = encode_meta_key(keys[1]);
+        let encode_val = |v: &[u8]| {
+            MetaValue::InlineString {
+                expire_ms: 0,
+                data: v.to_vec(),
+            }
+            .encode()
+        };
+        let mut seed = StorageBatch::default();
+        seed.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: mk1.clone(),
+            value: encode_val(b"0"),
+        });
+        seed.push(StorageOp::Put {
+            cf: CfKind::Meta,
+            key: mk2.clone(),
+            value: encode_val(b"0"),
+        });
+        db.apply_batch(&seed, false).expect("seed");
+
+        let db_w = Arc::clone(&db);
+        let writer = thread::spawn(move || {
+            for i in 1..=300u32 {
+                let v = i.to_string();
+                let mut batch = StorageBatch::default();
+                batch.push(StorageOp::Put {
+                    cf: CfKind::Meta,
+                    key: mk1.clone(),
+                    value: encode_val(v.as_bytes()),
+                });
+                batch.push(StorageOp::Put {
+                    cf: CfKind::Meta,
+                    key: mk2.clone(),
+                    value: encode_val(v.as_bytes()),
+                });
+                db_w.apply_batch(&batch, false).expect("apply");
+            }
+        });
+        let args = [
+            Bytes::from_static(b"{snap}:a"),
+            Bytes::from_static(b"{snap}:b"),
+        ];
+        let mut reads = 0usize;
+        loop {
+            let (resp, batch) = engine.execute(db.as_ref(), "MGET", &args).expect("mget");
+            assert!(batch.is_empty());
+            let RespValue::Array(Some(items)) = resp else {
+                panic!("mget array");
+            };
+            let RespValue::BulkString(Some(a)) = &items[0] else {
+                panic!("bulk a");
+            };
+            let RespValue::BulkString(Some(b)) = &items[1] else {
+                panic!("bulk b");
+            };
+            assert_eq!(a, b, "MGET observed torn batch value at read {reads}");
+            reads += 1;
+            if writer.is_finished() && reads >= 200 {
+                break;
+            }
+            assert!(reads < 50_000, "writer did not finish in bounded reads");
+        }
+        writer.join().expect("writer join");
     }
 }

@@ -52,7 +52,7 @@ mod tests {
     use crate::common::{CHUNKED_STRING_SEGMENT_BYTES, INLINE_STRING_THRESHOLD_BYTES};
     use crate::engine::tests::exec_mem as exec;
     use crate::engine::{CommandEngine, ManualClock};
-    use crate::storage::{CfKind, MemStoreView, StoreView};
+    use crate::storage::{CfKind, MemStoreView, StoreView, TxOverlay};
 
     fn new_engine() -> (CommandEngine, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::new(1_000_000));
@@ -292,5 +292,39 @@ mod tests {
             exec(&engine, &base, "INCR", &[b"chunked"]),
             Err(Error::NotInteger)
         ));
+    }
+
+    #[test]
+    fn eng_str_06_mget_overlay_uncommitted_duplicate_and_order() {
+        let engine = CommandEngine::new(1).expect("engine");
+        let base = MemStoreView::default();
+        let mut ov = TxOverlay::new(&base);
+        for (key, val) in [
+            (b"a".as_slice(), b"v1".as_slice()),
+            (b"b".as_slice(), b"v2".as_slice()),
+        ] {
+            let args = [Bytes::copy_from_slice(key), Bytes::copy_from_slice(val)];
+            engine
+                .execute_in_overlay(&mut ov, "SET", &args)
+                .expect("overlay set");
+        }
+        let args = [
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"missing"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"a"),
+        ];
+        let reply = engine
+            .execute_in_overlay(&mut ov, "MGET", &args)
+            .expect("overlay mget");
+        assert_eq!(
+            reply,
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(Bytes::from_static(b"v1"))),
+                RespValue::BulkString(None),
+                RespValue::BulkString(Some(Bytes::from_static(b"v2"))),
+                RespValue::BulkString(Some(Bytes::from_static(b"v1"))),
+            ]))
+        );
     }
 }

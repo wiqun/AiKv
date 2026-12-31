@@ -3,10 +3,8 @@
 use bytes::Bytes;
 
 use crate::codec::{DataType, decode_meta_header, encode_meta_key};
-use crate::common::{Error, Result};
-use crate::engine::context::{
-    ExecCtx, bulk_vec, is_expired, load_live_meta, meta_data_type, ok_resp,
-};
+use crate::common::{Error, Result, key_slot};
+use crate::engine::context::{ExecCtx, bulk_vec, is_expired, load_live_meta_raw, ok_resp};
 use crate::engine::key::scan::scan_keyspace_stats;
 use crate::protocol::RespValue;
 use crate::storage::{CfKind, StoreView};
@@ -28,9 +26,24 @@ pub(super) fn cmd_del(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespV
 }
 
 pub(super) fn cmd_exists(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let mut count = 0i64;
+    if args.is_empty() {
+        return Ok(RespValue::Integer(0));
+    }
+    let total_len: usize = args.iter().map(|k| 2 + k.len()).sum();
+    let mut buf = Vec::with_capacity(total_len);
+    let mut ranges = Vec::with_capacity(args.len());
     for key in args {
-        if load_live_meta(ctx.overlay, key, ctx.now_ms)?.is_some() {
+        let start = buf.len();
+        buf.extend_from_slice(&key_slot(key).to_be_bytes());
+        buf.extend_from_slice(key);
+        ranges.push((start, buf.len()));
+    }
+    let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+    let raws = ctx.overlay.multi_get_pinned(CfKind::Meta, &key_refs)?;
+    let mut count = 0i64;
+    for raw in raws.into_iter().flatten() {
+        let hdr = decode_meta_header(&raw)?;
+        if !is_expired(hdr.expire_ms, ctx.now_ms) {
             count += 1;
         }
     }
@@ -50,8 +63,8 @@ pub(super) fn type_str(dt: DataType) -> &'static str {
 }
 
 pub(super) fn cmd_type(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let label = match load_live_meta(ctx.overlay, &args[0], ctx.now_ms)? {
-        Some(m) => type_str(meta_data_type(&m)),
+    let label = match load_live_meta_raw(ctx.overlay, &args[0], ctx.now_ms)? {
+        Some((_, hdr)) => type_str(hdr.data_type),
         None => "none",
     };
     Ok(RespValue::SimpleString(label.into()))

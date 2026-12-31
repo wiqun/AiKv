@@ -12,7 +12,7 @@ pub(crate) use key::{
     validate_collection_element, validate_collection_key, with_meta_key, with_subkey,
 };
 pub(crate) use meta::{
-    DataType, META_HEADER_SIZE, MetaValue, VersionGenerator, chunk_index_and_offset,
+    DataType, META_HEADER_SIZE, MetaHeader, MetaValue, VersionGenerator, chunk_index_and_offset,
     decode_meta_header, decode_meta_version, encode_inline_meta, normalize_slice_bounds,
     patch_expire_ms, should_promote_chunked,
 };

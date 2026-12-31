@@ -121,10 +121,14 @@ pub(super) fn scan_members(view: &dyn StoreView, key: &[u8], version: u64) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+
     use super::*;
-    use crate::engine::CommandEngine;
     use crate::engine::tests::exec_mem as exec;
-    use crate::storage::{MemStoreView, StoreView};
+    use crate::engine::{CommandEngine, ManualClock};
+    use crate::storage::{MemStoreView, StoreView, TxOverlay};
 
     #[test]
     fn eng_set_01_all_cmds_and_empty_cleanup() {
@@ -208,5 +212,67 @@ mod tests {
             cursor = next_cur.to_vec();
         }
         assert_eq!(collected.len(), 35);
+    }
+
+    #[test]
+    fn eng_set_02_smismember_batch_expired_wrongtype_and_overlay() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+
+        exec(&engine, &base, "SADD", &[b"s", b"a", b"b", b"c"]).expect("sadd");
+        assert_eq!(
+            exec(
+                &engine,
+                &base,
+                "SMISMEMBER",
+                &[b"s", b"a", b"z", b"b", b"a"]
+            )
+            .expect("smismember"),
+            RespValue::Array(Some(vec![
+                RespValue::Integer(1),
+                RespValue::Integer(0),
+                RespValue::Integer(1),
+                RespValue::Integer(1),
+            ]))
+        );
+        assert_eq!(
+            exec(&engine, &base, "SMISMEMBER", &[b"missing", b"a", b"b"])
+                .expect("smismember missing"),
+            RespValue::Array(Some(vec![RespValue::Integer(0), RespValue::Integer(0),]))
+        );
+        exec(&engine, &base, "SET", &[b"str", b"v"]).expect("set str");
+        assert!(matches!(
+            exec(&engine, &base, "SMISMEMBER", &[b"str", b"a"]),
+            Err(Error::WrongType)
+        ));
+        exec(&engine, &base, "SADD", &[b"se", b"a"]).expect("sadd se");
+        exec(&engine, &base, "EXPIRE", &[b"se", b"1"]).expect("expire se");
+        clock.advance_ms(2_000);
+        assert_eq!(
+            exec(&engine, &base, "SMISMEMBER", &[b"se", b"a"]).expect("smismember expired"),
+            RespValue::Array(Some(vec![RespValue::Integer(0)]))
+        );
+
+        let mut ov = TxOverlay::new(&base);
+        let sadd = [
+            Bytes::from_static(b"ovs"),
+            Bytes::from_static(b"x"),
+            Bytes::from_static(b"y"),
+        ];
+        engine
+            .execute_in_overlay(&mut ov, "SADD", &sadd)
+            .expect("overlay sadd");
+        let query = [
+            Bytes::from_static(b"ovs"),
+            Bytes::from_static(b"y"),
+            Bytes::from_static(b"z"),
+        ];
+        assert_eq!(
+            engine
+                .execute_in_overlay(&mut ov, "SMISMEMBER", &query)
+                .expect("overlay smismember"),
+            RespValue::Array(Some(vec![RespValue::Integer(1), RespValue::Integer(0),]))
+        );
     }
 }

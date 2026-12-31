@@ -19,4 +19,5 @@ cargo test --lib engine::
 | [W] `ZSet` 53-bit 位打包分值与开闭区间查询 | 写入 `(cnt << 32) \| ts` 分值, 执行带 `(`, `WITHSCORES`, `LIMIT` 的区间查询与 `ZRANGEBYLEX` | 53-bit 分值精度无损往返, 开闭区间, 字典序过滤与分页结果精确 |
 | [W] `ZCOUNT`/`ZREMRANGEBYSCORE` 范围 seek 与多 member `ZREM` | 写入多分值成员后执行闭区间/开区间 `ZCOUNT`, 范围删除与含缺失/重复成员的多 `ZREM` | 计数与删除范围精确, 多 member 批量点查与重复成员回退不改变结果, 归零自动删除 `MetaKey` |
 | [W] `HSET`/`HDEL` 重复字段顺序语义 | 对新建与已有 Hash 执行同批重复字段 `HSET`/`HDEL`, 并混合缺失字段 | 新增计数与最终字段值精确匹配 Redis, 重复删除只扣减一次大小, 归零自动删除 `MetaKey` |
+| [W] `SMISMEMBER`/`ZMSCORE` 批量查询状态覆盖 | 对 Set/ZSet 执行含命中/缺失/重复 member 的批量查询, 并覆盖过期键, 错类型键与 overlay 未提交写入 | 返回顺序与重复项精确, 缺失项返回 `0`/Nil, 过期视同缺失, 错类型返回 `WrongType`, overlay 未提交写入可见 |
 | [W] `Streams` 单调 ID 生成与 `XDEL` 清空延续 | 混合使用 `*` 自动生成, 倒退显式 ID 以及 `XDEL` 清空后再执行 `XADD` | 倒退 ID 报错拒绝, `XDEL` 清空后新 `XADD` 仍严格单调大于原 `last_id` |

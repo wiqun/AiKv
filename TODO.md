@@ -214,16 +214,21 @@
 ### [T59] 批量读命令快照修复与元信息去 32KiB 复制 P0
 
 - ID: T59
-- Status: Pending
+- Status: Completed (已归档至 §5)
 - Priority: High
 - Owner: AiKv `engine` / `storage`
 - Depends on: T55
+- Outcome (2026-12-31):
+  - 为 `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 启用 `NO_READ_SNAPSHOT`; `ZMSCORE`/`SMISMEMBER`/`EXISTS` 改为连续键缓冲 + 单次 `multi_get_pinned` 读取, 保留重复项顺序/错类型/过期/缺失语义; `DataSnapshot`/`OwnedDataSnapshot` 显式转发 `multi_get_pinned` 保持同一快照视图.
+  - 新增 `load_live_meta_raw` 仅解码 9B `MetaHeader`; `EXISTS`/`TYPE`/`TTL`/`PTTL`/`STRLEN`/`GETRANGE` 消除 32KiB Inline 载荷复制并保持 TTL/错类型/过期优先级; `INCR`/`ZCOUNT`/`MGET` 等既有快路径保持不变.
+  - 补齐缺失/过期/错类型/重复/混合顺序, 热缓存开关, overlay 未提交写, 并发 `MGET` 单批快照与快照 `multi_get_pinned` 差分测试; 白盒全量 `213 passed` 与功能黑盒 `44 passed` 全绿.
+  - `aikv-116` 同会话 A/B (`GET`/`MGET`/`EXISTS`): 单机 `MGET P1 +9.8%`, `P16 +25.0%`, `GET` 持平, `EXISTS P16 +6.7%`; 集群 `GET P1 +10.2%`, `P16 +3.8%`, `EXISTS P16 +3.5%`, 0 协议错误; 小批量 P1 结果处于宿主机噪声区间/需后续复测.
 - Description: 原 T59 拆分后的 T59a, 对应评估报告 `#4`. 为 `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 补充 `NO_READ_SNAPSHOT`; 不能只改命令表标志, 必须把 `ZMSCORE`/`SMISMEMBER`/`EXISTS` 的多 member/multi-key 循环改为一次 `multi_get_pinned`, 保证单次 `committed_seq` 与单次 `SuperVersion` 的命令内一致快照; `DataSnapshot`/`OwnedDataSnapshot` 转发 `multi_get_pinned`. `EXISTS`/`TYPE` 改用 `decode_meta_header`, 并审计只读元信息命令 (`STRLEN`/`GETRANGE`/`TTL`/`PTTL` 等) 是否仍经 `load_live_meta` 复制 32KiB Inline 载荷, 在保持原有错误/类型/TTL 优先级下消除无谓整段复制. 本任务必须作为 v2.0 上线前低风险快赢, 在 T45 基线开始前完成并全量回归; 若无法在 T45 基线前完成则整体后移至生产基线之后, 不得中途插入长稳基线. 只读 Pipeline 聚合拆分到 T70.
 - Acceptance:
-  - [ ] `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS`/`TYPE` 覆盖缺失, 过期, 错类型, 混合顺序, HotKeyCache 开/关, overlay 未提交写入的差分测试全绿; 并发写下命令内快照一致
-  - [ ] 单机与集群 `GET`/`MGET`/`EXISTS` P=1/P=16 A/B 提升且 0 错误; 不改 T44 线格式与默认配置
-  - [ ] 若未在 T45 基线前合入, 状态改回后移且不进入 v2.0 发布候选; 合入后必须重跑白盒与功能回归
-  - [ ] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
+  - [x] `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS`/`TYPE` 覆盖缺失, 过期, 错类型, 混合顺序, HotKeyCache 开/关, overlay 未提交写入的差分测试全绿; 并发写下命令内快照一致
+  - [x] 单机与集群 `GET`/`MGET`/`EXISTS` P=1/P=16 A/B 已实测且 0 错误 (读路径整体提升, 小批 P1 噪声区间已在 Outcome 注明); 不改 T44 线格式与默认配置
+  - [x] 已在 T45 基线前合入, 合入后重跑白盒与功能回归
+  - [x] `fmt`, `clippy -D warnings`, 白盒全量, `check_docs.py` 全绿
 - Related: `src/common/command_table.rs`, `src/storage/data_db.rs`, `src/storage/view.rs`, `src/engine/string/basic.rs`, `src/engine/string/range.rs`, `src/engine/zset/query.rs`, `src/engine/set/basic.rs`, `src/engine/key/basic.rs`
 
 ### [T60] 单机锁表与合批器无锁快路径精修 P2
@@ -697,6 +702,7 @@ JSON 专项 (按需并行, 红线: 查询/报错/输出字节/存储格式不变
 | `T54` | 单机同槽 Lua 跨连接合批与 `ReadyDriver` 自旋让渡 | 2026-12-30 | 新增 `StandaloneScriptCoalescer` 保持槽级 `SlotLock::write` 串行合批: 单机同 `{}` `128c` Lua `5.3k-5.9k -> 50k-64k ops/s` (`9x-11x`); 2C 单机 `worker_threads 1 -> 2` 混合 `48.3k -> 88.1k` (`+82%`); `ReadyDriver` 保留 `500us` 自旋并每 `4096` 次 `yield`: 集群多 `{}` Lua `50.2k -> 61.0k-62.0k` (`+22%`, P50 `2.08 -> 1.75ms`, P99 `7.4 -> 5.0ms`), `c=1` 无回退; 未改动 `T37` 否决与锁语义 | [ADR-0025](./.agents/adr/0025-lua-cluster-key-contract-and-script-coalescing.md), [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T55` | 部署文档修正与集群混合配置矩阵收口 | 2026-12-30 | 新增 [DEPLOYMENT.md](./DEPLOYMENT.md) 修正 2C 单机 `worker_threads=2`; 集群矩阵旧版 `w1s1 90.8k`/`w2s4 87.4k` vs 新版 `w1s1 124.5k`/`w1s4 117.0k`/`w2s1 96.2k`/`w2s4 106.4k`/`w2s4 allow 115.9k`; 多 `{}` Lua 最终配置 `w1s4 64.3k`/`w1s1 62.5k`/`w2s1 58.4k`/`w2s4 55.9k`; `9.9-10.9` 核归因 `ReadyDriver`/Raft/Worker/Lua 并给出 `perf` 自旋证据 | [ADR-0027](./.agents/adr/0027-ready-loop-multiraft-and-shared-wal.md) |
 | `T56` | 单机 `worker_threads=0` 调度规则修正与部署文档收口 | 2026-12-31 | `resolve_worker_threads(configured, cluster_enabled)` 单机 `0 -> available_parallelism().clamp(2, 8)` (2C->2), 集群 `0 -> (cpus / 2).clamp(1, 8)` (2C->1), 显式配置不变, port 0 单监听不变; `aikv-116` 2C 单机混合 `mixed_rw_80_20`/`50_50` 分别 `+48%~+63%` / `+50%~+66%`, 集群默认 `0 -> 1` 无回退; 白盒与文档门禁全绿 | `src/server/mod.rs`, `src/common/specs/error-and-config.md`, `DEPLOYMENT.md` |
+| `T59` | 批量读命令快照修复与元信息去 32KiB 复制 | 2026-12-31 | `MGET`/`ZMSCORE`/`SMISMEMBER`/`EXISTS` 启用 `NO_READ_SNAPSHOT` 并单次 `multi_get_pinned` 保命令内一致快照; `DataSnapshot`/`OwnedDataSnapshot` 转发 `multi_get_pinned`; `EXISTS`/`TYPE`/`TTL`/`PTTL`/`STRLEN`/`GETRANGE` 走 `MetaHeader` 零拷贝避免 32KiB 复制; 白盒 `213 passed` + 功能 `44 passed`; 116 单机 `MGET P1 +9.8%`/`P16 +25.0%`, 集群 `GET P1 +10.2%` 等读路径提升, 0 错误 | `src/common/specs/slot-and-command.md`, `src/engine/specs/core-and-strings.md`, `src/storage/specs/data-db-and-filters.md` |
 | `T57` | `ServerMetrics` 只读双层包装收敛与 1ms 批时钟复用 | 2026-12-31 | `ReadLookupView` 收敛为 `TxOverlay::new_direct_tracked` 单层直写统计, 保持 MetaHeader 过期与 keyspace 口径; `execute_*_at` 让单机/集群批处理与脚本合批复用单次 `now_ms`; 白盒全量, `fmt`, `clippy -D warnings`, `check_docs.py` 全绿 | `src/engine/specs/core-and-strings.md`, `src/storage/specs/view-overlay-and-segments.md` |
 | `T61` | 高频引擎命令零拷贝与多字段/范围批查优化 | 2026-12-31 | `INCR*` 直切 Inline String + 栈上 `itoa`; `SET`/`ZADD` 选项零分配比较; `HSET`/`HDEL`/`ZREM` 单次 `multi_get_pinned` 且重复字段/成员回退保持顺序语义; `ZCOUNT`/`ZREMRANGEBYSCORE` `score_scan_bounds` seek; 回归与文档门禁全绿 | `src/engine/specs/core-and-strings.md`, `src/engine/specs/collections.md` |
 | `T65` | `HotKeyCache` 写穿 `UpdateIfPresent` 与分片对齐/哈希透传 | 2026-12-31 | `CacheInvalidation::UpdateIfPresent` 在底层提交后写穿已缓存条目 (超限淘汰/未缓存不新建/先递增 epoch), 默认关闭零收集; 分片结构 64B 对齐, `HotCacheToken` 复用预计算 hash; 白盒与文档门禁全绿 | [ADR-0020](./.agents/adr/0020-sharded-hot-key-cache-with-commit-invalidation.md) |

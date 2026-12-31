@@ -31,10 +31,12 @@ flowchart LR
 - `BITFIELD` / `BITFIELD_RO` 位序受 `common::is_bitfield_lsb_first()` 编译期开关控制 (`MSB-first` 默认, `--features bitfield-lsb` 切换 `LSB-first`); `SETBIT`/`GETBIT` 恒为字节内 MSB-first (`7 - (offset % 8)`);
 - `String` 键允许任意二进制字节 (含 `0x01`), 不受集合键字符限制.
 - `INCR`/`DECR`/`INCRBY`/`DECRBY` 对 Inline String 直接切片 `decode_meta_header` 零拷贝解析并用栈上 `itoa::Buffer` 格式化; `SET` 选项解析使用大小写不敏感字节比较避免逐选项堆分配.
+- `MGET` 携带 `NO_READ_SNAPSHOT` 并通过单次 `multi_get_pinned` 直读 MetaCF, 保持缺失/过期/错类型返回 Nil 与参数顺序; `STRLEN`/`GETRANGE` 先经 `decode_meta_header` 检查类型与过期, InlineString 直接基于原始字节计算长度/切片, 避免 32 KiB 载荷的无谓复制, ChunkedString 按版本读取分块; `TTL`/`PTTL` 仅读取 Meta 头 `expire_ms`.
 
 ## 3. Key, DUMP/RESTORE 与通用指令
 
 - `DEL`/`UNLINK` 恒为 O(1) 仅删除 `MetaCF` 中的 `MetaKey`;
+- `EXISTS` 携带 `NO_READ_SNAPSHOT` 并通过单次 `multi_get_pinned` 读取所有 MetaKey 后按 `decode_meta_header` 判断过期计数 (重复键逐次计数); `TYPE` 直接解码 Meta 头输出类型标签, 缺失或过期返回 `none`;
 - `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` 支持 `NX`/`XX`/`GT`/`LT`, 原地修改 `9 B` 定长头 `expire_ms`; 非正或已过期时间立即删除键;
 - `DUMP` 导出 `RDB` 子集 + `CRC64-Jones` 校验尾; `RESTORE` 遇已存在键且无 `REPLACE` 返回 `Error::BusyKey`, 支持 `ABSTTL` 并对集合恢复强制执行 `0x01`/`65535 B` 守卫;
 - `KEYS` 与 `SCAN` 复用 `pubsub::glob_match`, 跳过已过期键; `MATCH` 字面前缀含完整非空 `{hash_tag}` 时精准直跳目标槽前缀区间, `SCAN` 单次受有界原始步进预算 (`[256, 4096]`) 约束并维护 `MetaKey` 断点游标防边扫边删漏键; `TIME` 返回 `[sec_str, usec_str]`, `DBSIZE` 支持零参缓存/全扫及 `DBSIZE SCAN` 刷新, `FLUSHDB`/`FLUSHALL` 清理 `MetaCF` 并归零键空间缓存.

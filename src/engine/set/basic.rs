@@ -3,7 +3,8 @@
 use bytes::Bytes;
 
 use crate::codec::{
-    SubkeyTag, encode_subkey, validate_collection_element, validate_collection_key,
+    SubkeyTag, encode_subkey, encode_subkey_prefix, validate_collection_element,
+    validate_collection_key,
 };
 use crate::common::Result;
 use crate::engine::context::{ExecCtx, bulk_vec};
@@ -65,14 +66,25 @@ pub(super) fn cmd_sismember(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Res
 
 pub(super) fn cmd_smismember(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let meta = load_set_meta(ctx.overlay, &args[0], ctx.now_ms)?;
-    let mut out = Vec::with_capacity(args.len() - 1);
+    let members = &args[1..];
+    let mut out = Vec::with_capacity(members.len());
     match meta {
-        None => out.resize(args.len() - 1, RespValue::Integer(0)),
+        None => out.resize(members.len(), RespValue::Integer(0)),
         Some((_, version, _)) => {
-            for m in &args[1..] {
-                let sk = encode_subkey(&args[0], version, SubkeyTag::Set, m);
-                let hit = ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_some();
-                out.push(RespValue::Integer(i64::from(hit)));
+            let prefix = encode_subkey_prefix(&args[0], version, SubkeyTag::Set);
+            let total_len: usize = members.iter().map(|m| prefix.len() + m.len()).sum();
+            let mut buf = Vec::with_capacity(total_len);
+            let mut ranges = Vec::with_capacity(members.len());
+            for member in members {
+                let start = buf.len();
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(member);
+                ranges.push((start, buf.len()));
+            }
+            let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
+            let raws = ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?;
+            for raw in raws {
+                out.push(RespValue::Integer(i64::from(raw.is_some())));
             }
         }
     }

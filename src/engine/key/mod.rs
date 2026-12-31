@@ -582,4 +582,163 @@ mod tests {
         );
         assert_eq!(collect_all(b"{}foo{bar}:*"), vec![b"{}foo{bar}:b".to_vec()]);
     }
+
+    #[test]
+    fn eng_key_04_metadata_header_semantics_expired_wrongtype_and_overlay() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let engine = CommandEngine::with_clock(1, clock.clone()).expect("engine");
+        let base = MemStoreView::default();
+        let inline = vec![b'a'; 28 * 1024];
+        let chunked = vec![b'b'; 40 * 1024];
+
+        exec(&engine, &base, "SET", &[b"big_i", &inline]).expect("set inline");
+        exec(&engine, &base, "SET", &[b"big_c", &chunked]).expect("set chunked");
+        exec(&engine, &base, "SET", &[b"exp", b"v", b"PX", b"10"]).expect("set exp");
+        exec(&engine, &base, "HSET", &[b"h", b"f", b"v"]).expect("hset");
+
+        assert_eq!(
+            exec(&engine, &base, "STRLEN", &[b"big_i"]).expect("strlen inline"),
+            RespValue::Integer(inline.len() as i64)
+        );
+        assert_eq!(
+            exec(&engine, &base, "STRLEN", &[b"big_c"]).expect("strlen chunked"),
+            RespValue::Integer(chunked.len() as i64)
+        );
+        assert_eq!(
+            exec(&engine, &base, "GETRANGE", &[b"big_i", b"0", b"3"]).expect("range inline"),
+            bulk_vec(b"aaaa".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "GETRANGE", &[b"big_c", b"39998", b"40000"])
+                .expect("range chunked"),
+            bulk_vec(b"bbb".to_vec())
+        );
+        assert_eq!(
+            exec(&engine, &base, "TTL", &[b"big_i"]).expect("ttl inline"),
+            RespValue::Integer(-1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "PTTL", &[b"big_c"]).expect("pttl chunked"),
+            RespValue::Integer(-1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "TYPE", &[b"big_i"]).expect("type inline"),
+            RespValue::SimpleString("string".into())
+        );
+        assert_eq!(
+            exec(&engine, &base, "TYPE", &[b"h"]).expect("type hash"),
+            RespValue::SimpleString("hash".into())
+        );
+        assert_eq!(
+            exec(&engine, &base, "TYPE", &[b"missing"]).expect("type missing"),
+            RespValue::SimpleString("none".into())
+        );
+
+        clock.advance_ms(20);
+        assert_eq!(
+            exec(&engine, &base, "TYPE", &[b"exp"]).expect("type expired"),
+            RespValue::SimpleString("none".into())
+        );
+        assert_eq!(
+            exec(&engine, &base, "STRLEN", &[b"exp"]).expect("strlen expired"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "GETRANGE", &[b"exp", b"0", b"-1"]).expect("range expired"),
+            bulk_vec(Vec::new())
+        );
+        assert_eq!(
+            exec(&engine, &base, "TTL", &[b"exp"]).expect("ttl expired"),
+            RespValue::Integer(-2)
+        );
+        assert_eq!(
+            exec(&engine, &base, "PTTL", &[b"exp"]).expect("pttl expired"),
+            RespValue::Integer(-2)
+        );
+        assert_eq!(
+            exec(
+                &engine,
+                &base,
+                "EXISTS",
+                &[b"big_i", b"exp", b"missing", b"big_i", b"big_c", b"h"]
+            )
+            .expect("exists mixed"),
+            RespValue::Integer(4)
+        );
+        assert!(matches!(
+            exec(&engine, &base, "STRLEN", &[b"h"]),
+            Err(Error::WrongType)
+        ));
+        assert!(matches!(
+            exec(&engine, &base, "GETRANGE", &[b"h", b"0", b"1"]),
+            Err(Error::WrongType)
+        ));
+        assert_eq!(
+            exec(&engine, &base, "TTL", &[b"h"]).expect("ttl hash"),
+            RespValue::Integer(-1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "PTTL", &[b"h"]).expect("pttl hash"),
+            RespValue::Integer(-1)
+        );
+        assert_eq!(
+            exec(&engine, &base, "STRLEN", &[b"missing"]).expect("strlen missing"),
+            RespValue::Integer(0)
+        );
+        assert_eq!(
+            exec(&engine, &base, "GETRANGE", &[b"missing", b"0", b"-1"]).expect("range missing"),
+            bulk_vec(Vec::new())
+        );
+
+        // 未提交 overlay 写入必须被元信息与多键命令一致观察
+        let mut ov = crate::storage::TxOverlay::new(&base);
+        let set_args = [
+            bytes::Bytes::from_static(b"ovk"),
+            bytes::Bytes::from_static(b"xyz"),
+        ];
+        engine
+            .execute_in_overlay(&mut ov, "SET", &set_args)
+            .expect("overlay set");
+        assert_eq!(
+            engine
+                .execute_in_overlay(&mut ov, "EXISTS", &[bytes::Bytes::from_static(b"ovk")])
+                .expect("overlay exists"),
+            RespValue::Integer(1)
+        );
+        assert_eq!(
+            engine
+                .execute_in_overlay(&mut ov, "TYPE", &[bytes::Bytes::from_static(b"ovk")])
+                .expect("overlay type"),
+            RespValue::SimpleString("string".into())
+        );
+        assert_eq!(
+            engine
+                .execute_in_overlay(&mut ov, "STRLEN", &[bytes::Bytes::from_static(b"ovk")])
+                .expect("overlay strlen"),
+            RespValue::Integer(3)
+        );
+        assert_eq!(
+            engine
+                .execute_in_overlay(
+                    &mut ov,
+                    "GETRANGE",
+                    &[
+                        bytes::Bytes::from_static(b"ovk"),
+                        bytes::Bytes::from_static(b"0"),
+                        bytes::Bytes::from_static(b"1"),
+                    ]
+                )
+                .expect("overlay range"),
+            bulk_vec(b"xy".to_vec())
+        );
+        engine
+            .execute_in_overlay(&mut ov, "DEL", &[bytes::Bytes::from_static(b"ovk")])
+            .expect("overlay del");
+        assert_eq!(
+            engine
+                .execute_in_overlay(&mut ov, "EXISTS", &[bytes::Bytes::from_static(b"ovk")])
+                .expect("overlay exists deleted"),
+            RespValue::Integer(0)
+        );
+    }
 }

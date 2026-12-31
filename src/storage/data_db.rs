@@ -680,6 +680,19 @@ fn snapshot_get_pinned(
     Ok(slice.map(|s| s.into_bytes()))
 }
 
+fn snapshot_multi_get_pinned(
+    db: &DataDB,
+    snap: &Snapshot,
+    cf: CfKind,
+    keys: &[&[u8]],
+) -> Result<Vec<Option<Bytes>>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for &key in keys {
+        out.push(snapshot_get_pinned(db, snap, cf, key)?);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn snapshot_scan_range(
     db: &DataDB,
@@ -699,6 +712,10 @@ fn snapshot_scan_range(
 impl StoreView for DataSnapshot<'_> {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         snapshot_get_pinned(self.db, &self.snap, cf, key)
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        snapshot_multi_get_pinned(self.db, &self.snap, cf, keys)
     }
 
     fn scan_range(
@@ -727,6 +744,10 @@ impl StoreView for DataSnapshot<'_> {
 impl StoreView for OwnedDataSnapshot {
     fn get_pinned(&self, cf: CfKind, key: &[u8]) -> Result<Option<Bytes>> {
         snapshot_get_pinned(&self.db, &self.snap, cf, key)
+    }
+
+    fn multi_get_pinned(&self, cf: CfKind, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        snapshot_multi_get_pinned(&self.db, &self.snap, cf, keys)
     }
 
     fn scan_range(

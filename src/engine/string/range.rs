@@ -2,31 +2,53 @@
 
 use bytes::Bytes;
 
-use crate::codec::{DataType, normalize_slice_bounds};
+use crate::codec::{DataType, META_HEADER_SIZE, MetaValue, normalize_slice_bounds};
 use crate::common::{Error, Result};
 use crate::engine::context::{
-    ExecCtx, MAX_PROTO_BULK_LEN, blob_byte_len, bulk_vec, load_typed_meta, mutate_string_region,
-    parse_i64, read_string_slice,
+    ExecCtx, MAX_PROTO_BULK_LEN, blob_byte_len, bulk_vec, load_live_meta_raw, load_typed_meta,
+    mutate_string_region, parse_i64, read_string_slice,
 };
 use crate::protocol::RespValue;
 
 pub(super) fn cmd_strlen(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
-    let Some(meta) = load_typed_meta(ctx.overlay, &args[0], ctx.now_ms, DataType::String)? else {
+    let Some((raw, hdr)) = load_live_meta_raw(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    Ok(RespValue::Integer(blob_byte_len(&meta)? as i64))
+    if hdr.data_type != DataType::String {
+        return Err(Error::WrongType);
+    }
+    let len = if hdr.is_chunked {
+        let meta = MetaValue::decode(&raw)?;
+        blob_byte_len(&meta)?
+    } else {
+        raw.len() - META_HEADER_SIZE
+    };
+    Ok(RespValue::Integer(len as i64))
 }
 
 pub(super) fn cmd_getrange(ctx: &ExecCtx<'_, '_>, args: &[Bytes]) -> Result<RespValue> {
     let start = parse_i64(&args[1])?;
     let end = parse_i64(&args[2])?;
-    let Some(meta) = load_typed_meta(ctx.overlay, &args[0], ctx.now_ms, DataType::String)? else {
+    let Some((raw, hdr)) = load_live_meta_raw(ctx.overlay, &args[0], ctx.now_ms)? else {
         return Ok(bulk_vec(Vec::new()));
     };
-    let total = blob_byte_len(&meta)?;
+    if hdr.data_type != DataType::String {
+        return Err(Error::WrongType);
+    }
+    let total = if hdr.is_chunked {
+        let meta = MetaValue::decode(&raw)?;
+        blob_byte_len(&meta)?
+    } else {
+        raw.len() - META_HEADER_SIZE
+    };
     let Some((s, e)) = normalize_slice_bounds(total, start as isize, end as isize) else {
         return Ok(bulk_vec(Vec::new()));
     };
+    if !hdr.is_chunked {
+        let data = &raw[META_HEADER_SIZE..];
+        return Ok(bulk_vec(data[s..=e].to_vec()));
+    }
+    let meta = MetaValue::decode(&raw)?;
     let slice = read_string_slice(ctx.overlay, &args[0], &meta, s, e - s + 1)?;
     Ok(bulk_vec(slice))
 }

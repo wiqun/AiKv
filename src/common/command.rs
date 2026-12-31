@@ -356,7 +356,16 @@ mod tests {
         assert!(!get.supports_direct_write(1));
 
         let mget = lookup("MGET").expect("MGET");
-        assert!(mget.needs_read_snapshot());
+        assert!(!mget.needs_read_snapshot());
+        for name in ["MGET", "ZMSCORE", "SMISMEMBER", "EXISTS"] {
+            let meta = lookup(name).expect(name);
+            assert!(
+                !meta.needs_read_snapshot(),
+                "{name} should use direct batch read"
+            );
+        }
+        let getrange = lookup("GETRANGE").expect("GETRANGE");
+        assert!(getrange.needs_read_snapshot());
 
         let keys = lookup("KEYS").expect("KEYS");
         assert!(keys.is_blocking_offload());
