@@ -46,6 +46,19 @@ pub(super) fn cmd_hset(
         ctx.overlay.put(CfKind::Subkey, sk, rest[1].to_vec());
         size = 1;
         added = 1;
+    } else if rest.len() == 2 {
+        let sk = encode_subkey(key, version, SubkeyTag::Hash, &rest[0]);
+        match ctx.overlay.get_pinned(CfKind::Subkey, &sk)? {
+            None => {
+                size += 1;
+                added += 1;
+                ctx.overlay.put(CfKind::Subkey, sk, rest[1].to_vec());
+            }
+            Some(old) if old.as_ref() != rest[1].as_ref() => {
+                ctx.overlay.put(CfKind::Subkey, sk, rest[1].to_vec());
+            }
+            Some(_) => {}
+        }
     } else {
         let chunks = rest.as_chunks::<2>().0;
         let has_dup = if chunks.len() <= 1 {
@@ -87,7 +100,15 @@ pub(super) fn cmd_hset(
                 ranges.push((start, buf.len()));
             }
             let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
-            let raws = ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?;
+            let raws = if chunks.len() >= 16 {
+                ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?
+            } else {
+                let mut out = Vec::with_capacity(chunks.len());
+                for key in &key_refs {
+                    out.push(ctx.overlay.get_pinned(CfKind::Subkey, key)?);
+                }
+                out
+            };
             for (idx, (pair, raw)) in chunks.iter().zip(raws).enumerate() {
                 let (start, end) = ranges[idx];
                 match raw {
@@ -144,8 +165,18 @@ pub(super) fn cmd_hdel(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     let Some((expire_ms, version, mut size)) = load_hash_meta(ctx.overlay, key, ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    let prefix = encode_subkey_prefix(key, version, SubkeyTag::Hash);
     let fields = &args[1..];
+    if fields.len() == 1 {
+        let sk = encode_subkey(key, version, SubkeyTag::Hash, &fields[0]);
+        if ctx.overlay.get_pinned(CfKind::Subkey, &sk)?.is_some() {
+            ctx.overlay.delete(CfKind::Subkey, sk);
+            size = size.saturating_sub(1);
+            save_hash_meta(ctx, key, expire_ms, version, size);
+            return Ok(RespValue::Integer(1));
+        }
+        return Ok(RespValue::Integer(0));
+    }
+    let prefix = encode_subkey_prefix(key, version, SubkeyTag::Hash);
     let has_dup = if fields.len() <= 1 {
         false
     } else if fields.len() <= 16 {
@@ -182,7 +213,15 @@ pub(super) fn cmd_hdel(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
         ranges.push((start, buf.len()));
     }
     let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
-    let raws = ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?;
+    let raws = if fields.len() >= 16 {
+        ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?
+    } else {
+        let mut out = Vec::with_capacity(fields.len());
+        for key in &key_refs {
+            out.push(ctx.overlay.get_pinned(CfKind::Subkey, key)?);
+        }
+        out
+    };
     let mut deleted = 0i64;
     for (idx, raw) in raws.iter().enumerate() {
         if raw.is_some() {

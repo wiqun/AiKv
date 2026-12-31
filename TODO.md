@@ -244,7 +244,7 @@
 - Owner: AiKv `engine`
 - Depends on: T55
 - Outcome (2026-12-31):
-  - `INCR`/`DECR*` 改用 `decode_meta_header` 直切 Inline String 与栈上 `itoa::Buffer`; `SET`/`ZADD` 选项解析改为 `eq_ignore_ascii_case` 零分配; `HSET`/`HDEL`/`ZREM` 使用前缀连续缓冲 + 单次 `multi_get_pinned` 并对重复字段/成员回退逐条语义; `ZCOUNT`/`ZREMRANGEBYSCORE` 复用 `score_scan_bounds` 精准 seek 并保留开闭边界过滤.
+  - `INCR`/`DECR*` 改用 `decode_meta_header` 直切 Inline String 与栈上 `itoa::Buffer`; `SET`/`ZADD` 选项解析改为 `eq_ignore_ascii_case` 零分配; `HSET`/`HDEL`/`ZREM` 使用前缀连续缓冲, 单字段与小批量复用缓冲逐键点查, 大批量 (`>= 16`) 走单次 `multi_get_pinned`, 重复字段/成员回退逐条语义; `ZCOUNT`/`ZREMRANGEBYSCORE` 复用 `score_scan_bounds` 精准 seek 并保留开闭边界过滤.
   - 已同步 `core-and-strings`, `collections` 契约/测试并补齐重复字段/成员, 范围边界与 INCR 边界回归; 白盒全量, `fmt`, `clippy -D warnings`, `check_docs.py` 全绿.
 - Description: 评估报告 `#6` 的共享引擎部分. `cmd_incr_by` 改用 `decode_meta_header` 直接切片 Inline String, 避免 `MetaValue::decode` 全量复制与 `read_blob` 二次复制, 数值格式化使用栈上 `itoa::Buffer`; `parse_zadd_opts`/`parse_set_opts` 用 `eq_ignore_ascii_case` 零分配比较; 多字段 `HSET`/`HDEL`/`ZREM` 复用前缀与 `multi_get_pinned`; `ZCOUNT`/`ZREMRANGEBYSCORE` 复用 `score_scan_bounds` 做范围 seek, 保持 score/lex 边界与删除语义. 严格保持返回字节, 错误文案, TTL 与 `StorageBatch` 一致. `JSON` 优化专项 T48-T52 不在本任务范围.
 - Acceptance:

@@ -220,8 +220,27 @@ pub(super) fn cmd_zrem(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
     let Some((expire_ms, version, mut size)) = load_zset_meta(ctx.overlay, key, ctx.now_ms)? else {
         return Ok(RespValue::Integer(0));
     };
-    let prefix = encode_subkey_prefix(key, version, SubkeyTag::ZSetMember);
     let members = &args[1..];
+    if members.len() == 1 {
+        let member_sk = encode_subkey(key, version, SubkeyTag::ZSetMember, &members[0]);
+        if let Some(raw) = ctx.overlay.get_pinned(CfKind::Subkey, &member_sk)? {
+            let arr: [u8; 8] = raw
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Codec("invalid ZSetMember score".into()))?;
+            let old_score = f64::from_be_bytes(arr);
+            ctx.overlay.delete(CfKind::Subkey, member_sk);
+            ctx.overlay.delete(
+                CfKind::Subkey,
+                zscore_subkey(key, version, old_score, &members[0])?,
+            );
+            size = size.saturating_sub(1);
+            save_zset_meta(ctx, key, expire_ms, version, size);
+            return Ok(RespValue::Integer(1));
+        }
+        return Ok(RespValue::Integer(0));
+    }
+    let prefix = encode_subkey_prefix(key, version, SubkeyTag::ZSetMember);
     let has_dup = if members.len() <= 1 {
         false
     } else if members.len() <= 16 {
@@ -268,7 +287,15 @@ pub(super) fn cmd_zrem(ctx: &mut ExecCtx<'_, '_>, args: &[Bytes]) -> Result<Resp
         ranges.push((start, buf.len()));
     }
     let key_refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
-    let raws = ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?;
+    let raws = if members.len() >= 16 {
+        ctx.overlay.multi_get_pinned(CfKind::Subkey, &key_refs)?
+    } else {
+        let mut out = Vec::with_capacity(members.len());
+        for key in &key_refs {
+            out.push(ctx.overlay.get_pinned(CfKind::Subkey, key)?);
+        }
+        out
+    };
     let mut removed = 0i64;
     for (idx, raw) in raws.iter().enumerate() {
         let Some(raw) = raw else {
